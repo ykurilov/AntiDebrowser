@@ -1,0 +1,691 @@
+import { useState } from "react";
+import {
+  Check,
+  Copy,
+  Cpu,
+  Download,
+  FileArchive,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  Monitor,
+  Moon,
+  Puzzle,
+  Settings2,
+  Sun,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api, formatError } from "../api/client";
+import type {
+  AppSettings,
+  ExtensionRecord,
+  RuntimeDownloadProgress,
+  RuntimeInfo,
+  SettingsTab,
+  ThemePreference,
+  WebRtcPolicy,
+} from "../types";
+import {
+  formatBytes,
+  runtimeKindMeta,
+  webrtcFullLabel,
+} from "../utils/format";
+import { AppleSwitch } from "./AppleSwitch";
+
+interface SettingsModalProps {
+  initialTab?: SettingsTab;
+  settings: AppSettings;
+  runtimes: RuntimeInfo[];
+  extensions: ExtensionRecord[];
+  downloadProgress: RuntimeDownloadProgress | null;
+  onClose: () => void;
+  onSaveSettings: (next: AppSettings) => Promise<void>;
+  onRefreshRuntimes: () => Promise<void>;
+  onRefreshExtensions: () => Promise<void>;
+  onNotify: (
+    kind: "success" | "error" | "warning" | "info",
+    title: string,
+    description?: string,
+  ) => void;
+}
+
+export function SettingsModal({
+  initialTab = "runtime",
+  settings,
+  runtimes,
+  extensions,
+  downloadProgress,
+  onClose,
+  onSaveSettings,
+  onRefreshRuntimes,
+  onRefreshExtensions,
+  onNotify,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [downloading, setDownloading] = useState(false);
+  const [installingExt, setInstallingExt] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  const handleDownloadCft = async () => {
+    setDownloading(true);
+    try {
+      const installed = await api.downloadCftRuntime();
+      await onRefreshRuntimes();
+      await onSaveSettings({
+        ...settings,
+        active_runtime_id: installed.id,
+      });
+      onNotify(
+        "success",
+        "Chrome for Testing установлен",
+        `${installed.name} (${installed.version})`,
+      );
+    } catch (err) {
+      onNotify("error", "Ошибка скачивания Chromium", formatError(err));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handlePickCustomBinary = async () => {
+    const picked = await api.pickFile({
+      title: "Выберите бинарник Chromium или .app",
+    });
+    if (!picked) return;
+    await onSaveSettings({
+      ...settings,
+      custom_chromium_path: picked,
+    });
+    await onRefreshRuntimes();
+    onNotify("success", "Кастомный Chromium подключён", picked);
+  };
+
+  const handleInstallExtension = async (directory: boolean) => {
+    const picked = await api.pickFile({
+      title: directory
+        ? "Выберите распакованную папку расширения"
+        : "Выберите архив расширения (.zip или .crx)",
+      directory,
+      extensions: directory ? undefined : ["zip", "crx"],
+    });
+    if (!picked) return;
+    setInstallingExt(true);
+    try {
+      const ext = await api.installExtension(picked);
+      await onRefreshExtensions();
+      onNotify("success", "Расширение установлено", ext.name);
+    } catch (err) {
+      onNotify("error", "Ошибка установки расширения", formatError(err));
+    } finally {
+      setInstallingExt(false);
+    }
+  };
+
+  const handleDeleteExtension = async (ext: ExtensionRecord) => {
+    try {
+      await api.deleteExtension(ext.id);
+      await onRefreshExtensions();
+      onNotify("info", "Расширение удалено", ext.name);
+    } catch (err) {
+      onNotify("error", "Не удалось удалить расширение", formatError(err));
+    }
+  };
+
+  const handleCopyDataDir = async () => {
+    try {
+      await navigator.clipboard.writeText(settings.data_dir);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1800);
+    } catch {
+      onNotify("info", "Папка данных", settings.data_dir);
+    }
+  };
+
+  const progressPercent =
+    downloadProgress && downloadProgress.total_bytes
+      ? Math.min(
+          100,
+          Math.round(
+            (downloadProgress.downloaded_bytes / downloadProgress.total_bytes) *
+              100,
+          ),
+        )
+      : null;
+
+  const tabs: Array<{
+    id: SettingsTab;
+    label: string;
+    icon: typeof Cpu;
+  }> = [
+    { id: "runtime", label: "Движок Chromium", icon: Cpu },
+    { id: "extensions", label: "Расширения", icon: Puzzle },
+    { id: "general", label: "Общие", icon: Settings2 },
+  ];
+
+  const themeChoices: Array<{
+    id: ThemePreference;
+    label: string;
+    icon: typeof Monitor;
+  }> = [
+    { id: "system", label: "Система", icon: Monitor },
+    { id: "light", label: "Светлая", icon: Sun },
+    { id: "dark", label: "Тёмная", icon: Moon },
+  ];
+
+  return (
+    <div
+      style={{ backgroundColor: "var(--bg-backdrop)" }}
+      className="fixed inset-0 z-40 flex items-center justify-center p-5 backdrop-blur-sm animate-fade-in"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          backgroundColor: "var(--bg-sheet)",
+          boxShadow: "var(--shadow-sheet)",
+        }}
+        className="w-full max-w-[660px] max-h-[86vh] rounded-[18px] flex flex-col overflow-hidden backdrop-blur-2xl animate-sheet-in"
+      >
+        {/* Header + Segmented Tabs */}
+        <div
+          style={{ borderBottom: "1px solid var(--border-hairline)" }}
+          className="px-5 pt-4 pb-3.5 space-y-3 shrink-0"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                Движок и настройки
+              </h2>
+              <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                Управление Chromium, расширениями и поведением AntiDebrowser
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div
+            style={{ backgroundColor: "var(--bg-segmented)" }}
+            className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
+          >
+            {tabs.map((t) => {
+              const Icon = t.icon;
+              const active = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  style={{
+                    backgroundColor: active
+                      ? "var(--bg-segmented-active)"
+                      : "transparent",
+                    boxShadow: active ? "var(--shadow-segmented)" : "none",
+                    color: active
+                      ? "var(--text-primary)"
+                      : "var(--text-secondary)",
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-[7.5px] text-[12px] font-semibold hig-transition cursor-pointer"
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto mac-scroll p-5 space-y-4">
+          {/* ======================== RUNTIME TAB ======================== */}
+          {tab === "runtime" && (
+            <>
+              <div className="flex items-center flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownloadCft()}
+                  style={{ backgroundColor: "var(--accent)" }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
+                >
+                  {downloading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  Скачать Chrome for Testing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePickCustomBinary()}
+                  style={{
+                    backgroundColor: "var(--bg-elevated)",
+                    border: "1px solid var(--border-strong)",
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] active:scale-[0.98] hig-transition cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  Выбрать кастомный бинарник…
+                </button>
+              </div>
+
+              {/* Live download progress bar */}
+              {(downloading || downloadProgress) && downloadProgress && (
+                <div
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    border: "1px solid var(--accent-border)",
+                  }}
+                  className="rounded-[12px] p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {downloadProgress.stage}
+                    </span>
+                    <span className="font-mono-tabular font-semibold text-[var(--accent)]">
+                      {progressPercent !== null
+                        ? `${progressPercent}%`
+                        : formatBytes(downloadProgress.downloaded_bytes)}
+                    </span>
+                  </div>
+                  <div
+                    style={{ backgroundColor: "var(--bg-card)" }}
+                    className="h-2 rounded-full overflow-hidden"
+                  >
+                    <div
+                      style={{
+                        width: `${progressPercent ?? 35}%`,
+                        backgroundColor: "var(--accent)",
+                      }}
+                      className="h-full rounded-full hig-transition"
+                    />
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-[var(--text-secondary)]">
+                    {formatBytes(downloadProgress.downloaded_bytes)}
+                    {downloadProgress.total_bytes
+                      ? ` / ${formatBytes(downloadProgress.total_bytes)}`
+                      : ""}
+                  </div>
+                </div>
+              )}
+
+              {/* Discovered Runtimes */}
+              <div className="space-y-2">
+                <div className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+                  Найденные Chromium-рантаймы ({runtimes.length})
+                </div>
+                {runtimes.length === 0 ? (
+                  <div
+                    style={{
+                      backgroundColor: "var(--bg-elevated)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                    className="rounded-[12px] p-5 text-center text-[12.5px] text-[var(--text-secondary)]"
+                  >
+                    Установленных движков Chromium пока нет. Нажмите «Скачать Chrome for Testing» выше.
+                  </div>
+                ) : (
+                  runtimes.map((rt) => {
+                    const active = settings.active_runtime_id === rt.id;
+                    const meta = runtimeKindMeta(rt.kind);
+                    const badgeStyle =
+                      meta.tone === "success"
+                        ? {
+                            bg: "var(--success-soft)",
+                            color: "var(--success-text)",
+                          }
+                        : meta.tone === "accent"
+                          ? {
+                              bg: "var(--accent-soft)",
+                              color: "var(--accent)",
+                            }
+                          : {
+                              bg: "var(--bg-segmented)",
+                              color: "var(--text-secondary)",
+                            };
+
+                    return (
+                      <button
+                        key={rt.id}
+                        type="button"
+                        onClick={() =>
+                          void onSaveSettings({
+                            ...settings,
+                            active_runtime_id: rt.id,
+                          })
+                        }
+                        style={{
+                          backgroundColor: active
+                            ? "var(--accent-soft)"
+                            : "var(--bg-elevated)",
+                          border: `1px solid ${
+                            active
+                              ? "var(--accent-border)"
+                              : "var(--border-hairline)"
+                          }`,
+                        }}
+                        className="w-full text-left rounded-[12px] p-3.5 space-y-2 hig-transition cursor-pointer"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex items-center flex-wrap gap-2">
+                              <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                                {rt.name}
+                              </span>
+                              <span
+                                style={{
+                                  backgroundColor: badgeStyle.bg,
+                                  color: badgeStyle.color,
+                                }}
+                                className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                              >
+                                {meta.label}
+                              </span>
+                              <span className="text-[11.5px] font-mono-tabular text-[var(--text-tertiary)]">
+                                v{rt.version}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] font-mono-tabular text-[var(--text-tertiary)] truncate">
+                              {rt.executable_path}
+                            </p>
+                          </div>
+
+                          <div
+                            style={{
+                              backgroundColor: active
+                                ? "var(--accent)"
+                                : "transparent",
+                              border: `1.5px solid ${
+                                active ? "var(--accent)" : "var(--border-strong)"
+                              }`,
+                            }}
+                            className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5"
+                          >
+                            {active && <Check className="w-3 h-3 text-white stroke-[3]" />}
+                          </div>
+                        </div>
+
+                        {/* Capability chips */}
+                        <div className="flex items-center flex-wrap gap-1.5 text-[10.5px]">
+                          {rt.capabilities.supports_load_extension && (
+                            <span
+                              style={{
+                                backgroundColor: "var(--bg-card)",
+                                color: "var(--text-secondary)",
+                              }}
+                              className="px-2 py-0.5 rounded-md font-medium"
+                            >
+                              --load-extension
+                            </span>
+                          )}
+                          {rt.capabilities.supports_native_fingerprint_flags && (
+                            <span
+                              style={{
+                                backgroundColor: "var(--success-soft)",
+                                color: "var(--success-text)",
+                              }}
+                              className="px-2 py-0.5 rounded-md font-semibold"
+                            >
+                              C++ Fingerprint
+                            </span>
+                          )}
+                          {rt.capabilities.supports_native_webrtc_ip && (
+                            <span
+                              style={{
+                                backgroundColor: "var(--success-soft)",
+                                color: "var(--success-text)",
+                              }}
+                              className="px-2 py-0.5 rounded-md font-semibold"
+                            >
+                              Native WebRTC IP
+                            </span>
+                          )}
+                          {rt.managed && (
+                            <span
+                              style={{
+                                backgroundColor: "var(--bg-card)",
+                                color: "var(--text-tertiary)",
+                              }}
+                              className="px-2 py-0.5 rounded-md"
+                            >
+                              Управляемый
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ======================== EXTENSIONS TAB ======================== */}
+          {tab === "extensions" && (
+            <>
+              <div className="flex items-center flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={installingExt}
+                  onClick={() => void handleInstallExtension(false)}
+                  style={{ backgroundColor: "var(--accent)" }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+                >
+                  {installingExt ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileArchive className="w-3.5 h-3.5" />
+                  )}
+                  Добавить архив (.zip / .crx)
+                </button>
+                <button
+                  type="button"
+                  disabled={installingExt}
+                  onClick={() => void handleInstallExtension(true)}
+                  style={{
+                    backgroundColor: "var(--bg-elevated)",
+                    border: "1px solid var(--border-strong)",
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  Добавить папку
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {extensions.length === 0 ? (
+                  <div
+                    style={{
+                      backgroundColor: "var(--bg-elevated)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                    className="rounded-[12px] p-5 text-center text-[12.5px] text-[var(--text-secondary)]"
+                  >
+                    Расширений пока нет. Добавьте .zip, .crx или распакованную папку.
+                  </div>
+                ) : (
+                  extensions.map((ext) => (
+                    <div
+                      key={ext.id}
+                      style={{
+                        backgroundColor: "var(--bg-elevated)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                      className="rounded-[12px] p-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <Puzzle className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                          <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                            {ext.name}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[var(--text-tertiary)]">
+                          <span>ID: {ext.extension_id}</span>
+                          <span className="truncate max-w-[260px]">
+                            Источник: {ext.source}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteExtension(ext)}
+                        title="Удалить расширение"
+                        className="p-2 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ======================== GENERAL TAB ======================== */}
+          {tab === "general" && (
+            <div className="space-y-4">
+              {/* Theme */}
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                  Оформление
+                </label>
+                <div
+                  style={{ backgroundColor: "var(--bg-segmented)" }}
+                  className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
+                >
+                  {themeChoices.map((ch) => {
+                    const Icon = ch.icon;
+                    const active = settings.theme === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() =>
+                          void onSaveSettings({ ...settings, theme: ch.id })
+                        }
+                        style={{
+                          backgroundColor: active
+                            ? "var(--bg-segmented-active)"
+                            : "transparent",
+                          boxShadow: active ? "var(--shadow-segmented)" : "none",
+                          color: active
+                            ? "var(--text-primary)"
+                            : "var(--text-secondary)",
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 py-2 rounded-[7.5px] text-[12.5px] font-semibold hig-transition cursor-pointer"
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {ch.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Auto-start Keep Open */}
+              <div
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-3.5 flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    Автозапуск постоянных профилей (Keep Open)
+                  </div>
+                  <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                    При открытии AntiDebrowser автоматически поднимать профили с включённым Keep Open.
+                  </p>
+                </div>
+                <AppleSwitch
+                  checked={settings.auto_start_keep_open}
+                  ariaLabel="Автозапуск Keep Open"
+                  onChange={(v) =>
+                    void onSaveSettings({
+                      ...settings,
+                      auto_start_keep_open: v,
+                    })
+                  }
+                />
+              </div>
+
+              {/* Default WebRTC */}
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                  Политика WebRTC по умолчанию для новых профилей
+                </label>
+                <select
+                  value={settings.default_webrtc_policy}
+                  onChange={(e) =>
+                    void onSaveSettings({
+                      ...settings,
+                      default_webrtc_policy: e.target.value as WebRtcPolicy,
+                    })
+                  }
+                  className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px]"
+                >
+                  <option value="disable_non_proxied_udp">
+                    {webrtcFullLabel("disable_non_proxied_udp")}
+                  </option>
+                  <option value="default_public_interface_only">
+                    {webrtcFullLabel("default_public_interface_only")}
+                  </option>
+                  <option value="disabled">
+                    {webrtcFullLabel("disabled")}
+                  </option>
+                </select>
+              </div>
+
+              {/* Data directory */}
+              <div
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-3.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                    <HardDrive className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                    Папка данных приложения
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDataDir()}
+                    style={{ color: "var(--accent)" }}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-semibold hover:underline cursor-pointer"
+                  >
+                    {copiedPath ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        Скопировано
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        Копировать
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11.5px] font-mono-tabular text-[var(--text-secondary)] break-all">
+                  {settings.data_dir ||
+                    "~/Library/Application Support/com.antidebrowser.desktop"}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

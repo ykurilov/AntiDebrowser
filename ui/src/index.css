@@ -1,22 +1,301 @@
 @import "tailwindcss";
 
-:root {
-  color-scheme: light dark;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", sans-serif;
+@custom-variant dark (&:where(.theme-dark, .theme-dark *));
+
+:root,
+.theme-light {
+  color-scheme: light;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Surfaces */
+  --bg-canvas: #F5F5F7;
+  --bg-sidebar: rgba(236, 238, 243, 0.85);
+  --bg-toolbar: rgba(245, 245, 247, 0.86);
+  --bg-card: #FFFFFF;
+  --bg-card-hover: #FCFCFE;
+  --bg-card-selected: rgba(0, 122, 255, 0.055);
+  --bg-inspector: #FFFFFF;
+  --bg-elevated: #F8F9FB;
+  --bg-input: #FFFFFF;
+  --bg-sheet: rgba(255, 255, 255, 0.96);
+  --bg-backdrop: rgba(15, 23, 42, 0.32);
+  --bg-segmented: rgba(15, 23, 42, 0.065);
+  --bg-segmented-active: #FFFFFF;
+  --bg-hover-subtle: rgba(15, 23, 42, 0.045);
+  --bg-active-subtle: rgba(15, 23, 42, 0.08);
+
+  /* Borders */
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --border-selected: rgba(0, 122, 255, 0.42);
+
+  /* Typography */
+  --text-primary: #1D1D1F;
+  --text-secondary: #5B5F68;
+  --text-tertiary: #86868B;
+
+  /* Semantic accents (Apple HIG Light) */
+  --accent: #007AFF;
+  --accent-hover: #0066D6;
+  --accent-soft: rgba(0, 122, 255, 0.11);
+  --accent-border: rgba(0, 122, 255, 0.24);
+
+  --success: #28CD41;
+  --success-text: #158026;
+  --success-soft: rgba(40, 205, 65, 0.12);
+  --success-border: rgba(40, 205, 65, 0.28);
+
+  --warning: #FF9F0A;
+  --warning-text: #A85D00;
+  --warning-soft: rgba(255, 159, 10, 0.13);
+  --warning-border: rgba(255, 159, 10, 0.30);
+
+  --danger: #FF3B30;
+  --danger-text: #C41E15;
+  --danger-soft: rgba(255, 59, 48, 0.11);
+  --danger-border: rgba(255, 59, 48, 0.26);
+
+  /* Shadows */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 14px rgba(0, 0, 0, 0.03);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.06), 0 8px 22px rgba(0, 0, 0, 0.05);
+  --shadow-segmented: 0 1px 3px rgba(0, 0, 0, 0.11), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+  --shadow-sheet: 0 24px 64px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --shadow-toast: 0 12px 32px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --running-glow: 0 0 0 2px rgba(40, 205, 65, 0.26);
+}
+
+.theme-dark {
+  color-scheme: dark;
+
+  /* Surfaces (macOS Dark Graphite) */
+  --bg-canvas: #141416;
+  --bg-sidebar: #1A1A1E;
+  --bg-toolbar: rgba(20, 20, 22, 0.86);
+  --bg-card: #1F1F24;
+  --bg-card-hover: #25252C;
+  --bg-card-selected: rgba(10, 132, 255, 0.11);
+  --bg-inspector: #1A1A1E;
+  --bg-elevated: #25252B;
+  --bg-input: #151519;
+  --bg-sheet: rgba(31, 31, 36, 0.96);
+  --bg-backdrop: rgba(0, 0, 0, 0.56);
+  --bg-segmented: rgba(255, 255, 255, 0.07);
+  --bg-segmented-active: #2E2E36;
+  --bg-hover-subtle: rgba(255, 255, 255, 0.055);
+  --bg-active-subtle: rgba(255, 255, 255, 0.10);
+
+  /* Borders */
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-selected: rgba(10, 132, 255, 0.52);
+
+  /* Typography */
+  --text-primary: #F5F5F7;
+  --text-secondary: #A1A1AA;
+  --text-tertiary: #73737C;
+
+  /* Semantic accents (Apple HIG Dark) */
+  --accent: #0A84FF;
+  --accent-hover: #3399FF;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-border: rgba(10, 132, 255, 0.34);
+
+  --success: #30D158;
+  --success-text: #4EE372;
+  --success-soft: rgba(48, 209, 88, 0.14);
+  --success-border: rgba(48, 209, 88, 0.30);
+
+  --warning: #FFD60A;
+  --warning-text: #FFD60A;
+  --warning-soft: rgba(255, 214, 10, 0.13);
+  --warning-border: rgba(255, 214, 10, 0.30);
+
+  --danger: #FF453A;
+  --danger-text: #FF6961;
+  --danger-soft: rgba(255, 69, 58, 0.15);
+  --danger-border: rgba(255, 69, 58, 0.32);
+
+  /* Shadows with top hairline highlight */
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(0, 0, 0, 0.34);
+  --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 6px 20px rgba(0, 0, 0, 0.44);
+  --shadow-segmented: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 3px rgba(0, 0, 0, 0.42);
+  --shadow-sheet: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --shadow-toast: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --running-glow: 0 0 0 2px rgba(48, 209, 88, 0.32), 0 0 14px rgba(48, 209, 88, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
-body {
-  margin: 0;
-  min-height: 100vh;
-  background-color: #f5f5f7;
-  color: #1d1d1f;
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-@media (prefers-color-scheme: dark) {
-  body {
-    background-color: #1c1c1e;
-    color: #f5f5f7;
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile micro-transitions */
+.hig-transition {
+  transition: background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.hig-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.hig-card:hover {
+  background-color: var(--bg-card-hover);
+  box-shadow: var(--shadow-card-hover);
+}
+
+.hig-card-selected {
+  background-color: var(--bg-card);
+  border-color: var(--border-selected);
+  box-shadow: var(--shadow-card), 0 0 0 3px var(--accent-soft);
+}
+
+.hig-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  transition: border-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.hig-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.hig-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Native macOS subtle scrollbars */
+.mac-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.mac-scroll:hover {
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.mac-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.mac-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mac-scroll::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.mac-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+}
+
+/* Keyframes */
+@keyframes sheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
   }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes inspectorIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes pulseRing {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.animate-sheet-in {
+  animation: sheetIn 190ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.animate-fade-in {
+  animation: fadeIn 160ms ease-out both;
+}
+
+.animate-inspector-in {
+  animation: inspectorIn 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.animate-pulse-ring {
+  animation: pulseRing 2.1s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
 }
