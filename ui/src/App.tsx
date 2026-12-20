@@ -518,10 +518,9 @@ export function App() {
   const handleTrashProfile = useCallback(
     async (profile: Profile) => {
       try {
-        await api.trashProfile(profile.id);
-        const now = Math.floor(Date.now() / 1000);
+        const trashed = await api.trashProfile(profile.id);
         setProfiles((prev) =>
-          prev.map((p) => (p.id === profile.id ? { ...p, trashed_at: now } : p)),
+          prev.map((p) => (p.id === profile.id ? trashed : p)),
         );
         if (selectedProfileId === profile.id) {
           setSelectedProfileId(null);
@@ -537,9 +536,9 @@ export function App() {
   const handleRestoreProfile = useCallback(
     async (profile: Profile) => {
       try {
-        await api.restoreProfile(profile.id);
+        const restored = await api.restoreProfile(profile.id);
         setProfiles((prev) =>
-          prev.map((p) => (p.id === profile.id ? { ...p, trashed_at: 0 } : p)),
+          prev.map((p) => (p.id === profile.id ? restored : p)),
         );
         notify("success", "Профиль восстановлен", profile.name);
       } catch (err) {
@@ -669,6 +668,7 @@ export function App() {
           count={filteredProfiles.length}
           searchQuery={searchQuery}
           viewMode={viewMode}
+          compact={Boolean(selectedProfile)}
           searchInputRef={searchInputRef}
           onSearchChange={setSearchQuery}
           onViewModeChange={setViewMode}

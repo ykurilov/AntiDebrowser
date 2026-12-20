@@ -513,10 +513,10 @@ export function Sidebar({
                     ? "var(--text-primary)"
                     : "var(--text-secondary)",
                 }}
-                className="flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-[7.5px] text-[11px] font-medium hig-transition active:scale-[0.97] cursor-pointer"
+                className="flex items-center justify-center gap-[3px] py-1.5 px-1 rounded-[7.5px] text-[10.5px] font-medium hig-transition active:scale-[0.97] cursor-pointer whitespace-nowrap"
               >
-                <Icon className="w-3 h-3 shrink-0" />
-                <span className="truncate">{opt.label}</span>
+                <Icon className="w-[11px] h-[11px] shrink-0" />
+                <span>{opt.label}</span>
               </button>
             );
           })}

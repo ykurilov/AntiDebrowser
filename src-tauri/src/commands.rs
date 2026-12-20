@@ -178,7 +178,10 @@ pub(crate) fn ping_impl() -> PingResponse {
 }
 
 pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayload, CommandError> {
-    let profiles = state.store.list_profiles(&ProfileListFilter::default())?;
+    let profiles = state.store.list_profiles(&ProfileListFilter {
+        include_trashed: true,
+        ..ProfileListFilter::default()
+    })?;
     let runtime_views = state.launcher.runtime_views().await;
     let groups = state.store.list_groups()?;
     let extensions = state.store.list_extensions()?;

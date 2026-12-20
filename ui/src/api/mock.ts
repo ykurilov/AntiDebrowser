@@ -717,25 +717,30 @@ export const mockApi = {
     return structuredClone(updated);
   },
 
-  async trashProfile(profileId: string): Promise<void> {
+  async trashProfile(profileId: string): Promise<Profile> {
     const idx = mockProfiles.findIndex((p) => p.id === profileId);
-    if (idx === -1) return;
+    if (idx === -1) throw new Error("Профиль не найден");
     if (mockRuntimeViews[profileId]?.state === "running") {
       throw new Error("Остановите профиль перед перемещением в корзину");
     }
-    mockProfiles[idx] = {
+    const updated: Profile = {
       ...mockProfiles[idx]!,
+      keep_open: false,
       trashed_at: Math.floor(Date.now() / 1000),
     };
+    mockProfiles[idx] = updated;
+    return structuredClone(updated);
   },
 
-  async restoreProfile(profileId: string): Promise<void> {
+  async restoreProfile(profileId: string): Promise<Profile> {
     const idx = mockProfiles.findIndex((p) => p.id === profileId);
-    if (idx === -1) return;
-    mockProfiles[idx] = {
+    if (idx === -1) throw new Error("Профиль не найден");
+    const updated: Profile = {
       ...mockProfiles[idx]!,
       trashed_at: 0,
     };
+    mockProfiles[idx] = updated;
+    return structuredClone(updated);
   },
 
   async purgeProfile(profileId: string): Promise<void> {

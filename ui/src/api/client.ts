@@ -94,14 +94,14 @@ export const api = {
     return invoke<Profile>("update_profile", { profileId, patch });
   },
 
-  async trashProfile(profileId: string): Promise<void> {
+  async trashProfile(profileId: string): Promise<Profile> {
     if (!isTauriRuntime()) return mockApi.trashProfile(profileId);
-    await invoke("trash_profile", { profileId });
+    return invoke<Profile>("trash_profile", { profileId });
   },
 
-  async restoreProfile(profileId: string): Promise<void> {
+  async restoreProfile(profileId: string): Promise<Profile> {
     if (!isTauriRuntime()) return mockApi.restoreProfile(profileId);
-    await invoke("restore_profile", { profileId });
+    return invoke<Profile>("restore_profile", { profileId });
   },
 
   async purgeProfile(profileId: string): Promise<void> {
@@ -263,7 +263,7 @@ export const api = {
     return invoke<GroupRecord>("create_group", {
       name,
       parentName: parentName ?? null,
-      label: label ?? "",
+      label: label ?? null,
     });
   },
 

@@ -364,7 +364,7 @@ export function CreateProfileModal({
                 type="text"
                 value={proxyRaw}
                 onChange={(e) => setProxyRaw(e.target.value)}
-                placeholder="host:port:user:pass или socks5://user:pass@host:port"
+                placeholder="host:port:user:pass или socks5://host:port"
                 className="hig-input flex-1 rounded-[9px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
               />
               <button

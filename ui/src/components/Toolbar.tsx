@@ -8,6 +8,7 @@ interface ToolbarProps {
   count: number;
   searchQuery: string;
   viewMode: ViewMode;
+  compact?: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSearchChange: (q: string) => void;
   onViewModeChange: (mode: ViewMode) => void;
@@ -21,6 +22,7 @@ export function Toolbar({
   count,
   searchQuery,
   viewMode,
+  compact = false,
   searchInputRef,
   onSearchChange,
   onViewModeChange,
@@ -35,14 +37,14 @@ export function Toolbar({
         backgroundColor: "var(--bg-toolbar)",
         borderBottom: "1px solid var(--border-hairline)",
       }}
-      className="shrink-0 px-5 flex items-center justify-between gap-4 backdrop-blur-xl select-none"
+      className="shrink-0 px-4 flex items-center justify-between gap-3 backdrop-blur-xl select-none"
     >
       {/* Left: Section title + count */}
       <div
         data-tauri-drag-region
-        className="flex items-center gap-2.5 min-w-0"
+        className="flex items-center gap-2 min-w-0 shrink-0 max-w-[42%]"
       >
-        <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--text-primary)] truncate pointer-events-none">
+        <h1 className="text-[15.5px] font-semibold tracking-[-0.02em] text-[var(--text-primary)] truncate pointer-events-none">
           {title}
         </h1>
         <span
@@ -54,7 +56,7 @@ export function Toolbar({
         >
           {count}
         </span>
-        {subtitle && (
+        {subtitle && !compact && (
           <span className="hidden lg:inline text-[12px] text-[var(--text-tertiary)] truncate pointer-events-none">
             · {subtitle}
           </span>
@@ -62,17 +64,21 @@ export function Toolbar({
       </div>
 
       {/* Right: Search + View Switcher + Settings + New Profile */}
-      <div className="flex items-center gap-2.5 shrink-0">
+      <div className="flex items-center justify-end gap-2 min-w-0 flex-1">
         {/* Search Input (⌘K) */}
-        <div className="relative w-[240px] lg:w-[270px]">
+        <div
+          className={`relative min-w-[130px] flex-1 ${
+            compact ? "max-w-[215px]" : "max-w-[260px]"
+          }`}
+        >
           <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchInputRef}
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Поиск профилей, прокси, тегов…"
-            className="hig-input w-full rounded-[10px] pl-8 pr-12 py-[6px] text-[12.5px]"
+            placeholder={compact ? "Поиск профилей…" : "Поиск профилей, прокси, тегов…"}
+            className="hig-input w-full rounded-[10px] pl-8 pr-11 py-[6px] text-[12.5px]"
           />
           {searchQuery ? (
             <button
@@ -119,10 +125,12 @@ export function Toolbar({
                   ? "var(--text-primary)"
                   : "var(--text-secondary)",
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6.5px] text-[11.5px] font-medium hig-transition cursor-pointer"
+            className={`inline-flex items-center gap-1.5 ${
+              compact ? "px-2" : "px-2.5"
+            } py-1 rounded-[6.5px] text-[11.5px] font-medium hig-transition cursor-pointer`}
           >
-            <LayoutGrid className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Карточки</span>
+            <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+            {!compact && <span className="hidden xl:inline">Карточки</span>}
           </button>
           <button
             type="button"
@@ -140,10 +148,12 @@ export function Toolbar({
                   ? "var(--text-primary)"
                   : "var(--text-secondary)",
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6.5px] text-[11.5px] font-medium hig-transition cursor-pointer"
+            className={`inline-flex items-center gap-1.5 ${
+              compact ? "px-2" : "px-2.5"
+            } py-1 rounded-[6.5px] text-[11.5px] font-medium hig-transition cursor-pointer`}
           >
-            <List className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Таблица</span>
+            <List className="w-3.5 h-3.5 shrink-0" />
+            {!compact && <span className="hidden xl:inline">Таблица</span>}
           </button>
         </div>
 
@@ -156,7 +166,7 @@ export function Toolbar({
             border: "1px solid var(--border-hairline)",
             backgroundColor: "var(--bg-card)",
           }}
-          className="p-[7px] rounded-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card-hover)] hig-transition active:scale-[0.96] cursor-pointer"
+          className="p-[7px] rounded-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card-hover)] hig-transition active:scale-[0.96] cursor-pointer shrink-0"
         >
           <Settings className="w-4 h-4" />
         </button>
@@ -169,13 +179,15 @@ export function Toolbar({
             backgroundColor: "var(--accent)",
             boxShadow: "0 1px 2px rgba(0, 122, 255, 0.28)",
           }}
-          className="inline-flex items-center gap-1.5 px-3.5 py-[7px] rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 active:scale-[0.98] hig-transition cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3 py-[7px] rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 active:scale-[0.98] hig-transition cursor-pointer whitespace-nowrap shrink-0"
         >
-          <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+          <Plus className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
           <span>Новый профиль</span>
-          <kbd className="hidden xl:inline-block ml-0.5 px-1 py-0.2 rounded bg-white/20 text-[10px] font-semibold">
-            ⌘N
-          </kbd>
+          {!compact && (
+            <kbd className="hidden xl:inline-block ml-0.5 px-1 py-0.2 rounded bg-white/20 text-[10px] font-semibold">
+              ⌘N
+            </kbd>
+          )}
         </button>
       </div>
     </header>

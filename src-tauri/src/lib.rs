@@ -589,10 +589,26 @@ mod tests {
         )
         .expect("create profile");
 
-        // 1. BootstrapPayload (snake_case)
+        // 1. BootstrapPayload (snake_case) includes active and trashed profiles
+        let trashed_profile = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "Trashed Serde Check".to_owned(),
+                ..ProfileCreateInput::default()
+            },
+        )
+        .expect("create second profile");
+        commands::trash_profile_impl(&state, &trashed_profile.id)
+            .await
+            .expect("trash second profile");
+
         let bootstrap = commands::get_bootstrap_impl(&state)
             .await
             .expect("get_bootstrap");
+        assert!(
+            bootstrap.profiles.iter().any(|p| p.id == trashed_profile.id && p.trashed_at > 0),
+            "get_bootstrap must include trashed profiles so Trash section persists across restarts"
+        );
         let bs_json = serde_json::to_value(&bootstrap).expect("serialize BootstrapPayload");
         assert!(bs_json.get("profiles").is_some());
         assert!(bs_json.get("runtime_views").is_some());

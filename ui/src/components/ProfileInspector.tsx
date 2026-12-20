@@ -1145,12 +1145,12 @@ export function ProfileInspector({
                   backgroundColor: "var(--bg-elevated)",
                   border: "1px solid var(--border-strong)",
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer whitespace-nowrap"
               >
                 {regeneratingFp ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                 )}
                 Новый отпечаток
               </button>
@@ -1169,14 +1169,14 @@ export function ProfileInspector({
                     : "var(--bg-segmented)",
                   color: isRunning ? "#FFFFFF" : "var(--text-tertiary)",
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold hover:brightness-105 disabled:opacity-60 active:scale-[0.98] hig-transition cursor-pointer"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] text-[11.5px] font-semibold hover:brightness-105 disabled:opacity-60 active:scale-[0.98] hig-transition cursor-pointer whitespace-nowrap"
               >
                 {capturingFp ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Fingerprint className="w-3.5 h-3.5" />
+                  <Fingerprint className="w-3.5 h-3.5 shrink-0" />
                 )}
-                Проверить в браузере
+                Тест в браузере
               </button>
             </div>
 
@@ -1197,7 +1197,7 @@ export function ProfileInspector({
               >
                 <div className="flex items-center justify-between gap-2">
                   <div
-                    className="flex items-center gap-1.5 text-[12.5px] font-semibold"
+                    className="flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap min-w-0 truncate"
                     style={{
                       color: profile.fp_verdict?.matched
                         ? "var(--success-text)"
@@ -1205,13 +1205,15 @@ export function ProfileInspector({
                     }}
                   >
                     {profile.fp_verdict?.matched ? (
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     ) : (
-                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
                     )}
-                    {profile.fp_verdict?.matched
-                      ? "Отпечаток подтверждён (9/9)"
-                      : `Найдены расхождения (${profile.fp_verdict?.mismatches.length ?? 0})`}
+                    <span className="truncate">
+                      {profile.fp_verdict?.matched
+                        ? "Отпечаток подтверждён (9/9)"
+                        : `Найдены расхождения (${profile.fp_verdict?.mismatches.length ?? 0})`}
+                    </span>
                   </div>
                   {profile.fp_observed?.webdriver === false && (
                     <span
@@ -1219,7 +1221,7 @@ export function ProfileInspector({
                         backgroundColor: "var(--bg-card)",
                         color: "var(--success-text)",
                       }}
-                      className="px-2 py-0.5 rounded-full text-[10.5px] font-mono-tabular font-semibold"
+                      className="px-2 py-0.5 rounded-full text-[10px] font-mono-tabular font-semibold whitespace-nowrap shrink-0"
                     >
                       webdriver: false
                     </span>
@@ -1294,6 +1296,7 @@ export function ProfileInspector({
                 label="User-Agent"
                 value={profile.fingerprint.user_agent}
                 mono
+                stacked
               />
               <FpRow
                 label="Client Hints (Sec-CH-UA)"
@@ -1301,6 +1304,7 @@ export function ProfileInspector({
                   .map((b) => `"${b.brand}";v="${b.version}"`)
                   .join(", ")}
                 mono
+                stacked
               />
               <FpRow
                 label="Экран и DPR"
@@ -1310,6 +1314,7 @@ export function ProfileInspector({
               <FpRow
                 label="WebGL"
                 value={`${profile.fingerprint.webgl_vendor} · ${profile.fingerprint.webgl_renderer}`}
+                stacked
               />
               <FpRow
                 label="Ресурсы"
@@ -1743,18 +1748,36 @@ function FpRow({
   label,
   value,
   mono = false,
+  stacked = false,
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  stacked?: boolean;
 }) {
+  if (stacked) {
+    return (
+      <div className="px-3.5 py-2.5 space-y-1">
+        <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+          {label}
+        </div>
+        <div
+          className={`text-[11.5px] text-[var(--text-primary)] break-words leading-relaxed ${
+            mono ? "font-mono-tabular" : ""
+          }`}
+        >
+          {value}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
       <span className="text-[11.5px] text-[var(--text-tertiary)] shrink-0">
         {label}
       </span>
       <span
-        className={`text-right text-[11.5px] text-[var(--text-primary)] break-all leading-snug ${
+        className={`text-right text-[11.5px] text-[var(--text-primary)] break-words leading-snug ${
           mono ? "font-mono-tabular" : ""
         }`}
       >
