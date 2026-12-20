@@ -2,7 +2,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use antidebrowser_core::extensions::{
-    install_extension_from_archive, install_extension_from_dir, ExtensionError,
+    install_extension_from_archive, install_extension_from_dir,
+    install_extension_from_webstore as core_install_extension_from_webstore, ExtensionError,
 };
 use antidebrowser_core::fingerprint::regenerate_fingerprint_with_seed;
 use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, LauncherError};
@@ -111,7 +112,22 @@ impl From<RuntimeError> for CommandError {
 
 impl From<ExtensionError> for CommandError {
     fn from(err: ExtensionError) -> Self {
-        Self(format!("Ошибка установки расширения: {err}"))
+        let msg = match err {
+            ExtensionError::InvalidWebStoreInput(detail) => {
+                format!("Некорректная ссылка или ID Chrome Web Store: {detail}")
+            }
+            ExtensionError::WebStoreNotFound => {
+                "Расширение не найдено в Chrome Web Store или недоступно для скачивания".to_owned()
+            }
+            ExtensionError::WebStoreDownloadFailed(detail) => {
+                format!("Не удалось скачать расширение из Chrome Web Store: {detail}")
+            }
+            ExtensionError::ExtensionIdMismatch { expected, actual } => format!(
+                "Подпись CRX не совпадает с запрошенным расширением (ожидался {expected}, получен {actual})"
+            ),
+            other => format!("Ошибка установки расширения: {other}"),
+        };
+        Self(msg)
     }
 }
 
@@ -408,6 +424,18 @@ pub(crate) async fn install_extension_impl(
     .await
     .map_err(|e| CommandError::msg(format!("Сбой фоновой задачи установки расширения: {e}")))??;
 
+    state.store.upsert_extension(&record)?;
+    Ok(record)
+}
+
+pub(crate) async fn install_extension_from_webstore_impl(
+    state: &AppState,
+    input: &str,
+    endpoint_override: Option<&str>,
+) -> Result<ExtensionRecord, CommandError> {
+    let extensions_root = state.extensions_root();
+    let record =
+        core_install_extension_from_webstore(input, &extensions_root, endpoint_override).await?;
     state.store.upsert_extension(&record)?;
     Ok(record)
 }
@@ -715,6 +743,16 @@ pub async fn install_extension(
     path: String,
 ) -> Result<ExtensionRecord, String> {
     install_extension_impl(&state, &path)
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn install_extension_from_webstore(
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<ExtensionRecord, String> {
+    install_extension_from_webstore_impl(&state, &input, None)
         .await
         .map_err(String::from)
 }

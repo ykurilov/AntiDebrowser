@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
+  AlertCircle,
   Check,
   Copy,
   Cpu,
   Download,
   FileArchive,
   FolderOpen,
+  Globe,
   HardDrive,
   Loader2,
   Monitor,
@@ -50,6 +52,51 @@ interface SettingsModalProps {
   ) => void;
 }
 
+function extensionSourceMeta(source: string): {
+  label: string;
+  bg: string;
+  color: string;
+} {
+  const lower = source.trim().toLowerCase();
+  if (lower.startsWith("webstore:")) {
+    return {
+      label: "Web Store",
+      bg: "var(--accent-soft)",
+      color: "var(--accent)",
+    };
+  }
+  if (lower.startsWith("crx:") || lower.endsWith(".crx")) {
+    return {
+      label: "CRX",
+      bg: "var(--success-soft)",
+      color: "var(--success-text)",
+    };
+  }
+  if (
+    lower.startsWith("zip:") ||
+    lower.startsWith("archive:") ||
+    lower.endsWith(".zip")
+  ) {
+    return {
+      label: "ZIP",
+      bg: "var(--bg-segmented)",
+      color: "var(--text-secondary)",
+    };
+  }
+  if (lower.startsWith("builtin:")) {
+    return {
+      label: "Встроенное",
+      bg: "var(--bg-segmented)",
+      color: "var(--text-secondary)",
+    };
+  }
+  return {
+    label: "Папка",
+    bg: "var(--bg-segmented)",
+    color: "var(--text-secondary)",
+  };
+}
+
 export function SettingsModal({
   initialTab = "runtime",
   settings,
@@ -67,7 +114,14 @@ export function SettingsModal({
     "patched" | "cft" | null
   >(null);
   const [installingExt, setInstallingExt] = useState(false);
+  const [webstoreInput, setWebstoreInput] = useState("");
+  const [installingWebstore, setInstallingWebstore] = useState(false);
+  const [webstoreError, setWebstoreError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
 
   const downloading = downloadingKind !== null;
 
@@ -154,6 +208,27 @@ export function SettingsModal({
     });
     await onRefreshRuntimes();
     onNotify("success", "Кастомный Chromium подключён", picked);
+  };
+
+  const handleInstallFromWebstore = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = webstoreInput.trim();
+    if (!trimmed || installingWebstore || installingExt) return;
+
+    setInstallingWebstore(true);
+    setWebstoreError(null);
+    try {
+      const ext = await api.installExtensionFromWebstore(trimmed);
+      setWebstoreInput("");
+      await onRefreshExtensions();
+      onNotify("success", "Расширение установлено из Web Store", ext.name);
+    } catch (err) {
+      const msg = formatError(err);
+      setWebstoreError(msg);
+      onNotify("error", "Ошибка установки из Chrome Web Store", msg);
+    } finally {
+      setInstallingWebstore(false);
+    }
   };
 
   const handleInstallExtension = async (directory: boolean) => {
@@ -542,24 +617,105 @@ export function SettingsModal({
           {/* ======================== EXTENSIONS TAB ======================== */}
           {tab === "extensions" && (
             <>
+              {/* Chrome Web Store installer card */}
+              <form
+                onSubmit={(e) => void handleInstallFromWebstore(e)}
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start gap-2.5">
+                  <div
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                    className="w-8 h-8 rounded-[9px] flex items-center justify-center shrink-0 mt-0.5"
+                  >
+                    <Globe className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      Установить из Chrome Web Store
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                      Вставьте ссылку на расширение или его 32-символьный ID. CRX-архив скачается и пройдёт проверку подписи автоматически.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={webstoreInput}
+                    disabled={installingWebstore || installingExt}
+                    onChange={(e) => {
+                      setWebstoreInput(e.target.value);
+                      if (webstoreError) setWebstoreError(null);
+                    }}
+                    placeholder="Ссылка из Chrome Web Store или 32-символьный ID"
+                    className="hig-input flex-1 min-w-0 rounded-[10px] px-3 py-2 text-[12.5px] font-mono-tabular"
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      !webstoreInput.trim() || installingWebstore || installingExt
+                    }
+                    style={{ backgroundColor: "var(--accent)" }}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+                  >
+                    {installingWebstore ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Установка…
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        Установить
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {webstoreError && (
+                  <div
+                    style={{
+                      backgroundColor: "var(--danger-soft)",
+                      color: "var(--danger-text)",
+                    }}
+                    className="rounded-[9px] px-3 py-2 text-[11.5px] flex items-start gap-2 leading-snug"
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{webstoreError}</span>
+                  </div>
+                )}
+              </form>
+
+              {/* Local archive / unpacked directory install */}
               <div className="flex items-center flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={installingExt}
+                  disabled={installingExt || installingWebstore}
                   onClick={() => void handleInstallExtension(false)}
-                  style={{ backgroundColor: "var(--accent)" }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--bg-elevated)",
+                    border: "1px solid var(--border-strong)",
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
                 >
                   {installingExt ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
                   ) : (
-                    <FileArchive className="w-3.5 h-3.5" />
+                    <FileArchive className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                   )}
-                  Добавить архив (.zip / .crx)
+                  Добавить .zip / .crx
                 </button>
                 <button
                   type="button"
-                  disabled={installingExt}
+                  disabled={installingExt || installingWebstore}
                   onClick={() => void handleInstallExtension(true)}
                   style={{
                     backgroundColor: "var(--bg-elevated)",
@@ -581,42 +737,51 @@ export function SettingsModal({
                     }}
                     className="rounded-[12px] p-5 text-center text-[12.5px] text-[var(--text-secondary)]"
                   >
-                    Расширений пока нет. Добавьте .zip, .crx или распакованную папку.
+                    Расширений пока нет. Установите по ссылке из Chrome Web Store или добавьте .zip, .crx или распакованную папку.
                   </div>
                 ) : (
-                  extensions.map((ext) => (
-                    <div
-                      key={ext.id}
-                      style={{
-                        backgroundColor: "var(--bg-elevated)",
-                        border: "1px solid var(--border-hairline)",
-                      }}
-                      className="rounded-[12px] p-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <Puzzle className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                          <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                            {ext.name}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-center flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[var(--text-tertiary)]">
-                          <span>ID: {ext.extension_id}</span>
-                          <span className="truncate max-w-[260px]">
-                            Источник: {ext.source}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteExtension(ext)}
-                        title="Удалить расширение"
-                        className="p-2 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                  extensions.map((ext) => {
+                    const srcBadge = extensionSourceMeta(ext.source);
+                    return (
+                      <div
+                        key={ext.id}
+                        style={{
+                          backgroundColor: "var(--bg-elevated)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                        className="rounded-[12px] p-3.5 flex items-center justify-between gap-3"
                       >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center flex-wrap gap-2">
+                            <Puzzle className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                              {ext.name}
+                            </span>
+                            <span
+                              style={{
+                                backgroundColor: srcBadge.bg,
+                                color: srcBadge.color,
+                              }}
+                              className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0"
+                            >
+                              {srcBadge.label}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular tabular-nums text-[var(--text-tertiary)]">
+                            <span>ID: {ext.extension_id}</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteExtension(ext)}
+                          title="Удалить расширение"
+                          className="p-2 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </>

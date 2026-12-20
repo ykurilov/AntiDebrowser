@@ -77,6 +77,7 @@ interface ProfileInspectorProps {
   onTrashProfile: (profile: Profile) => void;
   onRestoreProfile: (profile: Profile) => void;
   onPurgeProfile: (profile: Profile) => void;
+  onOpenExtensionsSettings: () => void;
   onNotify: (
     kind: "success" | "error" | "warning" | "info",
     title: string,
@@ -110,6 +111,7 @@ export function ProfileInspector({
   onTrashProfile,
   onRestoreProfile,
   onPurgeProfile,
+  onOpenExtensionsSettings,
   onNotify,
 }: ProfileInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("overview");
@@ -855,13 +857,24 @@ export function ProfileInspector({
 
             {/* Extensions */}
             <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                <Puzzle className="w-3.5 h-3.5" />
-                Расширения профиля
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                  <Puzzle className="w-3.5 h-3.5" />
+                  Расширения профиля
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenExtensionsSettings}
+                  style={{ color: "var(--accent)" }}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-semibold hover:underline cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3 h-3" />
+                  Установить расширение…
+                </button>
               </div>
               {extensions.length === 0 ? (
                 <p className="text-[12px] text-[var(--text-tertiary)]">
-                  Установленных расширений нет. Добавьте их в «Настройки → Расширения».
+                  Установленных расширений нет. Нажмите «Установить расширение…», чтобы добавить из Chrome Web Store или файла.
                 </p>
               ) : (
                 <div className="space-y-1.5">

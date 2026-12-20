@@ -295,6 +295,11 @@ export const api = {
     return invoke<ExtensionRecord>("install_extension", { path });
   },
 
+  async installExtensionFromWebstore(input: string): Promise<ExtensionRecord> {
+    if (!isTauriRuntime()) return mockApi.installExtensionFromWebstore(input);
+    return invoke<ExtensionRecord>("install_extension_from_webstore", { input });
+  },
+
   async deleteExtension(id: string): Promise<void> {
     if (!isTauriRuntime()) return mockApi.deleteExtension(id);
     await invoke("delete_extension", { id });

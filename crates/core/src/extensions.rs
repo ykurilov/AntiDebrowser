@@ -7,12 +7,15 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use chrono::Utc;
 use p256::ecdsa::signature::Verifier as _;
 use prost::Message as ProstMessage;
+use reqwest::redirect::Policy as RedirectPolicy;
+use reqwest::StatusCode;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::RsaPublicKey;
 use serde_json::Value;
@@ -20,6 +23,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use spki::DecodePublicKey;
 use thiserror::Error;
+use url::Url;
 use uuid::Uuid;
 
 use crate::models::ExtensionRecord;
@@ -29,6 +33,9 @@ use crate::store::Store;
 
 const CRX_MAGIC: &[u8; 4] = b"Cr24";
 const CRX3_SIGNED_DATA_PREFIX: &[u8] = b"CRX3 SignedData\0";
+const WEBSTORE_CRX_BASE_URL: &str = "https://clients2.google.com/service/update2/crx";
+const WEBSTORE_PROD_VERSION: &str = "155.0.8059.85";
+const WEBSTORE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.85 Safari/537.36";
 
 /// Errors returned while validating, verifying, or installing Chromium extensions.
 #[derive(Debug, Error)]
@@ -57,6 +64,12 @@ pub enum ExtensionError {
     SignatureVerificationFailed(String),
     #[error("CRX extension ID mismatch: expected '{expected}', actual '{actual}'")]
     ExtensionIdMismatch { expected: String, actual: String },
+    #[error("Некорректная ссылка Chrome Web Store или 32-символьный ID: {0}")]
+    InvalidWebStoreInput(String),
+    #[error("Расширение не найдено в Chrome Web Store или недоступно для скачивания")]
+    WebStoreNotFound,
+    #[error("Не удалось скачать расширение из Chrome Web Store: {0}")]
+    WebStoreDownloadFailed(String),
 }
 
 /// Computes Chromium's canonical 32-character extension ID (`a..p` alphabet)
@@ -211,6 +224,209 @@ pub fn install_extension_from_archive(
         source: format!("{source_kind}:{}", archive_path.display()),
         created_at: Utc::now().timestamp_millis(),
     })
+}
+
+/// Validates and extracts a lowercase 32-character Chromium extension ID (`[a-p]{32}`)
+/// from either a raw ID or a Chrome Web Store detail URL.
+///
+/// Supported formats:
+/// - `<id>` (32 chars `a-p`, case-insensitive)
+/// - `https://chromewebstore.google.com/detail/<slug>/<id>`
+/// - `https://chromewebstore.google.com/detail/<id>`
+/// - `https://chrome.google.com/webstore/detail/<slug>/<id>`
+/// - `https://chrome.google.com/webstore/detail/<id>`
+///   (with optional trailing slash, query string, or fragment)
+pub fn parse_webstore_extension_id(input: &str) -> Result<String, ExtensionError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ExtensionError::InvalidWebStoreInput(
+            "введите ссылку из Chrome Web Store или 32-символьный ID расширения".to_owned(),
+        ));
+    }
+
+    if is_valid_extension_id(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        ExtensionError::InvalidWebStoreInput(
+            "ожидается ссылка chromewebstore.google.com / chrome.google.com/webstore или 32-символьный ID из букв a–p".to_owned(),
+        )
+    })?;
+
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(ExtensionError::InvalidWebStoreInput(
+            "поддерживаются только ссылки http:// и https://".to_owned(),
+        ));
+    }
+
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let stripped = trimmed_path.strip_prefix('/').unwrap_or(trimmed_path);
+    let segments: Vec<&str> = if stripped.is_empty() {
+        Vec::new()
+    } else {
+        stripped.split('/').collect()
+    };
+
+    let candidate_id = match host.as_str() {
+        "chromewebstore.google.com" => match segments.as_slice() {
+            ["detail", id] => Some(*id),
+            ["detail", slug, id] if !slug.is_empty() => Some(*id),
+            _ => None,
+        },
+        "chrome.google.com" => match segments.as_slice() {
+            ["webstore", "detail", id] => Some(*id),
+            ["webstore", "detail", slug, id] if !slug.is_empty() => Some(*id),
+            _ => None,
+        },
+        _ => {
+            return Err(ExtensionError::InvalidWebStoreInput(format!(
+                "неподдерживаемый домен '{host}' (ожидается chromewebstore.google.com или chrome.google.com)"
+            )));
+        }
+    };
+
+    match candidate_id {
+        Some(id) if is_valid_extension_id(id) => Ok(id.to_ascii_lowercase()),
+        _ => Err(ExtensionError::InvalidWebStoreInput(
+            "не удалось извлечь корректный 32-символьный ID расширения из ссылки".to_owned(),
+        )),
+    }
+}
+
+fn is_valid_extension_id(candidate: &str) -> bool {
+    candidate.len() == 32
+        && candidate
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
+}
+
+fn build_webstore_download_url(extension_id: &str, endpoint_override: Option<&str>) -> String {
+    let base = endpoint_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(WEBSTORE_CRX_BASE_URL);
+    let query = format!(
+        "response=redirect&prodversion={WEBSTORE_PROD_VERSION}&acceptformat=crx2,crx3&x=id%3D{extension_id}%26uc"
+    );
+
+    if base.contains("{id}") {
+        base.replace("{id}", extension_id)
+    } else if base.contains('?') {
+        format!("{base}&{query}")
+    } else {
+        format!("{base}?{query}")
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Downloads, cryptographically verifies, and installs a Chromium extension from Chrome Web Store
+/// by URL or 32-character extension ID.
+///
+/// - Follows HTTP redirects from Google's CRX update endpoint (`endpoint_override` allows offline mock tests).
+/// - Verifies HTTP 200 status, non-empty body, and `Cr24` magic bytes.
+/// - Runs full CRX2/CRX3 signature verification, `manifest.json` `"key"` injection, and `__MSG_*__` localization
+///   via [`install_extension_from_archive`].
+/// - Enforces strict cryptographic equality between the verified CRX ID and the requested `<id>`
+///   (cleaning up any extracted files if they do not match).
+pub async fn install_extension_from_webstore(
+    input: &str,
+    extensions_root: &Path,
+    endpoint_override: Option<&str>,
+) -> Result<ExtensionRecord, ExtensionError> {
+    let expected_id = parse_webstore_extension_id(input)?;
+    let download_url = build_webstore_download_url(&expected_id, endpoint_override);
+
+    let mut client_builder = reqwest::Client::builder()
+        .redirect(RedirectPolicy::limited(10))
+        .user_agent(WEBSTORE_USER_AGENT)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60));
+
+    if endpoint_override.is_some() {
+        client_builder = client_builder.no_proxy();
+    }
+
+    let client = client_builder.build().map_err(|e| {
+        ExtensionError::WebStoreDownloadFailed(format!("ошибка инициализации HTTP-клиента: {e}"))
+    })?;
+
+    let response = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| ExtensionError::WebStoreDownloadFailed(e.to_string()))?;
+
+    let status = response.status();
+    if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_FOUND {
+        return Err(ExtensionError::WebStoreNotFound);
+    }
+    if status != StatusCode::OK {
+        return Err(ExtensionError::WebStoreDownloadFailed(format!(
+            "сервер вернул статус HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| ExtensionError::WebStoreDownloadFailed(format!("ошибка чтения ответа: {e}")))?;
+
+    if bytes.is_empty() {
+        return Err(ExtensionError::WebStoreNotFound);
+    }
+    if bytes.len() < 4 || &bytes[..4] != CRX_MAGIC {
+        return Err(ExtensionError::InvalidCrxHeader(
+            "ответ Chrome Web Store не является CRX-архивом (ожидался заголовок Cr24)".to_owned(),
+        ));
+    }
+
+    let ext_root = extensions_root.to_path_buf();
+    let expected_id_owned = expected_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        // Pre-verify cryptographic signature and extension ID before writing into `extensions_root`
+        // so an ID mismatch can neither leave garbage nor overwrite a previously installed extension.
+        let verified = parse_and_verify_crx(&bytes)?;
+        if verified.extension_id != expected_id_owned {
+            return Err(ExtensionError::ExtensionIdMismatch {
+                expected: expected_id_owned,
+                actual: verified.extension_id,
+            });
+        }
+
+        let temp_crx = TempFileGuard(std::env::temp_dir().join(format!(
+            "antidebrowser-webstore-{}-{}.crx",
+            expected_id_owned,
+            Uuid::new_v4().simple()
+        )));
+        fs::write(&temp_crx.0, &bytes)?;
+
+        let mut record = install_extension_from_archive(&temp_crx.0, &ext_root)?;
+        if record.extension_id != expected_id_owned {
+            let _ = fs::remove_dir_all(&record.load_dir);
+            return Err(ExtensionError::ExtensionIdMismatch {
+                expected: expected_id_owned,
+                actual: record.extension_id,
+            });
+        }
+
+        record.source = format!("webstore:{expected_id_owned}");
+        Ok(record)
+    })
+    .await
+    .map_err(|e| {
+        ExtensionError::WebStoreDownloadFailed(format!("сбой фоновой задачи установки CRX: {e}"))
+    })?
 }
 
 /// Resolves absolute extension load directories for `--load-extension`, always placing
@@ -915,5 +1131,293 @@ mod tests {
         assert_eq!(dirs.len(), 2);
         assert_eq!(dirs[0], canonicalize_or_abs(&builtin));
         assert_eq!(dirs[1], canonicalize_or_abs(Path::new(&rec.load_dir)));
+    }
+
+    fn build_signed_crx3(files: &[(&str, &[u8])]) -> (String, Vec<u8>, Vec<u8>) {
+        let zip_bytes = build_zip_bytes(files);
+        let signing_key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let pubkey_der = signing_key
+            .verifying_key()
+            .to_public_key_der()
+            .expect("encode spki der")
+            .as_bytes()
+            .to_vec();
+        let expected_id = compute_extension_id_from_pubkey(&pubkey_der);
+        let crx_id = Sha256::digest(&pubkey_der)[..16].to_vec();
+
+        let signed_data = CrxSignedData {
+            crx_id: Some(crx_id),
+        };
+        let signed_header_data = signed_data.encode_to_vec();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(CRX3_SIGNED_DATA_PREFIX);
+        payload.extend_from_slice(&(signed_header_data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&signed_header_data);
+        payload.extend_from_slice(&zip_bytes);
+
+        let sig: p256::ecdsa::DerSignature = signing_key.sign(&payload);
+
+        let header = CrxFileHeader {
+            sha256_with_rsa: vec![],
+            sha256_with_ecdsa: vec![AsymmetricKeyProof {
+                public_key: Some(pubkey_der.clone()),
+                signature: Some(sig.as_bytes().to_vec()),
+            }],
+            signed_header_data: Some(signed_header_data),
+        };
+        let header_bytes = header.encode_to_vec();
+
+        let mut crx_bytes = Vec::new();
+        crx_bytes.extend_from_slice(CRX_MAGIC);
+        crx_bytes.extend_from_slice(&3u32.to_le_bytes());
+        crx_bytes.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        crx_bytes.extend_from_slice(&header_bytes);
+        crx_bytes.extend_from_slice(&zip_bytes);
+
+        (expected_id, pubkey_der, crx_bytes)
+    }
+
+    async fn spawn_mock_webstore_server(
+        responses: Vec<(u16, Vec<(String, String)>, Vec<u8>)>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock webstore listener");
+        let addr = listener.local_addr().expect("mock local_addr");
+
+        tokio::spawn(async move {
+            for (status, headers, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+
+                let reason = match status {
+                    200 => "OK",
+                    204 => "No Content",
+                    302 => "Found",
+                    404 => "Not Found",
+                    _ => "Status",
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+
+                let _ = stream.write_all(resp.as_bytes()).await;
+                if !body.is_empty() {
+                    let _ = stream.write_all(&body).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        format!("http://127.0.0.1:{}/service/update2/crx", addr.port())
+    }
+
+    #[test]
+    fn parse_webstore_extension_id_supports_all_valid_formats_and_rejects_invalid_inputs() {
+        let sample_id = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+        let upper_id = "CJPALHDLNBPafiamejdnhcphjbkeiagm";
+
+        // Raw 32-char IDs (lowercase, mixed-case, padded with whitespace)
+        assert_eq!(parse_webstore_extension_id(sample_id).unwrap(), sample_id);
+        assert_eq!(
+            parse_webstore_extension_id(&format!("  {upper_id}\n")).unwrap(),
+            sample_id
+        );
+
+        // New Chrome Web Store URLs (with and without slug, trailing slash, query, fragment)
+        assert_eq!(
+            parse_webstore_extension_id(&format!(
+                "https://chromewebstore.google.com/detail/ublock-origin/{sample_id}"
+            ))
+            .unwrap(),
+            sample_id
+        );
+        assert_eq!(
+            parse_webstore_extension_id(&format!(
+                "https://chromewebstore.google.com/detail/{upper_id}/?hl=ru&utm_source=ext#overview"
+            ))
+            .unwrap(),
+            sample_id
+        );
+
+        // Legacy Chrome Web Store URLs (with and without slug, trailing slash, query, fragment)
+        assert_eq!(
+            parse_webstore_extension_id(&format!(
+                "https://chrome.google.com/webstore/detail/ublock-origin/{sample_id}/?hl=en#reviews"
+            ))
+            .unwrap(),
+            sample_id
+        );
+        assert_eq!(
+            parse_webstore_extension_id(&format!(
+                "https://chrome.google.com/webstore/detail/{sample_id}"
+            ))
+            .unwrap(),
+            sample_id
+        );
+
+        // Invalid inputs
+        let invalid_cases = [
+            "",
+            "   ",
+            "shortid",
+            "cjpalhdlnbpafiamejdnhcphjbkeiagz", // 'z' outside a..p
+            "cjpalhdlnbpafiamejdnhcphjbkeiag0", // digit outside a..p
+            "cjpalhdlnbpafiamejdnhcphjbkeiagma", // 33 chars
+            "https://example.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            "https://chromewebstore.google.com/category/extensions",
+            "https://chromewebstore.google.com/detail/",
+            "https://chromewebstore.google.com/detail//cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            "https://chromewebstore.google.com/detail/ublock/cjpalhdlnbpafiamejdnhcphjbkeiagm/reviews",
+            "https://chrome.google.com/detail/cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            "ftp://chromewebstore.google.com/detail/cjpalhdlnbpafiamejdnhcphjbkeiagm",
+        ];
+
+        for bad in invalid_cases {
+            let err = parse_webstore_extension_id(bad).unwrap_err();
+            assert!(
+                matches!(err, ExtensionError::InvalidWebStoreInput(_)),
+                "expected InvalidWebStoreInput for '{bad}', got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_extension_from_webstore_downloads_verifies_injects_key_and_sets_source() {
+        let tmp = TempDirGuard::new("webstore-ok");
+        let root = tmp.path().join("extensions");
+
+        let (expected_id, pubkey_der, crx_bytes) = build_signed_crx3(&[
+            (
+                "manifest.json",
+                br#"{"manifest_version":3,"name":"__MSG_appName__","version":"1.2.3","default_locale":"en"}"#,
+            ),
+            (
+                "_locales/en/messages.json",
+                br#"{"appname":{"message":"WebStore Verified Shield"}}"#,
+            ),
+        ]);
+
+        // Test redirect (302 -> 200 CRX3) just like Google's update2/crx endpoint
+        let endpoint = spawn_mock_webstore_server(vec![
+            (
+                302,
+                vec![("Location".to_owned(), "/download/ext.crx".to_owned())],
+                Vec::new(),
+            ),
+            (
+                200,
+                vec![(
+                    "Content-Type".to_owned(),
+                    "application/x-chrome-extension".to_owned(),
+                )],
+                crx_bytes,
+            ),
+        ])
+        .await;
+
+        let webstore_url =
+            format!("https://chromewebstore.google.com/detail/verified-shield/{expected_id}?hl=ru");
+        let rec = install_extension_from_webstore(&webstore_url, &root, Some(&endpoint))
+            .await
+            .expect("install from mock webstore");
+
+        assert_eq!(rec.id, expected_id);
+        assert_eq!(rec.extension_id, expected_id);
+        assert_eq!(rec.name, "WebStore Verified Shield");
+        assert_eq!(rec.source, format!("webstore:{expected_id}"));
+
+        let manifest_path = Path::new(&rec.load_dir).join("manifest.json");
+        assert!(manifest_path.is_file());
+        let installed_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            installed_manifest["key"].as_str(),
+            Some(BASE64_STANDARD.encode(&pubkey_der).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn install_extension_from_webstore_rejects_mismatched_crx_id_without_leaving_files() {
+        let tmp = TempDirGuard::new("webstore-mismatch");
+        let root = tmp.path().join("extensions");
+        fs::create_dir_all(&root).unwrap();
+
+        let (actual_id, _pubkey_der, crx_bytes) = build_signed_crx3(&[(
+            "manifest.json",
+            br#"{"manifest_version":3,"name":"Foreign Extension","version":"1.0"}"#,
+        )]);
+
+        // Request a completely different valid 32-char ID
+        let requested_id = if actual_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        } else {
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        };
+
+        let endpoint = spawn_mock_webstore_server(vec![(200, vec![], crx_bytes)]).await;
+
+        let err = install_extension_from_webstore(requested_id, &root, Some(&endpoint))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ExtensionError::ExtensionIdMismatch {
+                    ref expected,
+                    ref actual
+                } if expected == requested_id && actual == &actual_id
+            ),
+            "expected ExtensionIdMismatch, got {err:?}"
+        );
+
+        // Verify zero leftover files or directories in extensions_root
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            leftovers.is_empty(),
+            "extensions_root must remain clean on ID mismatch, found: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_extension_from_webstore_returns_clear_error_on_http_204() {
+        let tmp = TempDirGuard::new("webstore-204");
+        let root = tmp.path().join("extensions");
+
+        let endpoint = spawn_mock_webstore_server(vec![(204, vec![], Vec::new())]).await;
+        let err = install_extension_from_webstore(
+            "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            &root,
+            Some(&endpoint),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, ExtensionError::WebStoreNotFound),
+            "expected WebStoreNotFound on HTTP 204, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Расширение не найдено в Chrome Web Store или недоступно для скачивания"),
+            "unexpected error text: {err}"
+        );
+        assert!(!root.exists());
     }
 }

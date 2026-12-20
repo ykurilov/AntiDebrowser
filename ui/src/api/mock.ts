@@ -1268,15 +1268,102 @@ export const mockApi = {
     await delay(260);
     const basename = path.split("/").pop() || "Custom Extension";
     const cleanName = basename.replace(/\.(zip|crx)$/i, "");
+    const lower = basename.toLowerCase();
+    const sourcePrefix = lower.endsWith(".crx")
+      ? "crx"
+      : lower.endsWith(".zip")
+        ? "zip"
+        : "dir";
     const record: ExtensionRecord = {
       id: `ext-${Date.now()}`,
       name: cleanName,
       extension_id: Math.random().toString(36).slice(2).padEnd(32, "a").slice(0, 32),
       load_dir: `~/Library/Application Support/com.antidebrowser.desktop/extensions/${cleanName}`,
-      source: path,
+      source: `${sourcePrefix}:${path}`,
       created_at: Math.floor(Date.now() / 1000),
     };
     mockExtensions = [...mockExtensions, record];
+    return structuredClone(record);
+  },
+
+  async installExtensionFromWebstore(input: string): Promise<ExtensionRecord> {
+    await delay(420);
+    const trimmed = input.trim();
+    const idRe = /^[a-pA-P]{32}$/;
+    let extId: string | null = null;
+    let slug: string | null = null;
+
+    if (idRe.test(trimmed)) {
+      extId = trimmed.toLowerCase();
+    } else {
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol === "https:" || u.protocol === "http:") {
+          const host = u.hostname.toLowerCase();
+          const segments = u.pathname
+            .replace(/\/+$/, "")
+            .replace(/^\/+/, "")
+            .split("/")
+            .filter((s) => s.length > 0);
+          if (host === "chromewebstore.google.com") {
+            if (segments.length === 2 && segments[0] === "detail" && idRe.test(segments[1]!)) {
+              extId = segments[1]!.toLowerCase();
+            } else if (
+              segments.length === 3 &&
+              segments[0] === "detail" &&
+              idRe.test(segments[2]!)
+            ) {
+              slug = segments[1]!;
+              extId = segments[2]!.toLowerCase();
+            }
+          } else if (host === "chrome.google.com") {
+            if (
+              segments.length === 3 &&
+              segments[0] === "webstore" &&
+              segments[1] === "detail" &&
+              idRe.test(segments[2]!)
+            ) {
+              extId = segments[2]!.toLowerCase();
+            } else if (
+              segments.length === 4 &&
+              segments[0] === "webstore" &&
+              segments[1] === "detail" &&
+              idRe.test(segments[3]!)
+            ) {
+              slug = segments[2]!;
+              extId = segments[3]!.toLowerCase();
+            }
+          }
+        }
+      } catch {
+        // Handled below
+      }
+    }
+
+    if (!extId) {
+      throw new Error(
+        "Некорректная ссылка или ID Chrome Web Store: введите ссылку chromewebstore.google.com или 32-символьный ID из букв a–p",
+      );
+    }
+
+    const displayName = slug
+      ? decodeURIComponent(slug)
+          .replace(/[-_]+/g, " ")
+          .replace(/\b\w/g, (ch) => ch.toUpperCase())
+      : `Web Store Extension (${extId.slice(0, 8)})`;
+
+    const record: ExtensionRecord = {
+      id: extId,
+      name: displayName,
+      extension_id: extId,
+      load_dir: `~/Library/Application Support/com.antidebrowser.desktop/extensions/${extId}`,
+      source: `webstore:${extId}`,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    mockExtensions = [
+      record,
+      ...mockExtensions.filter((e) => e.id !== record.id && e.extension_id !== record.extension_id),
+    ];
     return structuredClone(record);
   },
 

@@ -142,6 +142,7 @@ pub fn run() -> i32 {
             commands::delete_group,
             commands::list_extensions,
             commands::install_extension,
+            commands::install_extension_from_webstore,
             commands::delete_extension,
             commands::list_runtimes,
             commands::download_cft_runtime,
@@ -574,6 +575,19 @@ mod tests {
         commands::delete_extension_impl(&state, &rec.id).expect("delete extension");
         assert!(state.store.list_extensions().unwrap().is_empty());
         assert!(!PathBuf::from(&rec.load_dir).exists());
+
+        // Invalid Chrome Web Store input must return a clear Russian error
+        let ws_err = commands::install_extension_from_webstore_impl(
+            &state,
+            "https://example.com/not-a-webstore-url",
+            None,
+        )
+        .await
+        .expect_err("invalid webstore url must fail");
+        assert!(
+            ws_err.into_string().contains("Chrome Web Store"),
+            "expected Russian Chrome Web Store validation message"
+        );
     }
 
     #[tokio::test]

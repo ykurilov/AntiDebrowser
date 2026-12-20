@@ -22,7 +22,6 @@ import type {
   RuntimeDownloadProgress,
   RuntimeInfo,
   SettingsTab,
-  ThemePreference,
   ToastMessage,
   ViewMode,
 } from "./types";
@@ -331,13 +330,6 @@ export function App() {
     [notify],
   );
 
-  const handleChangeTheme = useCallback(
-    (theme: ThemePreference) => {
-      void handleSaveSettings({ ...settings, theme });
-    },
-    [handleSaveSettings, settings],
-  );
-
   const handleCreateProfile = useCallback(
     async (input: ProfileCreateInput) => {
       const created = await api.createProfile(input);
@@ -642,7 +634,6 @@ export function App() {
         groupCounts={groupCounts}
         tags={tags}
         activeRuntime={activeRuntime}
-        theme={settings.theme}
         isPreviewMode={isPreviewMode}
         onSelectSection={setActiveSection}
         onSelectGroup={setSelectedGroup}
@@ -650,11 +641,6 @@ export function App() {
         onCreateGroup={handleCreateGroup}
         onRenameGroup={handleRenameGroup}
         onDeleteGroup={handleDeleteGroup}
-        onOpenSettings={(t = "runtime") => {
-          setSettingsTab(t);
-          setSettingsOpen(true);
-        }}
-        onChangeTheme={handleChangeTheme}
       />
 
       {/* Center Panel: Top Toolbar (56px) + Profile Workspace */}
@@ -734,6 +720,10 @@ export function App() {
           onTrashProfile={(p) => void handleTrashProfile(p)}
           onRestoreProfile={(p) => void handleRestoreProfile(p)}
           onPurgeProfile={(p) => void handlePurgeProfile(p)}
+          onOpenExtensionsSettings={() => {
+            setSettingsTab("extensions");
+            setSettingsOpen(true);
+          }}
           onNotify={notify}
         />
       )}

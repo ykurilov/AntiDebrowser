@@ -1,26 +1,17 @@
 import { useState } from "react";
 import {
   Check,
-  Cpu,
   Folder,
   FolderPlus,
   Layers,
-  Monitor,
-  Moon,
   Pencil,
   Pin,
   PlayCircle,
-  Sun,
   Tag,
   Trash2,
   X,
 } from "lucide-react";
-import type {
-  GroupRecord,
-  NavSection,
-  RuntimeInfo,
-  ThemePreference,
-} from "../types";
+import type { GroupRecord, NavSection, RuntimeInfo } from "../types";
 import { BrandLogo } from "./BrandLogo";
 
 interface SidebarProps {
@@ -37,7 +28,6 @@ interface SidebarProps {
   groupCounts: Record<string, number>;
   tags: Array<{ name: string; count: number }>;
   activeRuntime: RuntimeInfo | null;
-  theme: ThemePreference;
   isPreviewMode: boolean;
   onSelectSection: (section: NavSection) => void;
   onSelectGroup: (groupName: string | null) => void;
@@ -45,8 +35,6 @@ interface SidebarProps {
   onCreateGroup: (name: string) => Promise<void>;
   onRenameGroup: (oldName: string, newName: string) => Promise<void>;
   onDeleteGroup: (name: string) => Promise<void>;
-  onOpenSettings: (tab?: "runtime" | "extensions" | "general") => void;
-  onChangeTheme: (theme: ThemePreference) => void;
 }
 
 export function Sidebar({
@@ -58,7 +46,6 @@ export function Sidebar({
   groupCounts,
   tags,
   activeRuntime,
-  theme,
   isPreviewMode,
   onSelectSection,
   onSelectGroup,
@@ -66,8 +53,6 @@ export function Sidebar({
   onCreateGroup,
   onRenameGroup,
   onDeleteGroup,
-  onOpenSettings,
-  onChangeTheme,
 }: SidebarProps) {
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
@@ -114,16 +99,6 @@ export function Sidebar({
     { id: "trash", label: "Корзина", count: counts.trash, icon: Trash2 },
   ];
 
-  const themeOptions: Array<{
-    id: ThemePreference;
-    label: string;
-    icon: typeof Monitor;
-  }> = [
-    { id: "system", label: "Авто", icon: Monitor },
-    { id: "light", label: "Светлая", icon: Sun },
-    { id: "dark", label: "Тёмная", icon: Moon },
-  ];
-
   return (
     <aside
       style={{
@@ -162,7 +137,7 @@ export function Sidebar({
       </div>
 
       {/* Scrollable navigation body */}
-      <div className="flex-1 overflow-y-auto mac-scroll px-2.5 py-1 space-y-5">
+      <div className="flex-1 overflow-y-auto mac-scroll px-2.5 pt-1 pb-4 space-y-5">
         {/* Primary Sections */}
         <nav aria-label="Разделы" className="space-y-0.5">
           {navItems.map((item) => {
@@ -442,85 +417,6 @@ export function Sidebar({
             </div>
           </div>
         )}
-      </div>
-
-      {/* Bottom Engine Card + Theme Segmented Control */}
-      <div
-        style={{ borderTop: "1px solid var(--border-hairline)" }}
-        className="p-3 space-y-2.5 shrink-0"
-      >
-        <button
-          type="button"
-          onClick={() => onOpenSettings("runtime")}
-          className="hig-card w-full rounded-[12px] p-2.5 text-left flex items-center gap-2.5 hig-transition active:scale-[0.985] cursor-pointer"
-        >
-          <div
-            style={{
-              backgroundColor: activeRuntime
-                ? "var(--success-soft)"
-                : "var(--warning-soft)",
-              color: activeRuntime ? "var(--success-text)" : "var(--warning-text)",
-            }}
-            className="w-8 h-8 rounded-[9px] flex items-center justify-center shrink-0"
-          >
-            <Cpu className="w-4 h-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span
-                className="w-2 h-2 rounded-full shrink-0"
-                style={{
-                  backgroundColor: activeRuntime
-                    ? "var(--success)"
-                    : "var(--warning)",
-                }}
-              />
-              <span className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">
-                Движок Chromium
-              </span>
-            </div>
-            <p className="text-[12px] font-semibold text-[var(--text-primary)] truncate mt-0.5 tabular-nums">
-              {activeRuntime
-                ? activeRuntime.name
-                : "Не установлен — настроить"}
-            </p>
-          </div>
-        </button>
-
-        {/* Apple 3-way Theme Switcher */}
-        <div
-          style={{ backgroundColor: "var(--bg-segmented)" }}
-          className="grid grid-cols-3 gap-0.5 p-[3px] rounded-[10px]"
-          role="radiogroup"
-          aria-label="Тема оформления"
-        >
-          {themeOptions.map((opt) => {
-            const Icon = opt.icon;
-            const active = theme === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => onChangeTheme(opt.id)}
-                style={{
-                  backgroundColor: active
-                    ? "var(--bg-segmented-active)"
-                    : "transparent",
-                  boxShadow: active ? "var(--shadow-segmented)" : "none",
-                  color: active
-                    ? "var(--text-primary)"
-                    : "var(--text-secondary)",
-                }}
-                className="flex items-center justify-center gap-[3px] py-1.5 px-1 rounded-[7.5px] text-[10.5px] font-medium hig-transition active:scale-[0.97] cursor-pointer whitespace-nowrap"
-              >
-                <Icon className="w-[11px] h-[11px] shrink-0" />
-                <span>{opt.label}</span>
-              </button>
-            );
-          })}
-        </div>
       </div>
     </aside>
   );
