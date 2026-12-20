@@ -7,6 +7,7 @@ use antidebrowser_core::extensions::{
 };
 use antidebrowser_core::fingerprint::regenerate_fingerprint_with_seed;
 use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, LauncherError};
+use antidebrowser_core::local_api::runtime_descriptor_path;
 use antidebrowser_core::locale;
 use antidebrowser_core::models::{
     AppSettings, CloneMode, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
@@ -181,6 +182,41 @@ pub struct FingerprintAttestationPayload {
     pub observed: ObservedFingerprint,
     pub verdict: FingerprintVerdict,
     pub profile: Profile,
+}
+
+/// Number of MCP tools exposed by the bundled `antidebrowser-mcp` binary.
+pub const MCP_TOOLS_COUNT: usize = 19;
+
+/// Default fallback path to `antidebrowser-mcp` when not running from an `.app` bundle.
+pub const FALLBACK_MCP_BINARY_PATH: &str =
+    "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+
+/// Status and ready-to-copy MCP client configuration returned by `get_mcp_status`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct McpStatusPayload {
+    pub ready: bool,
+    pub port: Option<u16>,
+    pub binary_path: String,
+    pub runtime_file: String,
+    pub tools_count: usize,
+    pub config_json: String,
+}
+
+#[derive(Serialize)]
+struct McpConfigSnippet<'a> {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: McpServersMap<'a>,
+}
+
+#[derive(Serialize)]
+struct McpServersMap<'a> {
+    antidebrowser: McpServerEntry<'a>,
+}
+
+#[derive(Serialize)]
+struct McpServerEntry<'a> {
+    command: &'a str,
+    args: [&'a str; 0],
 }
 
 // ============================================================================
@@ -474,6 +510,49 @@ pub(crate) fn save_settings_impl(
     }
     state.store.save_settings(&settings)?;
     Ok(state.store.get_settings(&default_dir)?)
+}
+
+pub(crate) fn resolve_mcp_binary_path_from(current_exe: Option<&Path>) -> String {
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("antidebrowser-mcp");
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    FALLBACK_MCP_BINARY_PATH.to_owned()
+}
+
+pub(crate) fn build_mcp_config_json(binary_path: &str) -> String {
+    let snippet = McpConfigSnippet {
+        mcp_servers: McpServersMap {
+            antidebrowser: McpServerEntry {
+                command: binary_path,
+                args: [],
+            },
+        },
+    };
+    serde_json::to_string_pretty(&snippet).unwrap_or_default()
+}
+
+pub(crate) fn get_mcp_status_impl(state: &AppState) -> McpStatusPayload {
+    let port = state.local_api_port();
+    let current_exe = std::env::current_exe().ok();
+    let binary_path = resolve_mcp_binary_path_from(current_exe.as_deref());
+    let runtime_file = runtime_descriptor_path(&state.data_dir)
+        .to_string_lossy()
+        .into_owned();
+    let config_json = build_mcp_config_json(&binary_path);
+
+    McpStatusPayload {
+        ready: port.is_some(),
+        port,
+        binary_path,
+        runtime_file,
+        tools_count: MCP_TOOLS_COUNT,
+        config_json,
+    }
 }
 
 // ============================================================================
@@ -828,4 +907,9 @@ pub fn save_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     save_settings_impl(&state, settings).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn get_mcp_status(state: State<'_, AppState>) -> Result<McpStatusPayload, String> {
+    Ok(get_mcp_status_impl(&state))
 }

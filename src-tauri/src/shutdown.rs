@@ -78,6 +78,7 @@ pub fn handle_close_requested(window: &Window, api: &CloseRequestApi) {
             #[cfg(not(target_os = "macos"))]
             {
                 state.cancel_bg.cancel();
+                state.shutdown_local_api().await;
                 app.exit(0);
             }
             return;
@@ -110,6 +111,7 @@ pub fn handle_close_requested(window: &Window, api: &CloseRequestApi) {
         );
         state.cancel_bg.cancel();
         let _ = win.hide();
+        state.shutdown_local_api().await;
         state.launcher.stop_all_graceful().await;
         app.exit(0);
     });
@@ -127,9 +129,15 @@ pub fn handle_app_exit(app: &AppHandle) {
     state.cancel_bg.cancel();
     state.closing.store(true, Ordering::Release);
 
+    let local_api = state.take_local_api();
     let launcher = Arc::clone(&state.launcher);
-    tracing::info!("AntiDebrowser exiting; ensuring all Chromium profiles stop gracefully");
+    tracing::info!(
+        "AntiDebrowser exiting; shutting down local MCP API and stopping Chromium profiles gracefully"
+    );
     tauri::async_runtime::block_on(async move {
+        if let Some(api) = local_api {
+            api.shutdown().await;
+        }
         launcher.stop_all_graceful().await;
     });
 }

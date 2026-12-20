@@ -6,6 +6,7 @@ import type {
   ExtensionRecord,
   FingerprintConfig,
   GroupRecord,
+  McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
   PlatformOs,
@@ -1479,6 +1480,32 @@ export const mockApi = {
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
     mockSettings = structuredClone(settings);
     return structuredClone(mockSettings);
+  },
+
+  async getMcpStatus(): Promise<McpStatusPayload> {
+    const binaryPath =
+      "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+    const configJson = JSON.stringify(
+      {
+        mcpServers: {
+          antidebrowser: {
+            command: binaryPath,
+            args: [],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    return {
+      ready: true,
+      port: 49152,
+      binary_path: binaryPath,
+      runtime_file:
+        "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json",
+      tools_count: 19,
+      config_json: configJson,
+    };
   },
 };
 

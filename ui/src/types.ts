@@ -330,11 +330,20 @@ export interface CaptureFingerprintResult {
   verdict: FingerprintVerdict | null;
 }
 
+export interface McpStatusPayload {
+  ready: boolean;
+  port: number | null;
+  binary_path: string;
+  runtime_file: string;
+  tools_count: number;
+  config_json: string;
+}
+
 // UI-specific navigation & view state types
 export type NavSection = "all" | "running" | "keep_open" | "trash";
 export type ViewMode = "cards" | "table";
 export type InspectorTab = "overview" | "proxy" | "fingerprint" | "session";
-export type SettingsTab = "runtime" | "extensions" | "general";
+export type SettingsTab = "runtime" | "extensions" | "mcp" | "general";
 
 export interface ToastMessage {
   id: string;

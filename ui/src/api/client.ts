@@ -10,6 +10,7 @@ import type {
   FingerprintConfig,
   FingerprintVerdict,
   GroupRecord,
+  McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
   PlatformOs,
@@ -328,6 +329,11 @@ export const api = {
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
     if (!isTauriRuntime()) return mockApi.saveSettings(settings);
     return invoke<AppSettings>("save_settings", { settings });
+  },
+
+  async getMcpStatus(): Promise<McpStatusPayload> {
+    if (!isTauriRuntime()) return mockApi.getMcpStatus();
+    return invoke<McpStatusPayload>("get_mcp_status");
   },
 
   async pickFile(options: {

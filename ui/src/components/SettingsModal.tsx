@@ -12,9 +12,11 @@ import {
   Loader2,
   Monitor,
   Moon,
+  Plug,
   Puzzle,
   Settings2,
   Sun,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -22,6 +24,7 @@ import { api, formatError } from "../api/client";
 import type {
   AppSettings,
   ExtensionRecord,
+  McpStatusPayload,
   RuntimeDownloadProgress,
   RuntimeInfo,
   SettingsTab,
@@ -118,10 +121,45 @@ export function SettingsModal({
   const [installingWebstore, setInstallingWebstore] = useState(false);
   const [webstoreError, setWebstoreError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusPayload | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [copiedMcpBinary, setCopiedMcpBinary] = useState(false);
+  const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (tab !== "mcp") return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const loadStatus = async (initial: boolean) => {
+      if (initial) setMcpLoading(true);
+      try {
+        const status = await api.getMcpStatus();
+        if (cancelled) return;
+        setMcpStatus(status);
+        if (!status.ready) {
+          timer = window.setTimeout(() => void loadStatus(false), 1500);
+        }
+      } catch (err) {
+        if (!cancelled && initial) {
+          onNotify("error", "Не удалось получить статус MCP", formatError(err));
+        }
+      } finally {
+        if (!cancelled && initial) setMcpLoading(false);
+      }
+    };
+
+    void loadStatus(true);
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [tab, onNotify]);
 
   const downloading = downloadingKind !== null;
 
@@ -272,6 +310,34 @@ export function SettingsModal({
     }
   };
 
+  const handleCopyMcpBinary = async () => {
+    if (!mcpStatus) return;
+    try {
+      await navigator.clipboard.writeText(mcpStatus.binary_path);
+      setCopiedMcpBinary(true);
+      window.setTimeout(() => setCopiedMcpBinary(false), 1800);
+      onNotify("success", "Путь к antidebrowser-mcp скопирован", mcpStatus.binary_path);
+    } catch {
+      onNotify("info", "Путь к antidebrowser-mcp", mcpStatus.binary_path);
+    }
+  };
+
+  const handleCopyMcpConfig = async () => {
+    if (!mcpStatus) return;
+    try {
+      await navigator.clipboard.writeText(mcpStatus.config_json);
+      setCopiedMcpConfig(true);
+      window.setTimeout(() => setCopiedMcpConfig(false), 2000);
+      onNotify(
+        "success",
+        "Конфиг MCP скопирован",
+        "Вставьте JSON в настройки Claude Code, Codex, Antigravity или Paseo",
+      );
+    } catch {
+      onNotify("info", "Конфиг MCP", mcpStatus.binary_path);
+    }
+  };
+
   const progressPercent =
     downloadProgress && downloadProgress.total_bytes
       ? Math.min(
@@ -290,6 +356,7 @@ export function SettingsModal({
   }> = [
     { id: "runtime", label: "Движок Chromium", icon: Cpu },
     { id: "extensions", label: "Расширения", icon: Puzzle },
+    { id: "mcp", label: "MCP", icon: Plug },
     { id: "general", label: "Общие", icon: Settings2 },
   ];
 
@@ -342,7 +409,7 @@ export function SettingsModal({
 
           <div
             style={{ backgroundColor: "var(--bg-segmented)" }}
-            className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
+            className="grid grid-cols-4 gap-1 p-[3px] rounded-[10px]"
           >
             {tabs.map((t) => {
               const Icon = t.icon;
@@ -361,10 +428,10 @@ export function SettingsModal({
                       ? "var(--text-primary)"
                       : "var(--text-secondary)",
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-[7.5px] text-[12px] font-semibold hig-transition cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 py-1.5 px-1.5 rounded-[7.5px] text-[12px] font-semibold whitespace-nowrap hig-transition cursor-pointer"
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  {t.label}
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.label}</span>
                 </button>
               );
             })}
@@ -785,6 +852,189 @@ export function SettingsModal({
                 )}
               </div>
             </>
+          )}
+
+          {/* ======================== MCP TAB ======================== */}
+          {tab === "mcp" && (
+            <div className="space-y-4">
+              {/* Local MCP Bridge Status Card */}
+              <div
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-4 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      style={{
+                        backgroundColor: mcpStatus?.ready
+                          ? "var(--success-soft)"
+                          : "var(--bg-segmented)",
+                        color: mcpStatus?.ready
+                          ? "var(--success-text)"
+                          : "var(--text-secondary)",
+                      }}
+                      className="w-8 h-8 rounded-[9px] flex items-center justify-center shrink-0"
+                    >
+                      <Plug className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        Локальный MCP-мост AntiDebrowser
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-0.5 text-[12px] font-medium">
+                        {mcpStatus?.ready && mcpStatus.port ? (
+                          <>
+                            <span
+                              style={{
+                                backgroundColor: "var(--success)",
+                                boxShadow: "var(--running-glow)",
+                              }}
+                              className="w-2 h-2 rounded-full shrink-0"
+                            />
+                            <span
+                              style={{ color: "var(--success-text)" }}
+                              className="font-mono-tabular"
+                            >
+                              Активен • 127.0.0.1:{mcpStatus.port}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin text-[var(--text-tertiary)]" />
+                            <span className="text-[var(--text-secondary)]">
+                              Запускается…
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-semibold font-mono-tabular shrink-0"
+                  >
+                    {mcpStatus?.tools_count ?? 19} инструментов
+                  </span>
+                </div>
+
+                <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                  19 инструментов для Claude Code, Codex, Antigravity и Paseo — управление профилями, вкладками, кликами, снапшотами и скриншотами без перехвата фокуса окна и с поддержкой Keep Open.
+                </p>
+              </div>
+
+              {/* Binary path */}
+              <div
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-3.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                    <Terminal className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                    Бинарник MCP-сервера
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!mcpStatus || mcpLoading}
+                    onClick={() => void handleCopyMcpBinary()}
+                    style={{
+                      backgroundColor: "var(--bg-card)",
+                      border: "1px solid var(--border-strong)",
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+                  >
+                    {copiedMcpBinary ? (
+                      <>
+                        <Check
+                          className="w-3 h-3"
+                          style={{ color: "var(--success-text)" }}
+                        />
+                        Скопировано!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-[var(--text-secondary)]" />
+                        Скопировать путь
+                      </>
+                    )}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  value={
+                    mcpStatus?.binary_path ??
+                    "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp"
+                  }
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="hig-input w-full rounded-[9px] px-3 py-1.5 text-[11.5px] font-mono-tabular text-[var(--text-secondary)]"
+                />
+              </div>
+
+              {/* Ready-to-copy JSON config */}
+              <div
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                }}
+                className="rounded-[12px] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                    Конфигурация MCP (JSON)
+                  </span>
+                  <span className="text-[11px] text-[var(--text-tertiary)]">
+                    Claude Code · Codex · Antigravity · Paseo
+                  </span>
+                </div>
+
+                <pre
+                  style={{
+                    backgroundColor: "var(--bg-card)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                  className="rounded-[10px] px-3 py-2.5 text-[11px] font-mono-tabular text-[var(--text-primary)] overflow-x-auto leading-relaxed select-all"
+                >
+                  {mcpStatus?.config_json ??
+                    `{\n  "mcpServers": {\n    "antidebrowser": {\n      "command": "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp",\n      "args": []\n    }\n  }\n}`}
+                </pre>
+
+                <div className="flex items-center justify-between gap-3 pt-0.5">
+                  <span className="text-[11px] font-mono-tabular text-[var(--text-tertiary)] truncate">
+                    {mcpStatus?.runtime_file ??
+                      "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!mcpStatus || mcpLoading}
+                    onClick={() => void handleCopyMcpConfig()}
+                    style={{ backgroundColor: "var(--accent)" }}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+                  >
+                    {copiedMcpConfig ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                        Скопировано!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Скопировать конфиг MCP
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           {/* ======================== GENERAL TAB ======================== */}

@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use antidebrowser_core::launcher::Launcher;
+use antidebrowser_core::local_api::LocalApiHandle;
 use antidebrowser_core::runtime::{extract_chromium_major, resolve_active_runtime};
 use antidebrowser_core::store::{Store, StoreError};
 use antidebrowser_core::APP_IDENTIFIER;
@@ -18,6 +19,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub cancel_bg: CancellationToken,
     pub closing: AtomicBool,
+    pub local_api: Mutex<Option<LocalApiHandle>>,
 }
 
 impl AppState {
@@ -34,7 +36,55 @@ impl AppState {
             data_dir,
             cancel_bg: CancellationToken::new(),
             closing: AtomicBool::new(false),
+            local_api: Mutex::new(None),
         })
+    }
+
+    /// Starts the authenticated loopback MCP control API and stores its handle in state.
+    pub async fn start_local_api(&self, app_version: String) -> std::io::Result<u16> {
+        let handle = LocalApiHandle::start(
+            Arc::clone(&self.store),
+            Arc::clone(&self.launcher),
+            self.data_dir.clone(),
+            app_version,
+        )
+        .await?;
+        let port = handle.port();
+        let previous = {
+            let mut guard = self
+                .local_api
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.replace(handle)
+        };
+        if let Some(prev) = previous {
+            prev.shutdown().await;
+        }
+        Ok(port)
+    }
+
+    /// Removes and returns the running [`LocalApiHandle`], if present.
+    pub fn take_local_api(&self) -> Option<LocalApiHandle> {
+        self.local_api
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Gracefully stops the running local control API and removes its descriptor if generation matches.
+    pub async fn shutdown_local_api(&self) {
+        if let Some(handle) = self.take_local_api() {
+            handle.shutdown().await;
+        }
+    }
+
+    /// Returns the loopback TCP port of the running local control API, if active.
+    pub fn local_api_port(&self) -> Option<u16> {
+        self.local_api
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(LocalApiHandle::port)
     }
 
     /// Returns `data_dir` as a UTF-8 string (lossy fallback for non-UTF-8 OS paths).

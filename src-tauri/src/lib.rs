@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuil
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-pub use commands::{BootstrapPayload, FingerprintAttestationPayload, PingResponse};
+pub use commands::{BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse};
 use state::{default_data_dir, AppState};
 
 /// Tracks whether the user explicitly asked to show the window before initial setup finishes.
@@ -149,6 +149,7 @@ pub fn run() -> i32 {
             commands::download_patched_chromium_runtime,
             commands::get_settings,
             commands::save_settings,
+            commands::get_mcp_status,
         ])
         .setup(move |app| {
             let data_dir = default_data_dir();
@@ -156,6 +157,27 @@ pub fn run() -> i32 {
                 tracing::error!(data_dir = %data_dir.display(), error = %err, "Failed to initialize AppState");
                 Box::new(err) as Box<dyn std::error::Error>
             })?;
+
+            // Start authenticated loopback MCP control API immediately so agent-runtime.json (0600)
+            // is written before the window opens and any MCP client connects.
+            match tauri::async_runtime::block_on(
+                app_state.start_local_api(env!("CARGO_PKG_VERSION").to_owned()),
+            ) {
+                Ok(port) => {
+                    tracing::info!(
+                        port,
+                        data_dir = %data_dir.display(),
+                        "Authenticated local MCP control API ready on 127.0.0.1"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        data_dir = %data_dir.display(),
+                        "Failed to start authenticated local MCP control API"
+                    );
+                }
+            }
 
             // Subscribe BEFORE spawning startup reconciliation so recovered survivor events are never missed.
             let mut status_rx = app_state.launcher.subscribe_status();
@@ -693,5 +715,84 @@ mod tests {
             Some(&serde_json::json!("AntiDebrowser"))
         );
         assert!(ping_json.get("core").is_some());
+    }
+
+    #[tokio::test]
+    async fn local_api_lifecycle_and_get_mcp_status_contract() {
+        use antidebrowser_core::local_api::{read_runtime_descriptor, runtime_descriptor_path};
+
+        let tmp = TempDataDir::new("mcp-status");
+        let state = tmp.open_state();
+
+        // Before LocalApiHandle starts: ready = false, port = None
+        let initial = commands::get_mcp_status_impl(&state);
+        assert!(!initial.ready);
+        assert_eq!(initial.port, None);
+        assert_eq!(initial.tools_count, 19);
+        assert_eq!(
+            initial.runtime_file,
+            runtime_descriptor_path(&state.data_dir).to_string_lossy()
+        );
+        assert!(initial.binary_path.ends_with("antidebrowser-mcp"));
+
+        // Verify sibling binary resolution when antidebrowser-mcp sits beside current_exe
+        let fake_bundle_dir = tmp.0.join("AntiDebrowser.app/Contents/MacOS");
+        std::fs::create_dir_all(&fake_bundle_dir).unwrap();
+        let fake_exe = fake_bundle_dir.join("antidebrowser");
+        let fake_mcp = fake_bundle_dir.join("antidebrowser-mcp");
+        std::fs::write(&fake_exe, b"").unwrap();
+        std::fs::write(&fake_mcp, b"").unwrap();
+        assert_eq!(
+            commands::resolve_mcp_binary_path_from(Some(&fake_exe)),
+            fake_mcp.to_string_lossy()
+        );
+        assert_eq!(
+            commands::resolve_mcp_binary_path_from(Some(&tmp.0.join("no-sibling/antidebrowser"))),
+            commands::FALLBACK_MCP_BINARY_PATH
+        );
+
+        // Start LocalApiHandle -> descriptor written with 0600, get_mcp_status reports live port
+        let port = state
+            .start_local_api("0.1.0-test".to_owned())
+            .await
+            .expect("start local API");
+        assert!(port > 0);
+
+        let desc_path = runtime_descriptor_path(&state.data_dir);
+        assert!(desc_path.is_file(), "agent-runtime.json must exist after start");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&desc_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "agent-runtime.json must be chmod 0600");
+        }
+        let desc = read_runtime_descriptor(&state.data_dir).expect("read runtime descriptor");
+        assert_eq!(desc.port, port);
+        assert_eq!(desc.app_version, "0.1.0-test");
+
+        let running = commands::get_mcp_status_impl(&state);
+        assert!(running.ready);
+        assert_eq!(running.port, Some(port));
+        assert_eq!(running.tools_count, 19);
+        let parsed_cfg: serde_json::Value =
+            serde_json::from_str(&running.config_json).expect("valid config_json");
+        assert_eq!(
+            parsed_cfg["mcpServers"]["antidebrowser"]["command"],
+            serde_json::json!(running.binary_path)
+        );
+        assert_eq!(
+            parsed_cfg["mcpServers"]["antidebrowser"]["args"],
+            serde_json::json!([])
+        );
+
+        // Shutdown removes descriptor and resets status
+        state.shutdown_local_api().await;
+        assert!(
+            !desc_path.exists(),
+            "agent-runtime.json must be removed on clean shutdown"
+        );
+        let after = commands::get_mcp_status_impl(&state);
+        assert!(!after.ready);
+        assert_eq!(after.port, None);
     }
 }
