@@ -10,19 +10,7 @@
     "frontendDist": "../ui/dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "AntiDebrowser",
-        "width": 1240,
-        "height": 800,
-        "minWidth": 980,
-        "minHeight": 640,
-        "resizable": true,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
