@@ -1,0 +1,488 @@
+//! Authenticated HTTP bridge from `antidebrowser-mcp` to the running AntiDebrowser
+//! loopback control API via `<data_dir>/agent-runtime.json`.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use antidebrowser_core::local_api::{
+    default_data_dir, read_runtime_descriptor, ProfileWithRuntime, RuntimeDescriptor,
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::process::Command;
+use url::form_urlencoded;
+
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
+const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(30);
+const OPEN_PROFILE_TIMEOUT: Duration = Duration::from_secs(90);
+const AUTOSTART_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Errors returned by [`LocalApiBridge`].
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    #[error("AntiDebrowser is not running and autostart is disabled (data_dir={0})")]
+    NotRunning(String),
+    #[error("AntiDebrowser.app not found for background autostart; start AntiDebrowser manually or set ANTIDEBROWSER_APP_PATH")]
+    AppBundleNotFound,
+    #[error("AntiDebrowser did not become ready within {0:?} after background launch")]
+    AutostartTimeout(Duration),
+    #[error("failed to launch AntiDebrowser.app: {0}")]
+    LaunchFailed(String),
+    #[error("HTTP transport error: {0}")]
+    Http(String),
+    #[error("local API error ({status}, code={code}): {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("invalid JSON from local API: {0}")]
+    InvalidJson(String),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub app_version: String,
+    pub pid: u32,
+    pub generation: String,
+    pub active_profiles: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OpenProfileResponse {
+    pub profile_id: String,
+    pub name: String,
+    pub debug_port: Option<u16>,
+    pub ws_url: String,
+    pub already_open: bool,
+    pub owned_by_connection: bool,
+    pub keep_open: bool,
+    pub headless: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CloseProfileResponse {
+    pub profile_id: String,
+    pub closed: bool,
+    pub kept_open: bool,
+    pub keep_open: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProfileStatusResponse {
+    pub profile_id: String,
+    pub name: String,
+    pub state: String,
+    pub debug_port: Option<u16>,
+    pub ws_url: Option<String>,
+    pub keep_open: bool,
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub headless: Option<bool>,
+}
+
+/// Authenticated client for AntiDebrowser's local loopback HTTP API.
+pub struct LocalApiBridge {
+    data_dir: PathBuf,
+    no_autostart: bool,
+    client: reqwest::Client,
+    cached_descriptor: Option<RuntimeDescriptor>,
+}
+
+impl LocalApiBridge {
+    /// Creates a bridge using environment variables (`ANTIDEBROWSER_DATA_DIR`,
+    /// `ANTIDEBROWSER_NO_AUTOSTART`) with sane macOS defaults.
+    pub fn from_env() -> Self {
+        let data_dir = std::env::var("ANTIDEBROWSER_DATA_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_data_dir);
+
+        let no_autostart = std::env::var("ANTIDEBROWSER_NO_AUTOSTART")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+        Self::new(data_dir, no_autostart)
+    }
+
+    /// Creates a bridge explicitly configured with `data_dir` and `no_autostart`.
+    pub fn new(data_dir: PathBuf, no_autostart: bool) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("build reqwest loopback client");
+
+        Self {
+            data_dir,
+            no_autostart,
+            client,
+            cached_descriptor: None,
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Ensures a live, authenticated `RuntimeDescriptor` is available, soft-launching
+    /// `AntiDebrowser.app --background` if needed and allowed.
+    pub async fn ensure_ready(&mut self) -> Result<RuntimeDescriptor, BridgeError> {
+        if let Some(ref desc) = self.cached_descriptor {
+            if self.probe_health(desc).await.is_ok() {
+                return Ok(desc.clone());
+            }
+            self.cached_descriptor = None;
+        }
+
+        if let Some(desc) = read_runtime_descriptor(&self.data_dir) {
+            if self.probe_health(&desc).await.is_ok() {
+                self.cached_descriptor = Some(desc.clone());
+                return Ok(desc);
+            }
+        }
+
+        if self.no_autostart {
+            return Err(BridgeError::NotRunning(
+                self.data_dir.to_string_lossy().into_owned(),
+            ));
+        }
+
+        self.launch_app_background().await?;
+
+        let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(desc) = read_runtime_descriptor(&self.data_dir) {
+                if self.probe_health(&desc).await.is_ok() {
+                    self.cached_descriptor = Some(desc.clone());
+                    return Ok(desc);
+                }
+            }
+            tokio::time::sleep(AUTOSTART_POLL_INTERVAL).await;
+        }
+
+        Err(BridgeError::AutostartTimeout(AUTOSTART_WAIT_TIMEOUT))
+    }
+
+    async fn probe_health(&self, desc: &RuntimeDescriptor) -> Result<HealthResponse, BridgeError> {
+        let url = format!("http://127.0.0.1:{}/v1/health", desc.port);
+        let resp = tokio::time::timeout(
+            HEALTH_TIMEOUT,
+            self.client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", desc.nonce))
+                .send(),
+        )
+        .await
+        .map_err(|_| BridgeError::Http("health check timed out".to_owned()))?
+        .map_err(|e| BridgeError::Http(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(BridgeError::Api {
+                status: resp.status().as_u16(),
+                code: "health_failed".to_owned(),
+                message: format!("HTTP {}", resp.status()),
+            });
+        }
+
+        let health: HealthResponse = resp
+            .json()
+            .await
+            .map_err(|e| BridgeError::InvalidJson(e.to_string()))?;
+        if !health.ok {
+            return Err(BridgeError::Api {
+                status: 503,
+                code: "not_ready".to_owned(),
+                message: "AntiDebrowser reported ok=false".to_owned(),
+            });
+        }
+        Ok(health)
+    }
+
+    async fn launch_app_background(&self) -> Result<(), BridgeError> {
+        let app_path = find_app_bundle().ok_or(BridgeError::AppBundleNotFound)?;
+        tracing::info!(app = %app_path.display(), "soft-launching AntiDebrowser.app in background");
+
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("open")
+                .arg("-g")
+                .arg("-a")
+                .arg(&app_path)
+                .arg("--args")
+                .arg("--background")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
+            if !status.success() {
+                return Err(BridgeError::LaunchFailed(format!(
+                    "`open -g -a {}` exited with {status}",
+                    app_path.display()
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new(&app_path)
+                .arg("--background")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
+            Ok(())
+        }
+    }
+
+    async fn request_json(
+        &mut self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let desc = self.ensure_ready().await?;
+        match self
+            .send_once(&desc, method.clone(), path_and_query, body.as_ref(), timeout)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(BridgeError::Http(_))
+            | Err(BridgeError::Api {
+                status: 401, ..
+            }) => {
+                // Descriptor may have rotated after an app restart; refresh once and retry.
+                self.cached_descriptor = None;
+                let fresh = self.ensure_ready().await?;
+                self.send_once(&fresh, method, path_and_query, body.as_ref(), timeout)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_once(
+        &self,
+        desc: &RuntimeDescriptor,
+        method: Method,
+        path_and_query: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let url = format!("http://127.0.0.1:{}{}", desc.port, path_and_query);
+        let mut req = self
+            .client
+            .request(method, &url)
+            .header("Authorization", format!("Bearer {}", desc.nonce));
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| BridgeError::Http(format!("request timed out: {path_and_query}")))?
+            .map_err(|e| BridgeError::Http(e.to_string()))?;
+
+        let status = resp.status();
+        let text = tokio::time::timeout(timeout, resp.text())
+            .await
+            .map_err(|_| BridgeError::Http(format!("reading response timed out: {path_and_query}")))?
+            .map_err(|e| BridgeError::Http(e.to_string()))?;
+
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| BridgeError::InvalidJson(format!("{e}: {text}")))?;
+
+        if !status.is_success() {
+            let code = parsed
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("api_error")
+                .to_owned();
+            let message = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(&text)
+                .to_owned();
+            return Err(BridgeError::Api {
+                status: status.as_u16(),
+                code,
+                message,
+            });
+        }
+
+        Ok(parsed)
+    }
+
+    // ========================================================================
+    // High-level API operations
+    // ========================================================================
+
+    pub async fn health(&mut self) -> Result<HealthResponse, BridgeError> {
+        let v = self
+            .request_json(Method::GET, "/v1/health", None, HEALTH_TIMEOUT)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn list_profiles(
+        &mut self,
+        query: Option<&str>,
+        group: Option<&str>,
+        keep_open: Option<bool>,
+    ) -> Result<Vec<ProfileWithRuntime>, BridgeError> {
+        let mut serializer = form_urlencoded::Serializer::new(String::new());
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            serializer.append_pair("query", q);
+        }
+        if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) {
+            serializer.append_pair("group", g);
+        }
+        if let Some(ko) = keep_open {
+            serializer.append_pair("keep_open", if ko { "true" } else { "false" });
+        }
+        let qs = serializer.finish();
+        let path = if qs.is_empty() {
+            "/v1/profiles".to_owned()
+        } else {
+            format!("/v1/profiles?{qs}")
+        };
+
+        let v = self
+            .request_json(Method::GET, &path, None, DEFAULT_API_TIMEOUT)
+            .await?;
+        let profiles_val = v.get("profiles").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(profiles_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn create_profile(&mut self, payload: Value) -> Result<ProfileWithRuntime, BridgeError> {
+        let v = self
+            .request_json(Method::POST, "/v1/profiles", Some(payload), DEFAULT_API_TIMEOUT)
+            .await?;
+        let prof_val = v.get("profile").cloned().unwrap_or(v);
+        serde_json::from_value(prof_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn update_profile(
+        &mut self,
+        profile_id: &str,
+        payload: Value,
+    ) -> Result<ProfileWithRuntime, BridgeError> {
+        let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
+        let v = self
+            .request_json(Method::PATCH, &path, Some(payload), DEFAULT_API_TIMEOUT)
+            .await?;
+        let prof_val = v.get("profile").cloned().unwrap_or(v);
+        serde_json::from_value(prof_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn delete_profile(&mut self, profile_id: &str) -> Result<Value, BridgeError> {
+        let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
+        self.request_json(Method::DELETE, &path, None, DEFAULT_API_TIMEOUT)
+            .await
+    }
+
+    pub async fn open_profile(
+        &mut self,
+        profile_id: &str,
+        headless: bool,
+        sync_geoip: bool,
+    ) -> Result<OpenProfileResponse, BridgeError> {
+        let path = format!("/v1/profiles/{}/open", encode_path_segment(profile_id));
+        let v = self
+            .request_json(
+                Method::POST,
+                &path,
+                Some(json!({ "headless": headless, "sync_geoip": sync_geoip })),
+                OPEN_PROFILE_TIMEOUT,
+            )
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn close_profile(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<CloseProfileResponse, BridgeError> {
+        let path = format!("/v1/profiles/{}/close", encode_path_segment(profile_id));
+        let v = self
+            .request_json(Method::POST, &path, Some(json!({})), DEFAULT_API_TIMEOUT)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    pub async fn profile_status(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<ProfileStatusResponse, BridgeError> {
+        let path = format!("/v1/profiles/{}/status", encode_path_segment(profile_id));
+        let v = self
+            .request_json(Method::GET, &path, None, DEFAULT_API_TIMEOUT)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+}
+
+fn encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn find_app_bundle() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("ANTIDEBROWSER_APP_PATH") {
+        let p = PathBuf::from(explicit.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        // Check if running inside AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp
+        for anc in exe.ancestors() {
+            if anc
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("AntiDebrowser.app"))
+            {
+                return Some(anc.to_path_buf());
+            }
+            let sibling = anc.join("AntiDebrowser.app");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    let apps = PathBuf::from("/Applications/AntiDebrowser.app");
+    if apps.exists() {
+        return Some(apps);
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let user_apps = home.join("Applications/AntiDebrowser.app");
+        if user_apps.exists() {
+            return Some(user_apps);
+        }
+    }
+
+    None
+}
