@@ -4,6 +4,7 @@ pub mod cdp;
 pub mod extensions;
 pub mod fingerprint;
 pub mod launcher;
+pub mod local_api;
 pub mod locale;
 pub mod models;
 pub use models::*;
