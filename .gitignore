@@ -1,0 +1,30 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / UI
+node_modules/
+**/node_modules/
+ui/dist/
+ui/.vite/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Databases & runtime data
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.part
+.env.local
+.env.*.local
