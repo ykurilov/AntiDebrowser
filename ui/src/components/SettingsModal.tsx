@@ -63,12 +63,67 @@ export function SettingsModal({
   onNotify,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
-  const [downloading, setDownloading] = useState(false);
+  const [downloadingKind, setDownloadingKind] = useState<
+    "patched" | "cft" | null
+  >(null);
   const [installingExt, setInstallingExt] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
 
+  const downloading = downloadingKind !== null;
+
+  const effectiveActiveRuntimeId =
+    (settings.active_runtime_id &&
+      runtimes.some((r) => r.id === settings.active_runtime_id) &&
+      settings.active_runtime_id) ||
+    runtimes[0]?.id ||
+    null;
+
+  const formatDownloadStage = (stage: string): string => {
+    switch (stage) {
+      case "fetching_manifest":
+        return "Загрузка манифеста Chrome for Testing…";
+      case "downloading":
+        return "Скачивание архива Chromium…";
+      case "verifying_archive":
+        return "Проверка SHA-256 архива…";
+      case "extracting":
+        return "Распаковка архива (ditto)…";
+      case "verifying":
+        return "Проверка SHA-256 бинарника…";
+      case "ready":
+        return "Готово";
+      default:
+        return stage;
+    }
+  };
+
+  const handleDownloadPatched = async () => {
+    setDownloadingKind("patched");
+    try {
+      const installed = await api.downloadPatchedChromiumRuntime();
+      await onRefreshRuntimes();
+      await onSaveSettings({
+        ...settings,
+        active_runtime_id: installed.id,
+      });
+      onNotify(
+        "success",
+        "Patched Chromium 155 установлен",
+        `${installed.name} (${installed.version})`,
+      );
+    } catch (err) {
+      onNotify(
+        "error",
+        "Ошибка скачивания Patched Chromium 155",
+        formatError(err),
+      );
+    } finally {
+      setDownloadingKind(null);
+    }
+  };
+
   const handleDownloadCft = async () => {
-    setDownloading(true);
+    setDownloadingKind("cft");
     try {
       const installed = await api.downloadCftRuntime();
       await onRefreshRuntimes();
@@ -84,7 +139,7 @@ export function SettingsModal({
     } catch (err) {
       onNotify("error", "Ошибка скачивания Chromium", formatError(err));
     } finally {
-      setDownloading(false);
+      setDownloadingKind(null);
     }
   };
 
@@ -250,25 +305,43 @@ export function SettingsModal({
                 <button
                   type="button"
                   disabled={downloading}
-                  onClick={() => void handleDownloadCft()}
+                  onClick={() => void handleDownloadPatched()}
                   style={{ backgroundColor: "var(--accent)" }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
                 >
-                  {downloading ? (
+                  {downloadingKind === "patched" ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Download className="w-3.5 h-3.5" />
+                  )}
+                  Скачать Patched Chromium 155 (без плашек, C++ антидетект)
+                </button>
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownloadCft()}
+                  style={{
+                    backgroundColor: "var(--bg-elevated)",
+                    border: "1px solid var(--border-strong)",
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
+                >
+                  {downloadingKind === "cft" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                   )}
                   Скачать Chrome for Testing
                 </button>
                 <button
                   type="button"
+                  disabled={downloading}
                   onClick={() => void handlePickCustomBinary()}
                   style={{
                     backgroundColor: "var(--bg-elevated)",
                     border: "1px solid var(--border-strong)",
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] active:scale-[0.98] hig-transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
                 >
                   <FolderOpen className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                   Выбрать кастомный бинарник…
@@ -286,7 +359,7 @@ export function SettingsModal({
                 >
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="font-semibold text-[var(--text-primary)]">
-                      {downloadProgress.stage}
+                      {formatDownloadStage(downloadProgress.stage)}
                     </span>
                     <span className="font-mono-tabular font-semibold text-[var(--accent)]">
                       {progressPercent !== null
@@ -328,11 +401,11 @@ export function SettingsModal({
                     }}
                     className="rounded-[12px] p-5 text-center text-[12.5px] text-[var(--text-secondary)]"
                   >
-                    Установленных движков Chromium пока нет. Нажмите «Скачать Chrome for Testing» выше.
+                    Установленных движков Chromium пока нет. Нажмите «Скачать Patched Chromium 155» выше.
                   </div>
                 ) : (
                   runtimes.map((rt) => {
-                    const active = settings.active_runtime_id === rt.id;
+                    const active = effectiveActiveRuntimeId === rt.id;
                     const meta = runtimeKindMeta(rt.kind);
                     const badgeStyle =
                       meta.tone === "success"

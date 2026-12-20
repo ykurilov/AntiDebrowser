@@ -137,7 +137,9 @@ pub struct ChromiumCommandSpec {
 /// - `GOOGLE_API_KEY=no`, and explicitly removes `GOOGLE_DEFAULT_CLIENT_ID` & `GOOGLE_DEFAULT_CLIENT_SECRET`.
 /// - Single `--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials` flag.
 /// - `--use-mock-keychain` on macOS.
-/// - Non-zero `--remote-debugging-port` on `127.0.0.1` + `--disable-blink-features=AutomationControlled`.
+/// - Non-zero `--remote-debugging-port` on `127.0.0.1`.
+/// - `--disable-blink-features=AutomationControlled` ONLY in headless mode on stock/CfT runtimes
+///   (omitted in windowed mode and on PatchedChromium so no unsupported-flag infobar ever appears).
 /// - Proxy credentials NEVER appear in `args` (always routed via `127.0.0.1:<relay_port>`).
 /// - Never emits `--enable-automation`, `--no-sandbox`, `--disable-background-timer-throttling`,
 ///   or `--disable-window-occlusion`.
@@ -176,9 +178,17 @@ pub fn build_chromium_command_spec(
         format!("--user-data-dir={}", user_data_dir.display()),
         format!("--remote-debugging-port={debug_port}"),
         "--remote-debugging-address=127.0.0.1".to_owned(),
-        "--disable-blink-features=AutomationControlled".to_owned(),
-        "--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials".to_owned(),
     ];
+
+    // In windowed mode with a non-zero --remote-debugging-port and without --enable-automation,
+    // Chromium already reports navigator.webdriver = false natively; passing
+    // --disable-blink-features=AutomationControlled would trigger an unsupported-flag infobar.
+    // Emit it ONLY in headless mode on non-patched runtimes.
+    if headless && !runtime.capabilities.supports_native_fingerprint_flags {
+        args.push("--disable-blink-features=AutomationControlled".to_owned());
+    }
+
+    args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials".to_owned());
 
     if cfg!(target_os = "macos") {
         args.push("--use-mock-keychain".to_owned());
@@ -225,7 +235,7 @@ pub fn build_chromium_command_spec(
         let clamped_cores = profile
             .fingerprint
             .hardware_concurrency
-            .min(host_cores.max(1));
+            .clamp(1, host_cores.max(1));
         args.push(format!("--fingerprint={}", profile.fingerprint.seed));
         args.push(format!(
             "--fingerprint-platform={}",
@@ -1556,6 +1566,37 @@ mod tests {
         // Headless omitted when false, never --headless=false
         assert!(!spec.args.iter().any(|a| a.starts_with("--headless")));
 
+        // Windowed mode MUST NOT pass --disable-blink-features=AutomationControlled (prevents infobar)
+        assert!(
+            !spec
+                .args
+                .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
+            "windowed mode must not emit --disable-blink-features=AutomationControlled"
+        );
+
+        // Headless mode on Stock/CfT Chromium MUST emit --disable-blink-features=AutomationControlled
+        let stock_headless_spec = build_chromium_command_spec(
+            &stock_rt,
+            &profile,
+            &user_dir,
+            9455,
+            Some(51234),
+            &ext_dirs,
+            true,
+            false,
+            None,
+            8,
+        );
+        assert!(stock_headless_spec
+            .args
+            .contains(&"--headless=new".to_owned()));
+        assert!(
+            stock_headless_spec
+                .args
+                .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
+            "headless stock/CfT mode must emit --disable-blink-features=AutomationControlled"
+        );
+
         // Forbidden automation / infobar / timer flags must NEVER appear
         for forbidden in [
             "--enable-automation",
@@ -1570,16 +1611,19 @@ mod tests {
             );
         }
 
-        // Patched runtime adds native C++ fingerprint flags
+        // Patched runtime adds native C++ fingerprint flags and NEVER emits AutomationControlled
         let mut patched_rt = stock_rt;
         patched_rt.kind = RuntimeKind::PatchedChromium;
         patched_rt.capabilities.supports_native_fingerprint_flags = true;
         patched_rt.capabilities.supports_native_webrtc_ip = true;
         patched_rt.capabilities.supports_native_window_label = true;
 
+        let mut high_core_profile = profile.clone();
+        high_core_profile.fingerprint.hardware_concurrency = 16;
+
         let patched_spec = build_chromium_command_spec(
             &patched_rt,
-            &profile,
+            &high_core_profile,
             &user_dir,
             9456,
             Some(51234),
@@ -1590,6 +1634,12 @@ mod tests {
             4,
         );
         assert!(patched_spec.args.contains(&"--headless=new".to_owned()));
+        assert!(
+            !patched_spec
+                .args
+                .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
+            "PatchedChromium must never emit --disable-blink-features=AutomationControlled"
+        );
         assert!(!patched_spec
             .args
             .contains(&"--restore-last-session".to_owned()));
@@ -1603,6 +1653,28 @@ mod tests {
         assert!(patched_spec
             .args
             .contains(&"--aliasmode-window-label=Spec Profile".to_owned()));
+
+        let patched_windowed_spec = build_chromium_command_spec(
+            &patched_rt,
+            &high_core_profile,
+            &user_dir,
+            9457,
+            None,
+            &ext_dirs,
+            false,
+            false,
+            None,
+            8,
+        );
+        assert!(
+            !patched_windowed_spec
+                .args
+                .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
+            "windowed PatchedChromium must never emit --disable-blink-features=AutomationControlled"
+        );
+        assert!(patched_windowed_spec
+            .args
+            .contains(&"--fingerprint-hardware-concurrency=8".to_owned()));
     }
 
     #[tokio::test]

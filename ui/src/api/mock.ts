@@ -1338,6 +1338,53 @@ export const mockApi = {
     return structuredClone(installed);
   },
 
+  async downloadPatchedChromiumRuntime(): Promise<RuntimeInfo> {
+    const runtimeId = "managed-patched-chromium-155.0.8059.85";
+    const total = 159_506_881;
+    const steps = [
+      { pct: 0.2, stage: "downloading" },
+      { pct: 0.55, stage: "downloading" },
+      { pct: 0.85, stage: "verifying_archive" },
+      { pct: 0.94, stage: "extracting" },
+      { pct: 0.98, stage: "verifying" },
+      { pct: 1.0, stage: "ready" },
+    ];
+    for (const s of steps) {
+      emitProgress({
+        runtime_id: runtimeId,
+        downloaded_bytes: Math.round(total * s.pct),
+        total_bytes: total,
+        stage: s.stage,
+      });
+      await delay(220);
+    }
+
+    const installed: RuntimeInfo = {
+      id: runtimeId,
+      name: "Patched Chromium 155 (C++ антидетект)",
+      version: "Chromium 155.0.8059.85",
+      kind: "patched_chromium",
+      executable_path:
+        "~/Library/Application Support/com.antidebrowser.desktop/runtimes/patched-chromium-155.0.8059.85/Chromium.app/Contents/MacOS/Chromium",
+      sha256: "cb03f4622ea0dbbcb4fc0a5b8a2a3d63ed2e59f427230d4dcb6d494fdabf1744",
+      capabilities: {
+        supports_load_extension: true,
+        supports_native_fingerprint_flags: true,
+        supports_native_webrtc_ip: true,
+        supports_native_window_label: true,
+        supports_keep_alive: true,
+      },
+      managed: true,
+      installed: true,
+    };
+    mockRuntimes = [
+      installed,
+      ...mockRuntimes.filter((r) => r.id !== installed.id),
+    ];
+    mockSettings.active_runtime_id = installed.id;
+    return structuredClone(installed);
+  },
+
   async getSettings(): Promise<AppSettings> {
     return structuredClone(mockSettings);
   },

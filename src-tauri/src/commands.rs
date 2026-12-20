@@ -14,7 +14,9 @@ use antidebrowser_core::models::{
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
-use antidebrowser_core::runtime::{discover_runtimes, download_chrome_for_testing, RuntimeError};
+use antidebrowser_core::runtime::{
+    discover_runtimes, download_chrome_for_testing, download_patched_chromium, RuntimeError,
+};
 use antidebrowser_core::store::{ProfileListFilter, StoreError};
 use antidebrowser_core::{health_check, CoreHealth};
 use serde::Serialize;
@@ -748,6 +750,33 @@ pub async fn download_cft_runtime(
     })
     .await
     .map_err(|e| CommandError::from(e).into_string())
+}
+
+#[tauri::command]
+pub async fn download_patched_chromium_runtime(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeInfo, String> {
+    let data_dir = state.data_dir.clone();
+    let app_handle = app.clone();
+    let installed = download_patched_chromium(&data_dir, move |progress| {
+        let _ = app_handle.emit("runtime:download-progress", progress);
+    })
+    .await
+    .map_err(|e| CommandError::from(e).into_string())?;
+
+    let default_dir = state.data_dir_str();
+    let mut settings = state
+        .store
+        .get_settings(&default_dir)
+        .map_err(|e| CommandError::from(e).into_string())?;
+    settings.active_runtime_id = Some(installed.id.clone());
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| CommandError::from(e).into_string())?;
+
+    Ok(installed)
 }
 
 #[tauri::command]

@@ -310,6 +310,11 @@ export const api = {
     return invoke<RuntimeInfo>("download_cft_runtime");
   },
 
+  async downloadPatchedChromiumRuntime(): Promise<RuntimeInfo> {
+    if (!isTauriRuntime()) return mockApi.downloadPatchedChromiumRuntime();
+    return invoke<RuntimeInfo>("download_patched_chromium_runtime");
+  },
+
   async getSettings(): Promise<AppSettings> {
     if (!isTauriRuntime()) return mockApi.getSettings();
     return invoke<AppSettings>("get_settings");

@@ -27,6 +27,21 @@ use crate::process_macos::canonicalize_or_abs;
 pub const CFT_MANIFEST_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 
+/// Open GPL-3.0 Patched Chromium 155 (Apostate / Chromium 155) release constants for macOS arm64
+/// with two-layer SHA-256 pinning (archive + extracted executable).
+pub const PATCHED_CHROMIUM_VERSION: &str = "155.0.8059.85";
+pub const PATCHED_CHROMIUM_DIR_NAME: &str = "patched-chromium-155.0.8059.85";
+pub const PATCHED_CHROMIUM_DOWNLOAD_URL: &str =
+    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v155.0.8059.85-aliasmode.5/aliasmode-chromium-155.0.8059.85-macos-arm64.zip";
+pub const PATCHED_CHROMIUM_ARCHIVE_SHA256: &str =
+    "5723d95c1d13e5efa6eba581ff799472cb9f4042a6a46961f43ba7eac7f78084";
+pub const PATCHED_CHROMIUM_ARCHIVE_SIZE: u64 = 159_506_881;
+pub const PATCHED_CHROMIUM_ARCHIVE_ROOT: &str = "aliasmode-chromium-155.0.8059.85-macos-arm64";
+pub const PATCHED_CHROMIUM_EXECUTABLE_REL: &str = "Chromium.app/Contents/MacOS/Chromium";
+pub const PATCHED_CHROMIUM_EXECUTABLE_SHA256: &str =
+    "cb03f4622ea0dbbcb4fc0a5b8a2a3d63ed2e59f427230d4dcb6d494fdabf1744";
+pub const PATCHED_CHROMIUM_DISPLAY_NAME: &str = "Patched Chromium 155 (C++ антидетект)";
+
 /// Errors returned by Chromium runtime discovery, resolution, or installation.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -166,12 +181,13 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
                         .and_then(|n| n.to_str())
                         .unwrap_or("managed");
                     let kind = detect_managed_runtime_kind(folder, &bin);
+                    let label_override = managed_runtime_label(folder, kind, &bin);
                     push_runtime_candidate(
                         &mut out,
                         &mut seen,
                         &bin,
                         format!("managed-{folder}"),
-                        None,
+                        label_override,
                         kind,
                         true,
                     );
@@ -268,6 +284,10 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
         }
     }
 
+    // Prioritize PatchedChromium above ChromeForTesting and StockChromium so that
+    // the full C++ anti-detect runtime is always selected by default when present.
+    out.sort_by_key(|r| runtime_kind_priority(r.kind));
+
     out
 }
 
@@ -291,6 +311,289 @@ pub fn resolve_active_runtime(
     }
 
     Ok(runtimes[0].clone())
+}
+
+/// Downloads the pinned open GPL-3.0 Patched Chromium 155 (macOS arm64) release,
+/// verifies both the archive SHA-256 and the extracted executable SHA-256,
+/// unpacks with `/usr/bin/ditto -x -k` (without adding `com.apple.quarantine`),
+/// and atomically installs it into `<data_dir>/runtimes/patched-chromium-155.0.8059.85/`.
+///
+/// If already installed and the executable SHA-256 matches, returns immediately without re-downloading.
+pub async fn download_patched_chromium(
+    data_dir: &Path,
+    on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
+) -> Result<RuntimeInfo, RuntimeError> {
+    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        return Err(RuntimeError::DownloadFailed(
+            "Patched Chromium 155 currently supports macOS Apple Silicon (arm64)".to_owned(),
+        ));
+    }
+
+    download_patched_chromium_from(
+        data_dir,
+        PATCHED_CHROMIUM_DOWNLOAD_URL,
+        PATCHED_CHROMIUM_ARCHIVE_SHA256,
+        PATCHED_CHROMIUM_ARCHIVE_SIZE,
+        PATCHED_CHROMIUM_ARCHIVE_ROOT,
+        PATCHED_CHROMIUM_EXECUTABLE_REL,
+        PATCHED_CHROMIUM_EXECUTABLE_SHA256,
+        PATCHED_CHROMIUM_VERSION,
+        PATCHED_CHROMIUM_DIR_NAME,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_patched_chromium_from(
+    data_dir: &Path,
+    download_url: &str,
+    expected_archive_sha256: &str,
+    expected_archive_size: u64,
+    archive_root: &str,
+    executable_rel: &str,
+    expected_executable_sha256: &str,
+    version: &str,
+    dir_name: &str,
+    on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
+) -> Result<RuntimeInfo, RuntimeError> {
+    let runtime_id = format!("managed-{dir_name}");
+    let runtimes_root = data_dir.join("runtimes");
+    fs::create_dir_all(&runtimes_root)?;
+
+    let final_dir = runtimes_root.join(dir_name);
+    let direct_existing = final_dir.join(executable_rel);
+    let existing_bin = if direct_existing.is_file() {
+        Some(direct_existing)
+    } else {
+        find_chromium_binary_in_dir(&final_dir)
+    };
+
+    if let Some(bin) = existing_bin {
+        if let Ok(actual_sha) = compute_file_sha256(&bin) {
+            if actual_sha.eq_ignore_ascii_case(expected_executable_sha256) {
+                let probed_ver =
+                    probe_binary_version(&bin).unwrap_or_else(|| format!("Chromium {version}"));
+                on_progress(RuntimeDownloadProgress {
+                    runtime_id: runtime_id.clone(),
+                    downloaded_bytes: expected_archive_size,
+                    total_bytes: Some(expected_archive_size),
+                    stage: "ready".to_owned(),
+                });
+                return Ok(RuntimeInfo {
+                    id: runtime_id,
+                    name: patched_display_name(version, Some(&probed_ver)),
+                    version: probed_ver,
+                    kind: RuntimeKind::PatchedChromium,
+                    executable_path: canonicalize_or_abs(&bin)
+                        .to_string_lossy()
+                        .into_owned(),
+                    sha256: Some(actual_sha),
+                    capabilities: capabilities_for_kind(RuntimeKind::PatchedChromium),
+                    managed: true,
+                    installed: true,
+                });
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| RuntimeError::Http(e.to_string()))?;
+
+    on_progress(RuntimeDownloadProgress {
+        runtime_id: runtime_id.clone(),
+        downloaded_bytes: 0,
+        total_bytes: Some(expected_archive_size),
+        stage: "downloading".to_owned(),
+    });
+
+    let part_path = runtimes_root.join(format!(".{dir_name}-{}.zip.part", Uuid::new_v4().simple()));
+    let resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| RuntimeError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(RuntimeError::DownloadFailed(format!(
+            "download returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let total_bytes = resp.content_length().or(Some(expected_archive_size));
+    let mut downloaded: u64 = 0;
+
+    let download_res: Result<String, RuntimeError> = async {
+        let mut out_file = File::create(&part_path)?;
+        let mut hasher = Sha256::new();
+        let mut stream = resp.bytes_stream();
+        let mut last_emit_at = Instant::now();
+        let mut last_emit_bytes: u64 = 0;
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| RuntimeError::DownloadFailed(e.to_string()))?;
+            out_file.write_all(&chunk)?;
+            hasher.update(&chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+            if downloaded.saturating_sub(last_emit_bytes) >= 256 * 1024
+                || last_emit_at.elapsed() >= Duration::from_millis(120)
+            {
+                last_emit_bytes = downloaded;
+                last_emit_at = Instant::now();
+                on_progress(RuntimeDownloadProgress {
+                    runtime_id: runtime_id.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    stage: "downloading".to_owned(),
+                });
+            }
+        }
+        out_file.sync_all()?;
+        on_progress(RuntimeDownloadProgress {
+            runtime_id: runtime_id.clone(),
+            downloaded_bytes: downloaded,
+            total_bytes: total_bytes.or(Some(downloaded)),
+            stage: "verifying_archive".to_owned(),
+        });
+        Ok(hex_encode_lower(&hasher.finalize()))
+    }
+    .await;
+
+    let actual_archive_sha = match download_res {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+
+    if !actual_archive_sha.eq_ignore_ascii_case(expected_archive_sha256) {
+        let _ = fs::remove_file(&part_path);
+        return Err(RuntimeError::ChecksumMismatch {
+            expected: expected_archive_sha256.to_ascii_lowercase(),
+            actual: actual_archive_sha,
+        });
+    }
+
+    on_progress(RuntimeDownloadProgress {
+        runtime_id: runtime_id.clone(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        stage: "extracting".to_owned(),
+    });
+
+    let stage_dir = runtimes_root.join(format!(
+        ".{dir_name}-stage-{}",
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&stage_dir)?;
+
+    let unpack_res = unpack_runtime_zip(&part_path, &stage_dir);
+    let _ = fs::remove_file(&part_path);
+    if let Err(err) = unpack_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    on_progress(RuntimeDownloadProgress {
+        runtime_id: runtime_id.clone(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        stage: "verifying".to_owned(),
+    });
+
+    let nested_root = stage_dir.join(archive_root);
+    let (install_src_dir, staged_bin) = if nested_root.join(executable_rel).is_file() {
+        (nested_root.clone(), nested_root.join(executable_rel))
+    } else if stage_dir.join(executable_rel).is_file() {
+        (stage_dir.clone(), stage_dir.join(executable_rel))
+    } else if let Some(found_bin) = find_chromium_binary_in_dir(&stage_dir) {
+        (stage_dir.clone(), found_bin)
+    } else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(RuntimeError::UnpackFailed(format!(
+            "Patched Chromium executable '{executable_rel}' not found inside extracted archive"
+        )));
+    };
+
+    let actual_exec_sha = match compute_file_sha256(&staged_bin) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(RuntimeError::Io(err));
+        }
+    };
+
+    if !actual_exec_sha.eq_ignore_ascii_case(expected_executable_sha256) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(RuntimeError::ChecksumMismatch {
+            expected: expected_executable_sha256.to_ascii_lowercase(),
+            actual: actual_exec_sha,
+        });
+    }
+
+    let backup_dir = if final_dir.exists() {
+        let bak = runtimes_root.join(format!(".{dir_name}-old-{}", Uuid::new_v4().simple()));
+        if fs::rename(&final_dir, &bak).is_ok() {
+            Some(bak)
+        } else {
+            let _ = fs::remove_dir_all(&final_dir);
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(&install_src_dir, &final_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        if let Some(bak) = backup_dir {
+            let _ = fs::rename(&bak, &final_dir);
+        }
+        return Err(RuntimeError::Io(err));
+    }
+
+    if install_src_dir != stage_dir {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    if let Some(bak) = backup_dir {
+        let _ = fs::remove_dir_all(&bak);
+    }
+
+    let final_direct = final_dir.join(executable_rel);
+    let final_bin = if final_direct.is_file() {
+        final_direct
+    } else {
+        find_chromium_binary_in_dir(&final_dir).ok_or_else(|| {
+            RuntimeError::UnpackFailed("executable missing after atomic rename".to_owned())
+        })?
+    };
+
+    let probed_ver =
+        probe_binary_version(&final_bin).unwrap_or_else(|| format!("Chromium {version}"));
+
+    on_progress(RuntimeDownloadProgress {
+        runtime_id: runtime_id.clone(),
+        downloaded_bytes: total_bytes.unwrap_or(downloaded),
+        total_bytes: total_bytes.or(Some(downloaded)),
+        stage: "ready".to_owned(),
+    });
+
+    Ok(RuntimeInfo {
+        id: runtime_id,
+        name: patched_display_name(version, Some(&probed_ver)),
+        version: probed_ver,
+        kind: RuntimeKind::PatchedChromium,
+        executable_path: canonicalize_or_abs(&final_bin)
+            .to_string_lossy()
+            .into_owned(),
+        sha256: Some(actual_exec_sha),
+        capabilities: capabilities_for_kind(RuntimeKind::PatchedChromium),
+        managed: true,
+        installed: true,
+    })
 }
 
 /// Downloads the latest stable Chrome for Testing for the current macOS architecture,
@@ -586,6 +889,36 @@ fn current_cft_platform() -> &'static str {
     }
 }
 
+fn runtime_kind_priority(kind: RuntimeKind) -> u8 {
+    match kind {
+        RuntimeKind::PatchedChromium => 0,
+        RuntimeKind::ChromeForTesting => 1,
+        RuntimeKind::StockChromium => 2,
+    }
+}
+
+fn patched_display_name(version_hint: &str, probed_version: Option<&str>) -> String {
+    let major = probed_version
+        .and_then(extract_chromium_major)
+        .or_else(|| extract_chromium_major(version_hint));
+    match major {
+        Some(155) => PATCHED_CHROMIUM_DISPLAY_NAME.to_owned(),
+        Some(m) => format!("Patched Chromium {m} (C++ антидетект)"),
+        None => "Patched Chromium (C++ антидетект)".to_owned(),
+    }
+}
+
+fn managed_runtime_label(folder: &str, kind: RuntimeKind, bin_path: &Path) -> Option<String> {
+    if kind != RuntimeKind::PatchedChromium {
+        return None;
+    }
+    let version_hint = folder
+        .strip_prefix("patched-chromium-")
+        .unwrap_or(folder);
+    let probed = probe_binary_version(bin_path);
+    Some(patched_display_name(version_hint, probed.as_deref()))
+}
+
 fn capabilities_for_kind(kind: RuntimeKind) -> RuntimeCapabilities {
     match kind {
         RuntimeKind::ChromeForTesting | RuntimeKind::StockChromium => RuntimeCapabilities {
@@ -620,17 +953,22 @@ fn push_runtime_candidate(
     }
 
     let version_raw = probe_binary_version(&canon).unwrap_or_else(|| "unknown".to_owned());
-    let name = label_override.unwrap_or_else(|| {
-        let base = match kind {
-            RuntimeKind::ChromeForTesting => "Chrome for Testing",
-            RuntimeKind::StockChromium => "Chromium",
-            RuntimeKind::PatchedChromium => "Patched Chromium",
-        };
-        if let Some(major) = extract_chromium_major(&version_raw) {
-            format!("{base} {major}")
-        } else {
-            base.to_owned()
+    let name = label_override.unwrap_or_else(|| match kind {
+        RuntimeKind::ChromeForTesting => {
+            if let Some(major) = extract_chromium_major(&version_raw) {
+                format!("Chrome for Testing {major}")
+            } else {
+                "Chrome for Testing".to_owned()
+            }
         }
+        RuntimeKind::StockChromium => {
+            if let Some(major) = extract_chromium_major(&version_raw) {
+                format!("Chromium {major}")
+            } else {
+                "Chromium".to_owned()
+            }
+        }
+        RuntimeKind::PatchedChromium => patched_display_name(&version_raw, Some(&version_raw)),
     });
 
     out.push(RuntimeInfo {
@@ -946,6 +1284,180 @@ mod tests {
         assert!(!is_forbidden_runtime_path(Path::new(
             "/Users/ykurilov/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
         )));
+        assert!(!is_forbidden_runtime_path(Path::new(
+            "/Users/ykurilov/Library/Application Support/com.antidebrowser.desktop/runtimes/patched-chromium-155.0.8059.85/Chromium.app/Contents/MacOS/Chromium"
+        )));
+    }
+
+    #[test]
+    fn discover_runtimes_prioritizes_patched_chromium_above_cft() {
+        let tmp = TempDirGuard::new("patched-priority");
+        let cft_dir = tmp.path().join(
+            "runtimes/cft-136.0.0.2/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS",
+        );
+        let patched_dir = tmp.path().join(
+            "runtimes/patched-chromium-155.0.8059.85/Chromium.app/Contents/MacOS",
+        );
+        fs::create_dir_all(&cft_dir).unwrap();
+        fs::create_dir_all(&patched_dir).unwrap();
+
+        let cft_bin = cft_dir.join("Google Chrome for Testing");
+        let patched_bin = patched_dir.join("Chromium");
+        fs::write(&cft_bin, b"#!/bin/sh\necho 'Google Chrome for Testing 136.0.0.2'\n").unwrap();
+        fs::write(&patched_bin, b"#!/bin/sh\necho 'Chromium 155.0.8059.85'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cft_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&patched_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let found = discover_runtimes(tmp.path(), None);
+        assert!(
+            !found.is_empty(),
+            "expected at least PatchedChromium and CfT to be discovered"
+        );
+        assert_eq!(found[0].id, "managed-patched-chromium-155.0.8059.85");
+        assert_eq!(found[0].kind, RuntimeKind::PatchedChromium);
+        assert_eq!(found[0].name, PATCHED_CHROMIUM_DISPLAY_NAME);
+        assert!(found[0].managed);
+        assert!(found[0].capabilities.supports_load_extension);
+        assert!(found[0].capabilities.supports_native_fingerprint_flags);
+        assert!(found[0].capabilities.supports_native_webrtc_ip);
+        assert!(found[0].capabilities.supports_native_window_label);
+        assert!(found[0].capabilities.supports_keep_alive);
+
+        let resolved = resolve_active_runtime(tmp.path(), &AppSettings::default())
+            .expect("resolve default runtime");
+        assert_eq!(resolved.id, "managed-patched-chromium-155.0.8059.85");
+        assert_eq!(resolved.kind, RuntimeKind::PatchedChromium);
+    }
+
+    #[tokio::test]
+    async fn download_patched_chromium_verifies_two_layer_sha256_and_caches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDirGuard::new("dl-patched");
+        let src_tree = tmp.path().join("src_zip_tree");
+        let app_macos = src_tree
+            .join(PATCHED_CHROMIUM_ARCHIVE_ROOT)
+            .join("Chromium.app/Contents/MacOS");
+        fs::create_dir_all(&app_macos).unwrap();
+        let fake_bin = app_macos.join("Chromium");
+        fs::write(&fake_bin, b"#!/bin/sh\necho 'Chromium 155.0.8059.85'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let exec_sha = compute_file_sha256(&fake_bin).unwrap();
+        let zip_path = tmp.path().join("fixture.zip");
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--sequesterRsrc"])
+                .arg(&src_tree)
+                .arg(&zip_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ditto zip creation must succeed");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &zip_path;
+            return;
+        }
+
+        let archive_bytes = fs::read(&zip_path).unwrap();
+        let archive_sha = compute_file_sha256(&zip_path).unwrap();
+        let archive_size = archive_bytes.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_for_server = archive_bytes.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_for_server.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_for_server).await;
+            }
+        });
+
+        let data_dir = tmp.path().join("app_data");
+        let url = format!("http://{addr}/patched.zip");
+
+        // 1. Mismatched archive SHA-256 must fail cleanly
+        let bad_err = download_patched_chromium_from(
+            &data_dir,
+            &url,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            archive_size,
+            PATCHED_CHROMIUM_ARCHIVE_ROOT,
+            PATCHED_CHROMIUM_EXECUTABLE_REL,
+            &exec_sha,
+            PATCHED_CHROMIUM_VERSION,
+            PATCHED_CHROMIUM_DIR_NAME,
+            |_| {},
+        )
+        .await
+        .expect_err("wrong archive SHA-256 must fail");
+        assert!(matches!(bad_err, RuntimeError::ChecksumMismatch { .. }));
+
+        // 2. Valid two-layer SHA-256 installs cleanly into final_dir/Chromium.app/Contents/MacOS/Chromium
+        let info = download_patched_chromium_from(
+            &data_dir,
+            &url,
+            &archive_sha,
+            archive_size,
+            PATCHED_CHROMIUM_ARCHIVE_ROOT,
+            PATCHED_CHROMIUM_EXECUTABLE_REL,
+            &exec_sha,
+            PATCHED_CHROMIUM_VERSION,
+            PATCHED_CHROMIUM_DIR_NAME,
+            |_| {},
+        )
+        .await
+        .expect("valid download must succeed");
+
+        assert_eq!(info.id, "managed-patched-chromium-155.0.8059.85");
+        assert_eq!(info.kind, RuntimeKind::PatchedChromium);
+        assert_eq!(info.name, PATCHED_CHROMIUM_DISPLAY_NAME);
+        assert_eq!(info.sha256.as_deref(), Some(exec_sha.as_str()));
+        let expected_bin = data_dir
+            .join("runtimes")
+            .join(PATCHED_CHROMIUM_DIR_NAME)
+            .join(PATCHED_CHROMIUM_EXECUTABLE_REL);
+        assert!(expected_bin.is_file());
+
+        server.abort();
+
+        // 3. Re-calling with an unreachable URL returns cached RuntimeInfo immediately
+        let cached = download_patched_chromium_from(
+            &data_dir,
+            "http://127.0.0.1:1/unreachable.zip",
+            &archive_sha,
+            archive_size,
+            PATCHED_CHROMIUM_ARCHIVE_ROOT,
+            PATCHED_CHROMIUM_EXECUTABLE_REL,
+            &exec_sha,
+            PATCHED_CHROMIUM_VERSION,
+            PATCHED_CHROMIUM_DIR_NAME,
+            |_| {},
+        )
+        .await
+        .expect("already-installed matching binary must short-circuit");
+        assert_eq!(cached.id, info.id);
+        assert_eq!(cached.sha256, info.sha256);
     }
 
     #[test]

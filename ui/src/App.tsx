@@ -151,10 +151,7 @@ export function App() {
     void api
       .onRuntimeDownloadProgress((progress) => {
         setDownloadProgress(progress);
-        if (
-          progress.total_bytes &&
-          progress.downloaded_bytes >= progress.total_bytes
-        ) {
+        if (progress.stage === "ready" || progress.stage === "Готово") {
           window.setTimeout(() => setDownloadProgress(null), 1600);
         }
       })

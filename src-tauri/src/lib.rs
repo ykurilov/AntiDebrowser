@@ -145,6 +145,7 @@ pub fn run() -> i32 {
             commands::delete_extension,
             commands::list_runtimes,
             commands::download_cft_runtime,
+            commands::download_patched_chromium_runtime,
             commands::get_settings,
             commands::save_settings,
         ])
