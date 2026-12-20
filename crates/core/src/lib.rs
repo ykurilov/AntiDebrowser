@@ -6,6 +6,7 @@ pub mod fingerprint;
 pub mod launcher;
 pub mod locale;
 pub mod models;
+pub use models::*;
 pub mod prefs;
 pub mod process_macos;
 pub mod profile_id;
