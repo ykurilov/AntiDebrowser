@@ -1,1 +1,490 @@
-//! Atomic Chromium Default/Preferences editor, corrupt prefs repair, and Singleton* cleanup.
+//! Atomic Chromium `Default/Preferences` editor, corrupt prefs repair,
+//! stale `Singleton*` cleanup, session detection, and safe post-stop cache cleanup.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::models::WebRtcPolicy;
+
+/// Stale Chromium singleton lock artifacts removed from `user_data_dir` root before a fresh launch.
+pub const STALE_LOCK_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
+
+/// Rebuildable Chromium cache directories removed after confirmed browser stop.
+///
+/// Never includes `Default/Network`, `Default/Cookies`, `Default/Local Storage`,
+/// `Default/IndexedDB`, `Default/Preferences`, `Default/Secure Preferences`, or `Local State`.
+pub const POST_STOP_CACHE_DIRS: &[&str] = &[
+    "Default/GPUCache",
+    "Default/Service Worker",
+    "Default/DawnCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+    "component_crx_cache",
+];
+
+const PREFS_FILES_TO_REPAIR: &[&str] = &["Default/Preferences", "Default/Secure Preferences"];
+
+const RESTORABLE_SESSION_PATHS: &[&str] = &[
+    "Default/Sessions",
+    "Default/Current Session",
+    "Default/Current Tabs",
+    "Default/Last Session",
+    "Default/Last Tabs",
+];
+
+/// Atomically writes `bytes` to `path` via a unique temporary file in the same directory,
+/// followed by `sync_all()` and `rename()`.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Checks `Default/Preferences` and `Default/Secure Preferences`.
+///
+/// If either file exists on disk but is empty, invalid JSON, or not a JSON object,
+/// it is atomically overwritten with `"{}"`. The file is NEVER deleted because
+/// missing preferences cause Chromium to treat the profile as new and drop session cookies.
+pub fn repair_corrupt_prefs(user_data_dir: &Path) -> io::Result<()> {
+    for rel in PREFS_FILES_TO_REPAIR {
+        let path = user_data_dir.join(rel);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let raw = fs::read(&path)?;
+                let is_valid_object = !raw.is_empty()
+                    && serde_json::from_slice::<Value>(&raw)
+                        .map(|v| v.is_object())
+                        .unwrap_or(false);
+                if !is_valid_object {
+                    write_file_atomic(&path, b"{}")?;
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Removes stale `Singleton*` lock files (including dangling symlinks) from `user_data_dir` root
+/// and marks `profile.exit_type = "Normal"` + `profile.exited_cleanly = true` inside
+/// `Default/Preferences` (strictly without touching `Default/Secure Preferences`).
+pub fn clear_stale_profile_state(user_data_dir: &Path) -> io::Result<()> {
+    for name in STALE_LOCK_FILES {
+        let lock_path = user_data_dir.join(name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                let res = if ft.is_dir() && !ft.is_symlink() {
+                    fs::remove_dir_all(&lock_path)
+                } else {
+                    fs::remove_file(&lock_path)
+                };
+                if let Err(err) = res {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let prefs_path = user_data_dir.join("Default/Preferences");
+    match fs::symlink_metadata(&prefs_path) {
+        Ok(meta) if meta.is_file() => {
+            let mut root = read_prefs_object_or_empty(&prefs_path)?;
+            set_clean_exit_fields(&mut root);
+            let encoded = serialize_prefs(&root)?;
+            write_file_atomic(&prefs_path, &encoded)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    Ok(())
+}
+
+/// Prepares `Default/Preferences` atomically before launching Chromium:
+/// 1. Repairs corrupt `Default/Preferences` and `Default/Secure Preferences` (never deletes them).
+/// 2. Cleans stale `Singleton*` locks and resets crash exit flags in `Default/Preferences`.
+/// 3. Preserves all unrelated keys while setting:
+///    - `profile.exit_type = "Normal"`, `profile.exited_cleanly = true`
+///    - `webrtc.ip_handling_policy = webrtc_policy.as_chromium_flag_value()`
+///    - `intl.accept_languages = languages.join(",")` (when non-empty)
+///    - `signin.allowed_on_next_startup = false` (when `disable_browser_signin == true`).
+pub fn prepare_profile_preferences(
+    user_data_dir: &Path,
+    webrtc_policy: WebRtcPolicy,
+    languages: &[String],
+    disable_browser_signin: bool,
+) -> io::Result<()> {
+    repair_corrupt_prefs(user_data_dir)?;
+    clear_stale_profile_state(user_data_dir)?;
+
+    let prefs_path = user_data_dir.join("Default/Preferences");
+    let mut root = if prefs_path.is_file() {
+        read_prefs_object_or_empty(&prefs_path)?
+    } else {
+        Map::new()
+    };
+
+    set_clean_exit_fields(&mut root);
+
+    let webrtc_obj = ensure_nested_object(&mut root, "webrtc");
+    webrtc_obj.insert(
+        "ip_handling_policy".to_owned(),
+        Value::String(webrtc_policy.as_chromium_flag_value().to_owned()),
+    );
+
+    let cleaned_langs: Vec<&str> = languages
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cleaned_langs.is_empty() {
+        let intl_obj = ensure_nested_object(&mut root, "intl");
+        intl_obj.insert(
+            "accept_languages".to_owned(),
+            Value::String(cleaned_langs.join(",")),
+        );
+    }
+
+    if disable_browser_signin {
+        let signin_obj = ensure_nested_object(&mut root, "signin");
+        signin_obj.insert("allowed_on_next_startup".to_owned(), Value::Bool(false));
+    }
+
+    let encoded = serialize_prefs(&root)?;
+    write_file_atomic(&prefs_path, &encoded)
+}
+
+/// Returns `true` if `user_data_dir` already contains Chromium session artifacts
+/// suitable for `--restore-last-session`.
+pub fn has_restorable_session(user_data_dir: &Path) -> bool {
+    RESTORABLE_SESSION_PATHS
+        .iter()
+        .any(|rel| user_data_dir.join(rel).exists())
+}
+
+/// Deletes ONLY rebuildable cache directories after a profile has stopped.
+///
+/// Strictly preserves `Default/Network`, `Default/Cookies`, `Default/Local Storage`,
+/// `Default/IndexedDB`, `Default/Preferences`, `Default/Secure Preferences`, and `Local State`.
+pub fn clean_post_stop_caches(user_data_dir: &Path) {
+    for rel in POST_STOP_CACHE_DIRS {
+        let target = user_data_dir.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                let res = if ft.is_dir() && !ft.is_symlink() {
+                    fs::remove_dir_all(&target)
+                } else {
+                    fs::remove_file(&target)
+                };
+                if let Err(err) = res {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        tracing::debug!(
+                            path = %target.display(),
+                            error = %err,
+                            "failed to remove rebuildable post-stop cache"
+                        );
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = %target.display(),
+                    error = %err,
+                    "failed to stat post-stop cache path"
+                );
+            }
+        }
+    }
+}
+
+fn read_prefs_object_or_empty(path: &Path) -> io::Result<Map<String, Value>> {
+    let raw = fs::read(path)?;
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Ok(Map::new()),
+    }
+}
+
+fn ensure_nested_object<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let needs_object = !root.get(key).is_some_and(Value::is_object);
+    if needs_object {
+        root.insert(key.to_owned(), Value::Object(Map::new()));
+    }
+    root.get_mut(key)
+        .and_then(Value::as_object_mut)
+        .expect("inserted JSON object")
+}
+
+fn set_clean_exit_fields(root: &mut Map<String, Value>) {
+    let profile_obj = ensure_nested_object(root, "profile");
+    profile_obj.insert("exit_type".to_owned(), Value::String("Normal".to_owned()));
+    profile_obj.insert("exited_cleanly".to_owned(), Value::Bool(true));
+}
+
+fn serialize_prefs(root: &Map<String, Value>) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(root).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "antidebrowser-prefs-{prefix}-{}",
+                Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_creates_parent_and_replaces_content_without_leftover_tmp() {
+        let tmp = TempDirGuard::new("atomic");
+        let target = tmp.path().join("Default/Preferences");
+
+        write_file_atomic(&target, br#"{"a":1}"#).expect("first write");
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"a":1}"#);
+
+        write_file_atomic(&target, br#"{"a":2,"b":3}"#).expect("overwrite");
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"a":2,"b":3}"#);
+
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Preferences".to_owned()]);
+    }
+
+    #[test]
+    fn repair_corrupt_prefs_rewrites_invalid_files_to_empty_object_without_deleting() {
+        let tmp = TempDirGuard::new("repair");
+        let default_dir = tmp.path().join("Default");
+        fs::create_dir_all(&default_dir).unwrap();
+
+        let prefs = default_dir.join("Preferences");
+        let secure = default_dir.join("Secure Preferences");
+
+        // Empty file and truncated JSON array/corrupt JSON must become "{}" and stay present.
+        fs::write(&prefs, b"").unwrap();
+        fs::write(&secure, b"[1, 2, 3]").unwrap();
+
+        repair_corrupt_prefs(tmp.path()).expect("repair");
+
+        assert!(prefs.is_file(), "Preferences must never be deleted");
+        assert!(secure.is_file(), "Secure Preferences must never be deleted");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(&secure).unwrap(), "{}");
+
+        // Corrupt syntax also repairs to "{}".
+        fs::write(&prefs, b"{broken json").unwrap();
+        repair_corrupt_prefs(tmp.path()).expect("repair corrupt json");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "{}");
+
+        // Valid JSON object is untouched.
+        fs::write(&prefs, br#"{"keep":"me"}"#).unwrap();
+        fs::write(&secure, br#"{"protection":{"macs":{}}}"#).unwrap();
+        repair_corrupt_prefs(tmp.path()).expect("keep valid json");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), r#"{"keep":"me"}"#);
+        assert_eq!(
+            fs::read_to_string(&secure).unwrap(),
+            r#"{"protection":{"macs":{}}}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_stale_profile_state_removes_dangling_singleton_symlinks_and_resets_exit_type() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDirGuard::new("stale");
+        let default_dir = tmp.path().join("Default");
+        fs::create_dir_all(&default_dir).unwrap();
+
+        // Dangling symlink (how macOS Chromium SingletonLock looks after crash/SIGKILL)
+        let lock = tmp.path().join("SingletonLock");
+        symlink("iMac.local-99999", &lock).unwrap();
+        fs::write(tmp.path().join("SingletonSocket"), b"").unwrap();
+        fs::write(tmp.path().join("SingletonCookie"), b"1234").unwrap();
+
+        let prefs = default_dir.join("Preferences");
+        let secure = default_dir.join("Secure Preferences");
+        fs::write(
+            &prefs,
+            br#"{"profile":{"name":"Work","exit_type":"Crashed","exited_cleanly":false},"custom":42}"#,
+        )
+        .unwrap();
+        let secure_raw = r#"{"profile":{"exit_type":"Crashed"},"hmac":"do-not-touch"}"#;
+        fs::write(&secure, secure_raw).unwrap();
+
+        clear_stale_profile_state(tmp.path()).expect("clear stale state");
+
+        assert!(fs::symlink_metadata(&lock).is_err(), "dangling SingletonLock must be removed");
+        assert!(fs::symlink_metadata(tmp.path().join("SingletonSocket")).is_err());
+        assert!(fs::symlink_metadata(tmp.path().join("SingletonCookie")).is_err());
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(parsed["profile"]["exit_type"], "Normal");
+        assert_eq!(parsed["profile"]["exited_cleanly"], true);
+        assert_eq!(parsed["profile"]["name"], "Work");
+        assert_eq!(parsed["custom"], 42);
+
+        // Secure Preferences MUST remain byte-for-byte untouched!
+        assert_eq!(fs::read_to_string(&secure).unwrap(), secure_raw);
+    }
+
+    #[test]
+    fn prepare_profile_preferences_preserves_keys_and_sets_webrtc_langs_and_signin() {
+        let tmp = TempDirGuard::new("prepare");
+        let default_dir = tmp.path().join("Default");
+        fs::create_dir_all(&default_dir).unwrap();
+
+        let prefs = default_dir.join("Preferences");
+        fs::write(
+            &prefs,
+            br#"{"extensions":{"settings":{"abc":{}}},"intl":{"selected_languages":"fr"},"profile":{"exit_type":"Crashed"}}"#,
+        )
+        .unwrap();
+
+        prepare_profile_preferences(
+            tmp.path(),
+            WebRtcPolicy::DisableNonProxiedUdp,
+            &["en-US".to_owned(), "en".to_owned()],
+            true,
+        )
+        .expect("prepare prefs");
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(parsed["extensions"]["settings"]["abc"], serde_json::json!({}));
+        assert_eq!(parsed["intl"]["selected_languages"], "fr");
+        assert_eq!(parsed["intl"]["accept_languages"], "en-US,en");
+        assert_eq!(parsed["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert_eq!(parsed["signin"]["allowed_on_next_startup"], false);
+        assert_eq!(parsed["profile"]["exit_type"], "Normal");
+        assert_eq!(parsed["profile"]["exited_cleanly"], true);
+    }
+
+    #[test]
+    fn has_restorable_session_detects_session_artifacts() {
+        let tmp = TempDirGuard::new("session");
+        assert!(!has_restorable_session(tmp.path()));
+
+        fs::create_dir_all(tmp.path().join("Default/Sessions")).unwrap();
+        assert!(has_restorable_session(tmp.path()));
+
+        fs::remove_dir_all(tmp.path().join("Default/Sessions")).unwrap();
+        assert!(!has_restorable_session(tmp.path()));
+
+        fs::write(tmp.path().join("Default/Last Tabs"), b"SNSS").unwrap();
+        assert!(has_restorable_session(tmp.path()));
+    }
+
+    #[test]
+    fn clean_post_stop_caches_removes_only_rebuildable_caches_and_preserves_session_data() {
+        let tmp = TempDirGuard::new("caches");
+        let root = tmp.path();
+
+        // Create rebuildable caches
+        for rel in POST_STOP_CACHE_DIRS {
+            let dir = root.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("data.bin"), b"cache").unwrap();
+        }
+
+        // Create critical user/session state that must NEVER be deleted
+        let protected_files = [
+            "Local State",
+            "Default/Preferences",
+            "Default/Secure Preferences",
+            "Default/Cookies",
+            "Default/Network/Cookies",
+            "Default/Local Storage/leveldb/000001.ldb",
+            "Default/IndexedDB/https_example.com_0.indexeddb.leveldb/CURRENT",
+        ];
+        for rel in protected_files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"keep").unwrap();
+        }
+
+        clean_post_stop_caches(root);
+
+        for rel in POST_STOP_CACHE_DIRS {
+            assert!(
+                !root.join(rel).exists(),
+                "expected rebuildable cache '{rel}' to be removed"
+            );
+        }
+
+        for rel in protected_files {
+            assert!(
+                root.join(rel).is_file(),
+                "expected critical file '{rel}' to be preserved"
+            );
+        }
+    }
+}
