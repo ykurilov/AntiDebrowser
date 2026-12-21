@@ -35,6 +35,24 @@ const CRX_MAGIC: &[u8; 4] = b"Cr24";
 const CRX3_SIGNED_DATA_PREFIX: &[u8] = b"CRX3 SignedData\0";
 const WEBSTORE_CRX_BASE_URL: &str = "https://clients2.google.com/service/update2/crx";
 const WEBSTORE_PROD_VERSION: &str = "155.0.8059.85";
+/// Hard cap for a `.zip`/`.crx` archive on disk or a Chrome Web Store response body.
+pub const MAX_EXTENSION_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+/// Hard cap for the total uncompressed size of all archive entries (zip-bomb guard).
+pub const MAX_EXTENSION_UNPACKED_BYTES: u64 = 250 * 1024 * 1024;
+/// Hard cap for the number of entries in an extension archive.
+pub const MAX_EXTENSION_ARCHIVE_ENTRIES: usize = 5000;
+
+#[derive(Debug, Clone, Copy)]
+struct ArchiveLimits {
+    max_unpacked_bytes: u64,
+    max_entries: usize,
+}
+
+const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = ArchiveLimits {
+    max_unpacked_bytes: MAX_EXTENSION_UNPACKED_BYTES,
+    max_entries: MAX_EXTENSION_ARCHIVE_ENTRIES,
+};
+
 const WEBSTORE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.85 Safari/537.36";
 
 /// Errors returned while validating, verifying, or installing Chromium extensions.
@@ -48,6 +66,8 @@ pub enum ExtensionError {
     Json(#[from] serde_json::Error),
     #[error("invalid archive format: {0}")]
     InvalidArchive(String),
+    #[error("archive exceeds the allowed limit: {0}")]
+    ArchiveTooLarge(String),
     #[error("rejected unsafe archive path (Zip Slip): {0}")]
     ZipSlip(String),
     #[error("manifest.json not found in extension")]
@@ -139,6 +159,12 @@ pub fn install_extension_from_archive(
     archive_path: &Path,
     extensions_root: &Path,
 ) -> Result<ExtensionRecord, ExtensionError> {
+    let archive_len = fs::metadata(archive_path)?.len();
+    if archive_len > MAX_EXTENSION_ARCHIVE_BYTES {
+        return Err(ExtensionError::ArchiveTooLarge(format!(
+            "archive is {archive_len} bytes, max {MAX_EXTENSION_ARCHIVE_BYTES}"
+        )));
+    }
     let raw = fs::read(archive_path)?;
     if raw.len() < 4 {
         return Err(ExtensionError::InvalidArchive(
@@ -162,7 +188,7 @@ pub fn install_extension_from_archive(
     let stage_root = extensions_root.join(format!(".extract-{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&stage_root)?;
 
-    let extract_res = extract_zip_safe(zip_slice, &stage_root);
+    let extract_res = extract_zip_safe(zip_slice, &stage_root, DEFAULT_ARCHIVE_LIMITS);
     if let Err(err) = extract_res {
         let _ = fs::remove_dir_all(&stage_root);
         return Err(err);
@@ -206,7 +232,10 @@ pub fn install_extension_from_archive(
 
     // Move the manifest directory itself into `<extensions_root>/<extension_id>`.
     if manifest_dir == stage_root {
-        replace_dir_atomic(&stage_root, &final_dir)?;
+        if let Err(err) = replace_dir_atomic(&stage_root, &final_dir) {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Err(err);
+        }
     } else {
         let move_res = replace_dir_atomic(&manifest_dir, &final_dir);
         let _ = fs::remove_dir_all(&stage_root);
@@ -376,10 +405,29 @@ pub async fn install_extension_from_webstore(
         )));
     }
 
-    let bytes = response
-        .bytes()
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_EXTENSION_ARCHIVE_BYTES)
+    {
+        return Err(ExtensionError::ArchiveTooLarge(format!(
+            "ответ Chrome Web Store больше {MAX_EXTENSION_ARCHIVE_BYTES} байт"
+        )));
+    }
+    let mut response = response;
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| ExtensionError::WebStoreDownloadFailed(format!("ошибка чтения ответа: {e}")))?;
+        .map_err(|e| ExtensionError::WebStoreDownloadFailed(format!("ошибка чтения ответа: {e}")))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > MAX_EXTENSION_ARCHIVE_BYTES {
+            return Err(ExtensionError::ArchiveTooLarge(format!(
+                "ответ Chrome Web Store больше {MAX_EXTENSION_ARCHIVE_BYTES} байт"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let bytes = body;
 
     if bytes.is_empty() {
         return Err(ExtensionError::WebStoreNotFound);
@@ -700,9 +748,36 @@ fn parse_and_verify_crx3(raw: &[u8]) -> Result<VerifiedCrx, ExtensionError> {
 // Safe ZIP Extraction, Manifest & Localization Helpers
 // ============================================================================
 
-fn extract_zip_safe(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), ExtensionError> {
+fn extract_zip_safe(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+    limits: ArchiveLimits,
+) -> Result<(), ExtensionError> {
+    use std::io::Read as _;
+
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
+    if archive.len() > limits.max_entries {
+        return Err(ExtensionError::ArchiveTooLarge(format!(
+            "archive has {} entries, max {}",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
     let canonical_dest = canonicalize_or_abs(dest_dir);
+
+    // Declared sizes can lie, so the real byte count is enforced while copying too.
+    let declared_total = (0..archive.len()).try_fold(0u64, |acc, i| {
+        archive
+            .by_index_raw(i)
+            .map(|entry| acc.saturating_add(entry.size()))
+    })?;
+    if declared_total > limits.max_unpacked_bytes {
+        return Err(ExtensionError::ArchiveTooLarge(format!(
+            "unpacked size {declared_total} bytes, max {}",
+            limits.max_unpacked_bytes
+        )));
+    }
+    let mut written_total: u64 = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -726,7 +801,15 @@ fn extract_zip_safe(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), ExtensionEr
                 fs::create_dir_all(parent)?;
             }
             let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            let remaining = limits.max_unpacked_bytes - written_total;
+            let copied = io::copy(&mut (&mut entry).take(remaining + 1), &mut out_file)?;
+            written_total += copied;
+            if written_total > limits.max_unpacked_bytes {
+                return Err(ExtensionError::ArchiveTooLarge(format!(
+                    "unpacked size exceeds {} bytes",
+                    limits.max_unpacked_bytes
+                )));
+            }
         }
     }
 
@@ -904,11 +987,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Swaps `stage` into `final_dir` without a window where the extension is missing or half-written:
+/// the old directory is renamed aside first and restored if the swap fails.
 fn replace_dir_atomic(stage: &Path, final_dir: &Path) -> Result<(), ExtensionError> {
-    if final_dir.exists() {
-        fs::remove_dir_all(final_dir)?;
+    let backup = if final_dir.exists() {
+        let name = final_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let backup = final_dir.with_file_name(format!(".old-{name}-{}", Uuid::new_v4().simple()));
+        fs::rename(final_dir, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(stage, final_dir) {
+        if let Some(ref backup) = backup {
+            let _ = fs::rename(backup, final_dir);
+        }
+        return Err(ExtensionError::Io(err));
     }
-    fs::rename(stage, final_dir)?;
+
+    if let Some(backup) = backup {
+        let _ = fs::remove_dir_all(backup);
+    }
     Ok(())
 }
 
@@ -1419,5 +1522,69 @@ mod tests {
             "unexpected error text: {err}"
         );
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn extract_zip_safe_rejects_too_many_entries() {
+        let names: Vec<String> = (0..4).map(|i| format!("f{i}.txt")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let zip = build_zip_bytes(&files);
+        let dest = TempDirGuard::new("limit-entries");
+        let limits = ArchiveLimits {
+            max_unpacked_bytes: MAX_EXTENSION_UNPACKED_BYTES,
+            max_entries: 3,
+        };
+        let err = extract_zip_safe(&zip, dest.path(), limits).unwrap_err();
+        assert!(matches!(err, ExtensionError::ArchiveTooLarge(_)), "{err}");
+    }
+
+    #[test]
+    fn extract_zip_safe_rejects_oversized_unpacked_content() {
+        let big = vec![b'a'; 4096];
+        let zip = build_zip_bytes(&[("manifest.json", b"{}"), ("big.bin", &big)]);
+        let dest = TempDirGuard::new("limit-size");
+        let limits = ArchiveLimits {
+            max_unpacked_bytes: 1024,
+            max_entries: MAX_EXTENSION_ARCHIVE_ENTRIES,
+        };
+        let err = extract_zip_safe(&zip, dest.path(), limits).unwrap_err();
+        assert!(matches!(err, ExtensionError::ArchiveTooLarge(_)), "{err}");
+
+        let ok = extract_zip_safe(&zip, dest.path(), DEFAULT_ARCHIVE_LIMITS);
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn replace_dir_atomic_swaps_existing_extension_without_leftovers() {
+        let root = TempDirGuard::new("replace-atomic");
+        let final_dir = root.path().join("ext");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::write(final_dir.join("old.txt"), b"old").unwrap();
+        let stage = root.path().join(".stage-new");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("new.txt"), b"new").unwrap();
+
+        replace_dir_atomic(&stage, &final_dir).unwrap();
+
+        assert!(final_dir.join("new.txt").is_file());
+        assert!(!final_dir.join("old.txt").exists());
+        assert!(!stage.exists());
+        let leftovers: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["ext".to_owned()]);
+    }
+
+    #[test]
+    fn replace_dir_atomic_restores_old_extension_when_stage_is_missing() {
+        let root = TempDirGuard::new("replace-restore");
+        let final_dir = root.path().join("ext");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::write(final_dir.join("old.txt"), b"old").unwrap();
+
+        let missing_stage = root.path().join(".stage-missing");
+        assert!(replace_dir_atomic(&missing_stage, &final_dir).is_err());
+        assert!(final_dir.join("old.txt").is_file());
     }
 }

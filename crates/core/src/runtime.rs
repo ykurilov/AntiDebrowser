@@ -141,8 +141,7 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
 
     // 1. Custom path
     if let Some(raw_custom) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw_custom);
-        if p.is_file() && !is_forbidden_runtime_path(&p) {
+        if let Some(p) = resolve_custom_runtime_binary(Path::new(raw_custom)) {
             let kind = detect_custom_runtime_kind(&p);
             push_runtime_candidate(
                 &mut out,
@@ -984,6 +983,44 @@ fn push_runtime_candidate(
     });
 }
 
+/// Resolves a user-supplied custom runtime path to an executable: either the binary itself,
+/// an `.app` bundle (`Chromium.app`), or a folder containing such a bundle.
+/// Forbidden locations are rejected both for the supplied path and the resolved binary.
+fn resolve_custom_runtime_binary(custom: &Path) -> Option<PathBuf> {
+    if is_forbidden_runtime_path(custom) {
+        return None;
+    }
+    let bin = if custom.is_file() {
+        custom.to_path_buf()
+    } else if custom.is_dir() {
+        let is_app_bundle = custom.extension().and_then(|e| e.to_str()) == Some("app");
+        if is_app_bundle {
+            app_bundle_executable(custom)?
+        } else {
+            find_chromium_binary_in_dir(custom)?
+        }
+    } else {
+        return None;
+    };
+    (!is_forbidden_runtime_path(&bin)).then_some(bin)
+}
+
+/// Returns `<Bundle>.app/Contents/MacOS/<Bundle>` or, failing that, the first file in `Contents/MacOS`.
+fn app_bundle_executable(bundle: &Path) -> Option<PathBuf> {
+    let macos_dir = bundle.join("Contents/MacOS");
+    if let Some(stem) = bundle.file_stem() {
+        let direct = macos_dir.join(stem);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    fs::read_dir(&macos_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+}
+
 fn detect_custom_runtime_kind(bin_path: &Path) -> RuntimeKind {
     let lower = bin_path.to_string_lossy().to_lowercase();
     if lower.contains("apostate") || lower.contains("cloak") || lower.contains("patched") {
@@ -1076,20 +1113,8 @@ fn find_app_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
-            let macos_dir = path.join("Contents/MacOS");
-            if let Some(stem) = path.file_stem() {
-                let direct = macos_dir.join(stem);
-                if direct.is_file() {
-                    return Some(direct);
-                }
-            }
-            if let Ok(bins) = fs::read_dir(&macos_dir) {
-                for bin in bins.flatten() {
-                    let bp = bin.path();
-                    if bp.is_file() {
-                        return Some(bp);
-                    }
-                }
+            if let Some(bin) = app_bundle_executable(&path) {
+                return Some(bin);
             }
         }
     }
@@ -1496,5 +1521,40 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(tmp.path().join("runtimes/cft-136.0.0.2").is_dir());
         assert!(!tmp.path().join("runtimes/cft-135.0.0.1").exists());
+    }
+
+    #[test]
+    fn custom_runtime_path_accepts_app_bundle_and_parent_folder() {
+        let tmp = TempDirGuard::new("custom-app");
+        let bundle = tmp.path().join("My Builds/Chromium.app");
+        let macos_dir = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let bin = macos_dir.join("Chromium");
+        fs::write(&bin, b"#!/bin/sh\necho 'Chromium 140.0.0.1'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(resolve_custom_runtime_binary(&bundle), Some(bin.clone()));
+        assert_eq!(
+            resolve_custom_runtime_binary(bundle.parent().unwrap()),
+            Some(bin.clone())
+        );
+        assert_eq!(resolve_custom_runtime_binary(&bin), Some(bin.clone()));
+        assert_eq!(resolve_custom_runtime_binary(&tmp.path().join("missing.app")), None);
+        assert_eq!(
+            resolve_custom_runtime_binary(Path::new("/Applications/Google Chrome.app")),
+            None
+        );
+
+        let found = discover_runtimes(tmp.path(), Some(&bundle.to_string_lossy()));
+        assert!(
+            found
+                .iter()
+                .any(|r| r.id == "custom" && Path::new(&r.executable_path) == canonicalize_or_abs(&bin)),
+            "custom .app bundle must resolve to its inner binary: {found:?}"
+        );
     }
 }

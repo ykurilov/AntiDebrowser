@@ -19,8 +19,9 @@ pub enum ProxyParseError {
     #[error("disallowed URL component in proxy: {0}")]
     DisallowedUrlComponent(&'static str),
 
+    /// Carries only a neutral description: the raw credentials must never reach logs or UI.
     #[error("invalid percent-encoding in proxy credentials: {0}")]
-    InvalidPercentEncoding(String),
+    InvalidPercentEncoding(&'static str),
 
     #[error("invalid proxy host: {0}")]
     InvalidHost(String),
@@ -414,6 +415,8 @@ fn validate_and_normalize_host(raw: &str, allow_ipv6: bool) -> Result<String, Pr
     Ok(raw.to_string())
 }
 
+const INVALID_PERCENT_SEQUENCE: &str = "invalid percent-encoding sequence";
+
 fn percent_decode_strict(input: &str) -> Result<String, ProxyParseError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -421,12 +424,12 @@ fn percent_decode_strict(input: &str) -> Result<String, ProxyParseError> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
-                return Err(ProxyParseError::InvalidPercentEncoding(input.to_string()));
+                return Err(ProxyParseError::InvalidPercentEncoding(INVALID_PERCENT_SEQUENCE));
             }
             let hi = hex_val(bytes[i + 1])
-                .ok_or_else(|| ProxyParseError::InvalidPercentEncoding(input.to_string()))?;
+                .ok_or_else(|| ProxyParseError::InvalidPercentEncoding(INVALID_PERCENT_SEQUENCE))?;
             let lo = hex_val(bytes[i + 2])
-                .ok_or_else(|| ProxyParseError::InvalidPercentEncoding(input.to_string()))?;
+                .ok_or_else(|| ProxyParseError::InvalidPercentEncoding(INVALID_PERCENT_SEQUENCE))?;
             out.push((hi << 4) | lo);
             i += 3;
         } else {
@@ -434,7 +437,7 @@ fn percent_decode_strict(input: &str) -> Result<String, ProxyParseError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| ProxyParseError::InvalidPercentEncoding(input.to_string()))
+    String::from_utf8(out).map_err(|_| ProxyParseError::InvalidPercentEncoding(INVALID_PERCENT_SEQUENCE))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -595,6 +598,13 @@ mod tests {
             parse_proxy("http://user:bad%zz@1.2.3.4:8080", None),
             Err(ProxyParseError::InvalidPercentEncoding(_))
         ));
+        let leaked = parse_proxy("http://user:s3cr3tpass%zz@1.2.3.4:8080", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !leaked.contains("s3cr3tpass"),
+            "percent-encoding error must not echo credentials: {leaked}"
+        );
     }
 
     #[test]

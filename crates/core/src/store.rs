@@ -28,7 +28,6 @@ pub const CLONE_EXCLUDED_NAMES: &[&str] = &[
     "SingletonSocket",
     "SingletonCookie",
     "GPUCache",
-    "Service Worker",
     "DawnCache",
     "DawnGraphiteCache",
     "DawnWebGPUCache",
@@ -53,6 +52,8 @@ pub enum StoreError {
     ProfileId(#[from] ProfileIdError),
     #[error("record not found: {0}")]
     NotFound(String),
+    #[error("profile '{0}' already exists")]
+    AlreadyExists(String),
     #[error("profile '{0}' is in trash and must be restored before modification")]
     ProfileTrashed(String),
     #[error("profile '{0}' is currently busy or running")]
@@ -210,8 +211,8 @@ impl Store {
     // Profiles
     // ========================================================================
 
-    /// Creates or updates a profile using `ON CONFLICT(id) DO UPDATE` so SQLite `rowid` (`serial`)
-    /// remains permanently stable.
+    /// Creates a new profile. An explicit `id` that already exists (active or trashed) is rejected
+    /// with [`StoreError::AlreadyExists`] so a create can never silently overwrite another profile.
     pub fn create_profile(
         &self,
         input: ProfileCreateInput,
@@ -246,16 +247,15 @@ impl Store {
 
         let conn = self.lock()?;
 
-        // Reject overwriting a trashed profile until restored.
-        let existing_trashed: Option<i64> = conn
+        let already_exists: Option<i64> = conn
             .query_row(
-                "SELECT trashed_at FROM profiles WHERE id = ?1",
+                "SELECT 1 FROM profiles WHERE id = ?1",
                 params![&id],
                 |row| row.get(0),
             )
             .optional()?;
-        if existing_trashed.is_some_and(|ts| ts > 0) {
-            return Err(StoreError::ProfileTrashed(id));
+        if already_exists.is_some() {
+            return Err(StoreError::AlreadyExists(id));
         }
 
         if !group_name.is_empty() {
@@ -267,6 +267,10 @@ impl Store {
         let fp_json = serde_json::to_string(&fingerprint)?;
         let webrtc_str = serialize_webrtc_policy(webrtc_policy)?;
         let ext_json = serde_json::to_string(&extensions)?;
+        let last_proxy_check_json = match (&input.proxy, &input.last_proxy_check) {
+            (Some(_), Some(check)) => Some(serde_json::to_string(check)?),
+            _ => None,
+        };
 
         conn.execute(
             "INSERT INTO profiles (
@@ -280,35 +284,14 @@ impl Store {
                 trashed_at, created_at, updated_at, last_open_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, NULL, NULL,
+                ?7, NULL, ?22,
                 ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15,
                 ?16, ?17,
                 NULL, NULL, NULL,
                 ?18, ?19, ?20,
                 0, ?21, ?21, NULL
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                custom_no = excluded.custom_no,
-                name = excluded.name,
-                group_name = excluded.group_name,
-                tags_json = excluded.tags_json,
-                notes = excluded.notes,
-                proxy_json = excluded.proxy_json,
-                fingerprint_seed = excluded.fingerprint_seed,
-                platform_os = excluded.platform_os,
-                screen_width = excluded.screen_width,
-                screen_height = excluded.screen_height,
-                hardware_concurrency = excluded.hardware_concurrency,
-                locale = excluded.locale,
-                timezone = excluded.timezone,
-                timezone_manual = excluded.timezone_manual,
-                stealth_ext_enabled = excluded.stealth_ext_enabled,
-                fingerprint_json = excluded.fingerprint_json,
-                webrtc_policy = excluded.webrtc_policy,
-                keep_open = excluded.keep_open,
-                extensions_json = excluded.extensions_json,
-                updated_at = excluded.updated_at",
+            )",
             params![
                 &id,
                 &custom_no,
@@ -331,6 +314,7 @@ impl Store {
                 bool_to_int(input.keep_open),
                 &ext_json,
                 now,
+                &last_proxy_check_json,
             ],
         )?;
 
@@ -387,7 +371,15 @@ impl Store {
 
         let mut results = Vec::new();
         for row in rows {
-            let profile = row?;
+            let profile = match row {
+                Ok(profile) => profile,
+                Err(err @ rusqlite::Error::FromSqlConversionFailure(..)) => {
+                    // One corrupt JSON column must not hide every other profile from the list.
+                    tracing::warn!(error = %err, "skipping profile row with unreadable data");
+                    continue;
+                }
+                Err(err) => return Err(StoreError::Sqlite(err)),
+            };
 
             if let Some(ref tag) = tag_lower {
                 if !profile.tags.iter().any(|t| t.to_lowercase() == *tag) {
@@ -496,7 +488,19 @@ impl Store {
             profile.proxy_error = Some(err);
         }
 
+        if let Some(check) = patch.last_proxy_check {
+            if profile.proxy.is_some() {
+                profile.last_proxy_check = Some(check);
+            }
+        }
+
         if let Some(fp) = patch.fingerprint {
+            if fp != profile.fingerprint {
+                // A new persona invalidates the attestation baseline captured for the old one.
+                profile.fp_expected = None;
+                profile.fp_observed = None;
+                profile.fp_verdict = None;
+            }
             profile.fingerprint = fp;
         }
 
@@ -528,6 +532,9 @@ impl Store {
         let fp_json = serde_json::to_string(&profile.fingerprint)?;
         let webrtc_str = serialize_webrtc_policy(profile.webrtc_policy)?;
         let ext_json = serde_json::to_string(&profile.extensions)?;
+        let fp_expected_json = profile.fp_expected.as_ref().map(serde_json::to_string).transpose()?;
+        let fp_observed_json = profile.fp_observed.as_ref().map(serde_json::to_string).transpose()?;
+        let fp_verdict_json = profile.fp_verdict.as_ref().map(serde_json::to_string).transpose()?;
 
         conn.execute(
             "UPDATE profiles SET
@@ -552,7 +559,10 @@ impl Store {
                 webrtc_policy = ?20,
                 keep_open = ?21,
                 extensions_json = ?22,
-                updated_at = ?23
+                updated_at = ?23,
+                fp_expected_json = ?24,
+                fp_observed_json = ?25,
+                fp_verdict_json = ?26
             WHERE id = ?1",
             params![
                 &profile.id,
@@ -578,6 +588,9 @@ impl Store {
                 bool_to_int(profile.keep_open),
                 &ext_json,
                 profile.updated_at,
+                &fp_expected_json,
+                &fp_observed_json,
+                &fp_verdict_json,
             ],
         )?;
 
@@ -640,18 +653,33 @@ impl Store {
             return Err(StoreError::NotFound(format!("profile '{id}'")));
         }
 
-        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-            if meta.is_dir() {
-                std::fs::remove_dir_all(&dir)?;
-            } else {
-                std::fs::remove_file(&dir)?;
-            }
+        // 1. Move the data directory aside first: a failure here leaves the profile fully intact.
+        let doomed_dir = dir.with_file_name(format!("{id}.deleting"));
+        let has_dir = std::fs::symlink_metadata(&dir).is_ok();
+        if has_dir {
+            remove_path_any(&doomed_dir)?;
+            std::fs::rename(&dir, &doomed_dir)?;
         }
 
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM launches WHERE profile_id = ?1", params![id])?;
-        tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
-        tx.commit()?;
+        // 2. Delete database rows; on failure put the directory back.
+        let delete_rows = (|| -> Result<(), StoreError> {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM launches WHERE profile_id = ?1", params![id])?;
+            tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = delete_rows {
+            if has_dir {
+                let _ = std::fs::rename(&doomed_dir, &dir);
+            }
+            return Err(err);
+        }
+
+        // 3. Finally remove the detached directory.
+        if has_dir {
+            remove_path_any(&doomed_dir)?;
+        }
 
         Ok(())
     }
@@ -716,6 +744,7 @@ impl Store {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("{} (Copy)", source.name));
 
+        let mut copied_dir: Option<std::path::PathBuf> = None;
         if mode == CloneMode::WithSessionData {
             let src_dir = resolve_profile_dir(profiles_root, source_id)?;
             let dst_dir = resolve_profile_dir(profiles_root, &new_id)?;
@@ -724,6 +753,7 @@ impl Store {
                     let _ = std::fs::remove_dir_all(&dst_dir);
                     return Err(StoreError::Io(err));
                 }
+                copied_dir = Some(dst_dir);
             }
         }
 
@@ -740,9 +770,16 @@ impl Store {
             webrtc_policy: Some(source.webrtc_policy),
             keep_open: false,
             extensions: source.extensions,
+            last_proxy_check: None,
         };
 
-        self.create_profile(create_input, chromium_major, host_cores)
+        let created = self.create_profile(create_input, chromium_major, host_cores);
+        if created.is_err() {
+            if let Some(dir) = copied_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        created
     }
 
     /// Toggles the `keep_open` flag on an active profile.
@@ -1455,6 +1492,16 @@ fn copy_profile_dir_excluding(src: &Path, dst: &Path) -> Result<(), std::io::Err
     Ok(())
 }
 
+/// Removes a file, symlink, or directory tree at `path`; a missing path is not an error.
+fn remove_path_any(path: &Path) -> Result<(), std::io::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn is_excluded_clone_entry(name: &str) -> bool {
     CLONE_EXCLUDED_NAMES.contains(&name)
 }
@@ -1606,8 +1653,8 @@ mod tests {
         let original_serial = p1.serial;
         assert_eq!(p1.tags, vec!["google", "warm"]);
 
-        // Upsert via create_profile with same ID must NOT change rowid (serial)!
-        let p1_upserted = store
+        // create_profile with an existing ID must be rejected instead of overwriting the profile.
+        let duplicate_err = store
             .create_profile(
                 ProfileCreateInput {
                     id: Some("p_111111111111".to_owned()),
@@ -1624,9 +1671,11 @@ mod tests {
                 136,
                 8,
             )
-            .unwrap();
-        assert_eq!(p1_upserted.serial, original_serial);
-        assert_eq!(p1_upserted.name, "Alpha Ads v2");
+            .unwrap_err();
+        assert!(matches!(duplicate_err, StoreError::AlreadyExists(ref id) if id == "p_111111111111"));
+        let p1_after_duplicate = store.get_profile(&p1.id).unwrap().unwrap();
+        assert_eq!(p1_after_duplicate.serial, original_serial);
+        assert_eq!(p1_after_duplicate.name, p1.name);
 
         // Update must also preserve serial.
         let p1_updated = store
@@ -1905,7 +1954,8 @@ mod tests {
         assert!(!dst_dir.join("SingletonLock").exists());
         assert!(!dst_dir.join("SingletonCookie").exists());
         assert!(!dst_dir.join("Default/GPUCache").exists());
-        assert!(!dst_dir.join("Default/Service Worker").exists());
+        // Service Worker registrations are session data and must survive cloning.
+        assert!(dst_dir.join("Default/Service Worker/CacheStorage/blob").exists());
         assert!(!dst_dir.join("Default/Code Cache").exists());
         assert!(!dst_dir.join("Default/Cache").exists());
         assert!(!dst_dir.join("GrShaderCache").exists());
@@ -2253,5 +2303,208 @@ mod tests {
             .unwrap();
         assert!(p_cleared.proxy.is_none());
         assert!(p_cleared.last_proxy_check.is_none());
+    }
+
+    fn sample_proxy() -> ProxySpec {
+        ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "de-proxy.example.com".to_owned(),
+            port: 1080,
+            username: "user1".to_owned(),
+            password: RedactedString::new("pass1"),
+        }
+    }
+
+    fn sample_check(exit_ip: &str) -> ProxyCheckResult {
+        ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some(exit_ip.to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(70),
+            geo: None,
+            attempts: vec![],
+            checked_at: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn update_profile_resets_attestation_when_fingerprint_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let p = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Attested".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let observed = ObservedFingerprint {
+            timezone: Some("Europe/Berlin".to_owned()),
+            ..ObservedFingerprint::default()
+        };
+        let verdict = FingerprintVerdict {
+            matched: true,
+            mismatches: vec![],
+            checked_at: 1,
+        };
+        store
+            .save_fingerprint_attestation(&p.id, Some(&observed), Some(&observed), Some(&verdict))
+            .unwrap();
+
+        // Same fingerprint re-sent (e.g. editor save without changes) keeps the baseline.
+        let same = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    fingerprint: Some(p.fingerprint.clone()),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(same.fp_expected.is_some());
+        assert!(same.fp_verdict.is_some());
+
+        let mut changed_fp = p.fingerprint.clone();
+        changed_fp.timezone = "Asia/Tokyo".to_owned();
+        let changed = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    fingerprint: Some(changed_fp),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(changed.fp_expected.is_none());
+        assert!(changed.fp_observed.is_none());
+        assert!(changed.fp_verdict.is_none());
+
+        let reloaded = store.get_profile(&p.id).unwrap().unwrap();
+        assert!(reloaded.fp_expected.is_none());
+        assert!(reloaded.fp_observed.is_none());
+        assert!(reloaded.fp_verdict.is_none());
+    }
+
+    #[test]
+    fn last_proxy_check_is_saved_atomically_with_create_and_proxy_change() {
+        let store = Store::open_in_memory().unwrap();
+        let check_a = sample_check("91.64.218.73");
+        let created = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Checked".to_owned(),
+                    proxy: Some(sample_proxy()),
+                    last_proxy_check: Some(check_a.clone()),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(created.last_proxy_check.as_ref(), Some(&check_a));
+
+        // Proxy change resets the old check, but the check sent with the new proxy wins.
+        let check_b = sample_check("203.0.113.7");
+        let proxy_b = ProxySpec {
+            host: "nl-proxy.example.com".to_owned(),
+            ..sample_proxy()
+        };
+        let updated = store
+            .update_profile(
+                &created.id,
+                ProfileUpdateInput {
+                    proxy: Some(proxy_b),
+                    last_proxy_check: Some(check_b.clone()),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.last_proxy_check.as_ref(), Some(&check_b));
+        assert_eq!(
+            store.get_profile(&created.id).unwrap().unwrap().last_proxy_check,
+            Some(check_b)
+        );
+
+        // A check without any proxy is meaningless and is not stored.
+        let direct = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Direct".to_owned(),
+                    last_proxy_check: Some(check_a),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert!(direct.last_proxy_check.is_none());
+    }
+
+    #[test]
+    fn purge_profile_removes_directory_without_leftovers() {
+        let tmp = TempDirGuard::new("store-purge-atomic");
+        let profiles_root = tmp.path().join("profiles");
+        let store = Store::open_in_memory().unwrap();
+        let p = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Purge Me".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let dir = resolve_profile_dir(&profiles_root, &p.id).unwrap();
+        std::fs::create_dir_all(dir.join("Default")).unwrap();
+        std::fs::write(dir.join("Default/Cookies"), b"c").unwrap();
+
+        store.purge_profile(&p.id, &profiles_root, false).unwrap();
+
+        assert!(store.get_profile(&p.id).unwrap().is_none());
+        assert!(!dir.exists());
+        assert!(!dir.with_file_name(format!("{}.deleting", p.id)).exists());
+    }
+
+    #[test]
+    fn list_profiles_skips_a_corrupt_row_instead_of_failing_entirely() {
+        let store = Store::open_in_memory().unwrap();
+        let good = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Healthy".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let broken = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Broken".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE profiles SET fingerprint_json = '{not json' WHERE id = ?1",
+                params![&broken.id],
+            )
+            .unwrap();
+
+        let listed = store.list_profiles(&ProfileListFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, good.id);
     }
 }

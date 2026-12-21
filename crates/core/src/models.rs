@@ -477,6 +477,9 @@ pub struct ProfileCreateInput {
     pub keep_open: bool,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Proxy check result already performed for `proxy` (saved atomically with the new profile).
+    #[serde(default)]
+    pub last_proxy_check: Option<ProxyCheckResult>,
 }
 
 /// Partial update payload for editing an existing profile over Tauri IPC.
@@ -511,6 +514,9 @@ pub struct ProfileUpdateInput {
     pub keep_open: Option<bool>,
     #[serde(default)]
     pub extensions: Option<Vec<String>>,
+    /// Proxy check result for the resulting proxy; saved after proxy changes in the same transaction.
+    #[serde(default)]
+    pub last_proxy_check: Option<ProxyCheckResult>,
 }
 
 /// Mode used when cloning a profile.

@@ -666,13 +666,8 @@ async fn handle_http_upstream<U>(
                     "upstream proxy returned HTTP 402 Payment Required",
                 );
             }
-            403 => {
-                ctx.record_failure(
-                    ProxyFailureReason::ForbiddenByProxy,
-                    Some(403),
-                    "upstream proxy returned HTTP 403 Forbidden",
-                );
-            }
+            // A plain HTTP 403 usually comes from the target site itself, not from the proxy:
+            // only CONNECT 403 is attributed to the proxy (see the CONNECT handler).
             _ => {}
         }
     }
@@ -1193,6 +1188,42 @@ mod tests {
             assert_eq!(snap.http_status, Some(expected_code));
             relay.close();
         }
+    }
+
+    #[tokio::test]
+    async fn plain_http_403_from_target_site_is_not_blamed_on_proxy() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = up_listener.accept().await.unwrap();
+            let cancel = CancellationToken::new();
+            let _ = read_http_head(&mut sock, MAX_HEAD_BYTES, &cancel).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        let spec = ProxySpec {
+            scheme: ProxyScheme::Http,
+            host: "127.0.0.1".to_string(),
+            port: up_port,
+            username: String::new(),
+            password: RedactedString::default(),
+        };
+        let relay = ProxyRelayHandle::start(spec, 0).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", relay.port())).await.unwrap();
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        let resp = read_response_line(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 403 "), "target 403 must pass through, got: {resp}");
+        assert!(
+            relay.take_last_failure().is_none(),
+            "plain HTTP 403 from a site must not be recorded as ForbiddenByProxy"
+        );
+        relay.close();
     }
 
     #[tokio::test]
