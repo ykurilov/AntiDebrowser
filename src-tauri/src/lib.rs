@@ -14,7 +14,10 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-pub use commands::{BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse};
+pub use commands::{
+    BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse,
+    ProxyCheckCommandResponse,
+};
 pub use mcp_installer::McpClientInstallStatus;
 use state::{default_data_dir, AppState};
 
@@ -288,8 +291,9 @@ mod tests {
         assert!(trashed.trashed_at > 0 && !trashed.keep_open);
         assert_eq!(state.store.list_profiles(&ProfileListFilter::default()).unwrap().len(), 1);
         assert_eq!(state.store.list_profiles(&ProfileListFilter { trashed_only: true, ..Default::default() }).unwrap()[0].id, created.id);
-        assert_eq!(state.store.restore_profile(&created.id).unwrap().trashed_at, 0);
+        assert_eq!(commands::restore_profile_impl(&state, &created.id).await.unwrap().trashed_at, 0);
 
+        commands::trash_profile_impl(&state, &cloned.id).await.unwrap();
         commands::purge_profile_impl(&state, &cloned.id).await.unwrap();
         assert!(state.store.get_profile(&cloned.id).unwrap().is_none());
 
@@ -392,7 +396,7 @@ mod tests {
 
         let running = commands::get_mcp_status_impl(&state);
         assert!(running.ready && running.port == Some(port) && running.tools_count == 29);
-        assert_eq!(serde_json::from_str::<Value>(&running.config_json).unwrap()["mcpServers"]["antidebrowser"], json!({ "command": running.binary_path, "args": [] }));
+        assert_eq!(serde_json::from_str::<Value>(&running.config_json).unwrap()["mcpServers"]["antidebrowser"], json!({ "command": running.binary_path, "args": ["serve"] }));
 
         state.shutdown_local_api().await;
         assert!(!desc_path.exists() && !commands::get_mcp_status_impl(&state).ready);
@@ -483,7 +487,15 @@ mod tests {
         assert_eq!(p.proxy_error.as_deref(), Some("Old quarantine"));
 
         // Matching proxy A check saves result AND clears stale quarantine
-        assert!(commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap());
+        let persisted_a = commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap();
+        assert!(persisted_a);
+        let resp_json = serde_json::to_value(ProxyCheckCommandResponse {
+            result: working.clone(),
+            persisted: persisted_a,
+        }).unwrap();
+        assert_eq!(resp_json["persisted"], json!(true));
+        assert_eq!(resp_json["exit_ip"], json!("203.0.113.10"));
+        assert_eq!(resp_json["status"], json!("working"));
         let p = state.store.get_profile(&profile.id).unwrap().unwrap();
         assert_eq!(p.last_proxy_check.as_ref().and_then(|r| r.exit_ip.as_deref()), Some("203.0.113.10"));
         assert!(p.proxy_error.is_none());
@@ -492,9 +504,47 @@ mod tests {
         state.store.update_profile(&profile.id, ProfileUpdateInput {
             proxy: Some(proxy_b.clone()), ..Default::default()
         }).unwrap();
-        assert!(!commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap());
+        let persisted_stale = commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap();
+        assert!(!persisted_stale);
+        let stale_json = serde_json::to_value(ProxyCheckCommandResponse {
+            result: working.clone(),
+            persisted: persisted_stale,
+        }).unwrap();
+        assert_eq!(stale_json["persisted"], json!(false));
         let p = state.store.get_profile(&profile.id).unwrap().unwrap();
         assert!(p.last_proxy_check.is_none());
         assert_eq!(p.proxy, Some(proxy_b));
+    }
+
+    #[tokio::test]
+    async fn purge_profile_rejects_active_and_restored_profile() {
+        let tmp = TempDataDir::new("purge-trashed-guard");
+        let state = tmp.open_state();
+        let profile = mk_profile(&state, ProfileCreateInput { name: "Restored Guard".into(), ..Default::default() });
+
+        // Active (never trashed) profile cannot be purged
+        let err = commands::purge_profile_impl(&state, &profile.id).await.unwrap_err();
+        assert!(err.into_string().contains("Профиль уже восстановлен из корзины"));
+        assert!(state.store.get_profile(&profile.id).unwrap().is_some());
+
+        // Trashed then restored profile cannot be purged by a stale purge request
+        commands::trash_profile_impl(&state, &profile.id).await.unwrap();
+        commands::restore_profile_impl(&state, &profile.id).await.unwrap();
+        let err = commands::purge_profile_impl(&state, &profile.id).await.unwrap_err();
+        assert!(err.into_string().contains("Профиль уже восстановлен из корзины"));
+        assert!(state.store.get_profile(&profile.id).unwrap().is_some());
+
+        // update_profile_impl acquires profile lock cleanly when updating extensions
+        let updated = commands::update_profile_impl(
+            &state,
+            &profile.id,
+            ProfileUpdateInput { extensions: Some(vec!["ext-test".into()]), ..Default::default() },
+        ).await.unwrap();
+        assert_eq!(updated.extensions, vec!["ext-test".to_string()]);
+
+        // Only a currently trashed profile can be purged
+        commands::trash_profile_impl(&state, &profile.id).await.unwrap();
+        commands::purge_profile_impl(&state, &profile.id).await.unwrap();
+        assert!(state.store.get_profile(&profile.id).unwrap().is_none());
     }
 }

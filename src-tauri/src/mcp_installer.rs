@@ -241,9 +241,19 @@ fn inspect_codex_toml(raw: &str) -> (bool, Option<String>) {
         }
         if fk == ["mcp_servers"] && st.rhs_raw.trim_start().starts_with('{') {
             if let Ok(entries) = parse_inline_table(&st.rhs_raw) {
-                if let Some((_, _, v)) = entries.into_iter().find(|(k, _, _)| k.as_slice() == [SERVER_KEY]) {
-                    let cmd = parse_inline_table(&v).ok().and_then(|inner| {
+                if let Some((_, _, v)) = entries.iter().find(|(k, _, _)| k.as_slice() == [SERVER_KEY]) {
+                    let cmd = parse_inline_table(v).ok().and_then(|inner| {
                         inner.into_iter().find_map(|(k, _, iv)| (k == ["command"]).then(|| parse_toml_str(iv.trim()))?)
+                    });
+                    return (true, cmd);
+                }
+                let dotted_inner: Vec<_> = entries
+                    .iter()
+                    .filter(|(k, _, _)| k.len() >= 2 && k[0] == SERVER_KEY)
+                    .collect();
+                if !dotted_inner.is_empty() {
+                    let cmd = dotted_inner.iter().find_map(|(k, _, v)| {
+                        (k.as_slice() == [SERVER_KEY, "command"]).then(|| parse_toml_str(v.trim()))?
                     });
                     return (true, cmd);
                 }
@@ -335,10 +345,17 @@ fn upsert_codex_section(content: &str, bin: &str) -> Result<String, CommandError
         return Ok(replace_line_span(&lines, st.start, st.end, &format!("{} = {updated_inline}\n", st.lhs_raw)));
     }
 
-    // 3. Existing outer inline table `mcp_servers = { antidebrowser = { ... }, ... }`.
+    // 3. Existing outer inline table `mcp_servers = { antidebrowser = { ... }, ... }`
+    //    or dotted entries inside it `mcp_servers = { antidebrowser.command = "...", antidebrowser.args = [] }`.
     if let Some(st) = stmts.iter().find(|s| !s.is_array_section && s.full_key() == ["mcp_servers"] && s.rhs_raw.trim_start().starts_with('{')) {
         let entries = parse_inline_table(&st.rhs_raw)
             .map_err(|e| CommandError::msg(format!("Некорректная inline-таблица mcp_servers: {e}")))?;
+        let mut dotted_extras = Vec::new();
+        for (k, _, v) in &entries {
+            if k.len() >= 2 && k[0] == SERVER_KEY && k.as_slice() != [SERVER_KEY, "command"] && k.as_slice() != [SERVER_KEY, "args"] {
+                dotted_extras.push(format!("{} = {v}", format_toml_key_segs(&k[1..])));
+            }
+        }
         let mut found = false;
         let mut rebuilt = Vec::with_capacity(entries.len() + 1);
         for (k, raw_k, v) in entries {
@@ -347,6 +364,15 @@ fn upsert_codex_section(content: &str, bin: &str) -> Result<String, CommandError
                     .map_err(|e| CommandError::msg(format!("Некорректная inline-таблица mcp_servers.{SERVER_KEY}: {e}")))?;
                 rebuilt.push(format!("{raw_k} = {inner}"));
                 found = true;
+            } else if k.len() >= 2 && k[0] == SERVER_KEY {
+                if !found {
+                    let mut inner_parts = Vec::with_capacity(2 + dotted_extras.len());
+                    inner_parts.push(format!("command = {escaped}"));
+                    inner_parts.push(format!("args = {args_val}"));
+                    inner_parts.extend(dotted_extras.iter().cloned());
+                    rebuilt.push(format!("{SERVER_KEY} = {{ {} }}", inner_parts.join(", ")));
+                    found = true;
+                }
             } else {
                 rebuilt.push(format!("{raw_k} = {v}"));
             }
@@ -435,7 +461,7 @@ fn remove_codex_section(content: &str) -> Result<Option<String>, CommandError> {
         if let Ok(entries) = parse_inline_table(&st.rhs_raw) {
             let filtered: Vec<String> = entries
                 .iter()
-                .filter(|(k, _, _)| k.as_slice() != [SERVER_KEY])
+                .filter(|(k, _, _)| k.first().map(String::as_str) != Some(SERVER_KEY))
                 .map(|(_, raw_k, v)| format!("{raw_k} = {v}"))
                 .collect();
             if filtered.len() != entries.len() {
@@ -702,6 +728,19 @@ fn validate_toml_document(content: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn format_toml_key_segs(segs: &[String]) -> String {
+    segs.iter()
+        .map(|seg| {
+            if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+                seg.clone()
+            } else {
+                serde_json::to_string(seg).unwrap_or_else(|_| format!("\"{seg}\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn validate_inline_table(raw: &str) -> Result<(), String> {
     let entries = parse_inline_table(raw)?;
     for (_, _, val) in entries {
@@ -720,7 +759,8 @@ fn parse_inline_table(raw: &str) -> Result<Vec<(Vec<String>, String, String)>, S
         .ok_or_else(|| "inline-таблица должна начинаться с `{` и заканчиваться `}`".to_owned())?;
     let parts = split_inline_entries(inner)?;
     let mut out = Vec::with_capacity(parts.len());
-    let mut seen: HashMap<Vec<String>, ()> = HashMap::new();
+    // Maps key path -> true if defined as a leaf value/inline table, false if implicit dotted table.
+    let mut seen: HashMap<Vec<String>, bool> = HashMap::new();
     for part in parts {
         let (lhs, rhs) = split_toml_kv(part).ok_or_else(|| format!("некорректная запись inline-таблицы: `{part}`"))?;
         let segs = parse_dotted_key(lhs.trim()).ok_or_else(|| format!("некорректный ключ inline-таблицы: `{}`", lhs.trim()))?;
@@ -728,8 +768,15 @@ fn parse_inline_table(raw: &str) -> Result<Vec<(Vec<String>, String, String)>, S
         if val.is_empty() {
             return Err(format!("пустое значение для `{}` в inline-таблице", lhs.trim()));
         }
-        if seen.insert(segs.clone(), ()).is_some() {
-            return Err(format!("дублирующийся ключ `{}` в inline-таблице", lhs.trim()));
+        for depth in 1..segs.len() {
+            let prefix = segs[..depth].to_vec();
+            if seen.get(&prefix) == Some(&true) {
+                return Err(format!("конфликт префикса ключа `{}` в inline-таблице", lhs.trim()));
+            }
+            seen.entry(prefix).or_insert(false);
+        }
+        if seen.insert(segs.clone(), true).is_some() {
+            return Err(format!("дублирующийся или конфликтующий ключ `{}` в inline-таблице", lhs.trim()));
         }
         out.push((segs, lhs.trim().to_owned(), val.to_owned()));
     }
@@ -908,21 +955,80 @@ fn parse_toml_str(raw: &str) -> Option<String> {
     raw.strip_prefix('\'')?.strip_suffix('\'').map(str::to_owned)
 }
 
-/// Atomically writes `bytes` to `path` with the target Unix mode applied BEFORE `rename` (no `0644` window).
+/// Resolves `path` through symlinks so atomic replacement updates the target file and preserves dotfiles symlinks.
+fn resolve_write_target(path: &Path) -> Result<PathBuf, CommandError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(e) => {
+            return Err(CommandError::msg(format!(
+                "Не удалось проверить файл конфига {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut current = path.to_path_buf();
+            for _ in 0..40 {
+                match fs::symlink_metadata(&current) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        let link_target = fs::read_link(&current).map_err(|err| {
+                            CommandError::msg(format!(
+                                "Не удалось прочитать симлинк {}: {err}",
+                                current.display()
+                            ))
+                        })?;
+                        current = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            current.parent().unwrap_or_else(|| Path::new(".")).join(link_target)
+                        };
+                    }
+                    Ok(_) => return Ok(current),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+                    Err(err) => {
+                        return Err(CommandError::msg(format!(
+                            "Не удалось разрешить симлинк {}: {err}",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Err(CommandError::msg(format!(
+                "Обнаружен цикл симлинков для {}",
+                path.display()
+            )))
+        }
+        Err(e) => Err(CommandError::msg(format!(
+            "Не удалось разрешить симлинк {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Atomically writes `bytes` to `path` (following symlinks to preserve dotfiles links)
+/// with the target Unix mode applied BEFORE `rename` (no `0644` window).
 fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<u32>) -> Result<(), CommandError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let target = resolve_write_target(path)?;
+    let target = target.as_path();
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| CommandError::msg(format!("Не удалось создать папку {}: {e}", parent.display())))?;
 
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777).or(default_mode)
+        fs::metadata(target).ok().map(|m| m.permissions().mode() & 0o777).or(default_mode)
     };
     #[cfg(not(unix))]
     let _ = default_mode;
 
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("config");
     let pid = std::process::id();
     let mut attempt = 0u32;
     let (tmp_path, mut file) = loop {
@@ -942,7 +1048,7 @@ fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<
                 continue;
             }
             Err(e) => {
-                return Err(CommandError::msg(format!("Не удалось создать временный файл для {}: {e}", path.display())));
+                return Err(CommandError::msg(format!("Не удалось создать временный файл для {}: {e}", target.display())));
             }
         }
     };
@@ -962,12 +1068,12 @@ fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(CommandError::msg(format!("Не удалось безопасно сохранить конфиг {}: {e}", path.display())));
+        return Err(CommandError::msg(format!("Не удалось безопасно сохранить конфиг {}: {e}", target.display())));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    if let Err(e) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(CommandError::msg(format!("Не удалось обновить конфиг {}: {e}", path.display())));
+        return Err(CommandError::msg(format!("Не удалось обновить конфиг {}: {e}", target.display())));
     }
     Ok(())
 }
@@ -1258,5 +1364,93 @@ args = [\"serve\"]
         assert!(raw.contains("timeout = 10") && raw.contains("aliasmode = { command = \"/a\" }"));
         assert!(!uninstall_for_client("codex", &home.0, TEST_BIN).unwrap().installed);
         assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), "mcp_servers = { aliasmode = { command = \"/a\" } }\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_preserved_across_json_and_toml_install_and_uninstall() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let home = TempHome::new("symlinks");
+        let dotfiles = home.0.join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+
+        // 1. Existing target file for Claude JSON symlink
+        let claude_target = dotfiles.join("claude.json");
+        fs::write(&claude_target, serde_json::to_string_pretty(&json!({
+            "mcpServers": { "aliasmode": { "command": "/usr/local/bin/aliasmode", "args": ["serve"] } }
+        })).unwrap()).unwrap();
+        fs::set_permissions(&claude_target, fs::Permissions::from_mode(0o600)).unwrap();
+        let claude_link = home.0.join(".claude.json");
+        symlink(&claude_target, &claude_link).unwrap();
+
+        let st = install_for_client("claude", &home.0, TEST_BIN).unwrap();
+        assert!(st.installed && st.command_matches);
+        assert!(fs::symlink_metadata(&claude_link).unwrap().file_type().is_symlink(), ".claude.json symlink must be preserved");
+        assert_eq!(fs::read_link(&claude_link).unwrap(), claude_target);
+        assert_eq!(fs::metadata(&claude_target).unwrap().permissions().mode() & 0o777, 0o600);
+        let target_json: Value = serde_json::from_str(&fs::read_to_string(&claude_target).unwrap()).unwrap();
+        assert_eq!(target_json["mcpServers"]["antidebrowser"]["command"], json!(TEST_BIN));
+        assert_eq!(target_json["mcpServers"]["antidebrowser"]["args"], json!(["serve"]));
+
+        let st = uninstall_for_client("claude", &home.0, TEST_BIN).unwrap();
+        assert!(!st.installed);
+        assert!(fs::symlink_metadata(&claude_link).unwrap().file_type().is_symlink(), ".claude.json symlink must remain after uninstall");
+        let target_json: Value = serde_json::from_str(&fs::read_to_string(&claude_target).unwrap()).unwrap();
+        assert!(target_json["mcpServers"].get("antidebrowser").is_none());
+
+        // 2. Dangling target for Codex TOML symlink (target file does not exist yet)
+        let codex_dir = home.0.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_target = dotfiles.join("nested/codex-config.toml");
+        let codex_link = codex_dir.join("config.toml");
+        symlink(&codex_target, &codex_link).unwrap();
+
+        let st = install_for_client("codex", &home.0, TEST_BIN).unwrap();
+        assert!(st.installed && st.command_matches);
+        assert!(fs::symlink_metadata(&codex_link).unwrap().file_type().is_symlink(), "codex config.toml symlink must be preserved");
+        assert_eq!(fs::read_link(&codex_link).unwrap(), codex_target);
+        assert!(codex_target.is_file());
+        assert!(fs::read_to_string(&codex_target).unwrap().contains(&format!("command = \"{TEST_BIN}\"")));
+    }
+
+    #[test]
+    fn codex_toml_outer_inline_table_dotted_keys_and_prefix_validation() {
+        let home = TempHome::new("codex-outer-dotted");
+        let cfg = home.0.join(".codex/config.toml");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
+        // Validator must reject prefix conflicts inside inline tables
+        assert!(validate_inline_table("{ a = 1, a.b = 2 }").is_err());
+        assert!(validate_inline_table("{ a.b = 2, a = 1 }").is_err());
+        assert!(validate_inline_table("{ a = { x = 1 }, a.y = 2 }").is_err());
+        assert!(validate_inline_table("{ a.x = 1, a = { y = 2 } }").is_err());
+        assert!(validate_inline_table("{ a.b.c = 1, a.b = { d = 2 } }").is_err());
+        assert!(validate_inline_table("{ a.b = 1, a.c = 2, d = { x = 1 } }").is_ok());
+
+        // Dotted keys inside outer inline table mcp_servers = { antidebrowser.command = "/old", ... }
+        fs::write(
+            &cfg,
+            "mcp_servers = { antidebrowser.command = \"/old\", antidebrowser.args = [], antidebrowser.timeout = 15, aliasmode = { command = \"/a\" } }\n",
+        ).unwrap();
+        let before = get_clients_status(&home.0, TEST_BIN).into_iter().find(|c| c.id == "codex").unwrap();
+        assert!(before.installed && !before.command_matches && before.current_command.as_deref() == Some("/old"));
+
+        let st = install_for_client("codex", &home.0, TEST_BIN).unwrap();
+        assert!(st.installed && st.command_matches);
+        let raw = fs::read_to_string(&cfg).unwrap();
+        assert!(validate_toml_document(&raw).is_ok(), "updated TOML must be valid:\n{raw}");
+        assert!(!raw.contains("antidebrowser.command"), "old dotted keys must be replaced:\n{raw}");
+        assert!(raw.contains(&format!("antidebrowser = {{ command = \"{TEST_BIN}\", args = [\"serve\"], timeout = 15 }}")), "got:\n{raw}");
+        assert!(raw.contains("aliasmode = { command = \"/a\" }"));
+
+        // Uninstall directly from dotted-key outer inline table removes all antidebrowser.* entries
+        fs::write(
+            &cfg,
+            "mcp_servers = { antidebrowser.command = \"/old\", antidebrowser.args = [], aliasmode.command = \"/a\" }\n",
+        ).unwrap();
+        let uninst = uninstall_for_client("codex", &home.0, TEST_BIN).unwrap();
+        assert!(!uninst.installed);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "mcp_servers = { aliasmode.command = \"/a\" }\n");
     }
 }

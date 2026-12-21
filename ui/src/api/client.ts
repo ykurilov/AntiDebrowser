@@ -108,7 +108,7 @@ export const api = {
   parseProxyInput: (raw: string, defaultScheme: T.ProxyScheme = "socks5") =>
     call<T.ProxySpec>("parse_proxy_input", { raw, defaultScheme }, () => mockApi.parseProxyInput(raw, defaultScheme)),
   checkProxySpec: (proxy: T.ProxySpec, profileId?: string | null) =>
-    call<T.ProxyCheckResult>("check_proxy_spec", { proxy, profileId: profileId ?? null }, () => mockApi.checkProxySpec(proxy, profileId)),
+    call<T.ProxyCheckCommandResponse>("check_proxy_spec", { proxy, profileId: profileId ?? null }, () => mockApi.checkProxySpec(proxy, profileId)),
 
   async checkLocaleTimezoneMismatch(locale: string, timezone: string): Promise<string | null> {
     if (!isTauriRuntime()) return mockApi.checkLocaleTimezoneMismatch(locale, timezone);

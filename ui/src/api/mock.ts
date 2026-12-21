@@ -306,7 +306,7 @@ export const mockApi = {
     };
   },
 
-  async checkProxySpec(proxy: T.ProxySpec, profileId?: string | null): Promise<T.ProxyCheckResult> {
+  async checkProxySpec(proxy: T.ProxySpec, profileId?: string | null): Promise<T.ProxyCheckCommandResponse> {
     await delay(220);
     const fail = proxy.host.includes("402") || proxy.host.includes("brightgate");
     const res: T.ProxyCheckResult = fail
@@ -317,8 +317,16 @@ export const mockApi = {
         }
       : mkCheckOk(sgGeo, 48);
     const p = profileId ? profiles.find((x) => x.id === profileId) : undefined;
-    if (p) { p.last_proxy_check = res; p.proxy_error = fail ? res.diagnostic_message : null; }
-    return clone(res);
+    const matches = Boolean(
+      p?.proxy &&
+      p.proxy.scheme === proxy.scheme &&
+      p.proxy.host === proxy.host &&
+      p.proxy.port === proxy.port &&
+      p.proxy.username === proxy.username &&
+      p.proxy.password === proxy.password,
+    );
+    if (p && matches) { p.last_proxy_check = res; p.proxy_error = fail ? res.diagnostic_message : null; }
+    return clone({ ...res, persisted: matches });
   },
   checkLocaleTimezoneMismatch: async (_locale: string, _timezone: string) => null,
 
@@ -383,7 +391,7 @@ export const mockApi = {
   saveSettings: async (next: T.AppSettings) => { settings = clone(next); return clone(settings); },
   getMcpStatus: async (): Promise<T.McpStatusPayload> => ({
     ready: true, port: 49152, binary_path: MCP_BIN, runtime_file: `${DATA_DIR}/agent-runtime.json`, tools_count: 29,
-    config_json: JSON.stringify({ mcpServers: { antidebrowser: { command: MCP_BIN, args: [] } } }, null, 2),
+    config_json: JSON.stringify({ mcpServers: { antidebrowser: { command: MCP_BIN, args: ["serve"] } } }, null, 2),
   }),
 
   listProfileCredentials: async (profileId: string) => clone(credentials.filter((c) => c.profile_id === profileId)),
