@@ -20,7 +20,6 @@ const SALT_OS_VER: u32 = 0x1319_8a2e;
 const SALT_GEO: u32 = 0x0370_7344;
 
 const DEFAULT_CHROMIUM_MAJOR: u32 = 136;
-const DEFAULT_TIMEZONE: &str = "America/New_York";
 
 const WEIGHTED_DESKTOP_CORES: &[u32] = &[4, 8, 8, 8, 12, 12, 16];
 
@@ -325,7 +324,6 @@ pub fn regenerate_fingerprint_with_seed(
     let mut gpu_rng = seeded_rng(seed, SALT_GPU);
     let mut cores_rng = seeded_rng(seed, SALT_CORES);
     let mut os_ver_rng = seeded_rng(seed, SALT_OS_VER);
-    let mut geo_rng = seeded_rng(seed, SALT_GEO);
 
     let (user_agent, ua_ch_platform, ua_ch_platform_version, screen, gpu) = match platform_os {
         PlatformOs::MacOs => {
@@ -385,32 +383,24 @@ pub fn regenerate_fingerprint_with_seed(
         eligible_cores[cores_rng.pick_index(eligible_cores.len())]
     };
 
-    let tz = timezone
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_TIMEZONE)
-        .to_owned();
+    let explicit_tz = timezone.map(str::trim).filter(|s| !s.is_empty());
+    let tz = match explicit_tz {
+        Some(explicit) => explicit.to_owned(),
+        None => locale::system_timezone(),
+    };
 
     let resolved_locale = locale_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(locale::normalize_chromium_locale)
-        .unwrap_or_else(|| locale::locale_for_country_or_tz(None, Some(&tz)));
+        .unwrap_or_else(|| match explicit_tz {
+            Some(explicit) => locale::locale_for_country_or_tz(None, Some(explicit)),
+            None => "en-US".to_owned(),
+        });
 
     let languages = locale::languages_for_locale(&resolved_locale);
 
-    let geolocation = locale::approx_coordinates_for_timezone(&tz).map(|(lat, lon)| {
-        // Apply small deterministic jitter (~±1.5 km) so profiles in the same city do not share exact GPS coordinates.
-        let d_lat = (geo_rng.next_f64() - 0.5) * 0.03;
-        let d_lon = (geo_rng.next_f64() - 0.5) * 0.03;
-        let accuracy = 20.0 + (geo_rng.next_f64() * 35.0).round();
-        GeolocationConfig {
-            latitude: ((lat + d_lat).clamp(-90.0, 90.0) * 10_000.0).round() / 10_000.0,
-            longitude: ((lon + d_lon).clamp(-180.0, 180.0) * 10_000.0).round() / 10_000.0,
-            accuracy,
-            manual: false,
-        }
-    });
+    let geolocation = geolocation_for_timezone(seed, &tz);
 
     FingerprintConfig {
         seed,
@@ -439,6 +429,25 @@ pub fn regenerate_fingerprint_with_seed(
         geolocation,
         stealth_extension_enabled: true,
     }
+}
+
+/// Computes deterministic city-level geolocation with small per-seed jitter (~±1.5 km)
+/// for a given IANA timezone, returning `None` if no approximate coordinates are known.
+pub fn geolocation_for_timezone(seed: u32, timezone: &str) -> Option<GeolocationConfig> {
+    let seed = if seed == 0 { 1 } else { seed };
+    let mut geo_rng = seeded_rng(seed, SALT_GEO);
+    locale::approx_coordinates_for_timezone(timezone).map(|(lat, lon)| {
+        // Apply small deterministic jitter (~±1.5 km) so profiles in the same city do not share exact GPS coordinates.
+        let d_lat = (geo_rng.next_f64() - 0.5) * 0.03;
+        let d_lon = (geo_rng.next_f64() - 0.5) * 0.03;
+        let accuracy = 20.0 + (geo_rng.next_f64() * 35.0).round();
+        GeolocationConfig {
+            latitude: ((lat + d_lat).clamp(-90.0, 90.0) * 10_000.0).round() / 10_000.0,
+            longitude: ((lon + d_lon).clamp(-180.0, 180.0) * 10_000.0).round() / 10_000.0,
+            accuracy,
+            manual: false,
+        }
+    })
 }
 
 /// Computes a deterministic SHA-256 hex digest over the active profile persona
@@ -1133,6 +1142,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generate_fingerprint_without_explicit_timezone_uses_system_timezone_and_en_us_locale() {
+        let fp = generate_fingerprint("p_sys_tz_test", PlatformOs::MacOs, 140, 8, None, None);
+        let expected_tz = locale::system_timezone();
+        assert_eq!(fp.timezone, expected_tz);
+        assert_eq!(fp.locale, "en-US");
+        assert_eq!(fp.languages, vec!["en-US", "en"]);
+        assert_eq!(fp.geolocation, geolocation_for_timezone(fp.seed, &expected_tz));
     }
 
     #[test]

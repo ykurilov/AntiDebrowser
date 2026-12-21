@@ -9,7 +9,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fingerprint::{fnv1a_32, generate_fingerprint, regenerate_fingerprint_with_seed};
+use crate::fingerprint::{
+    fnv1a_32, generate_fingerprint, geolocation_for_timezone, regenerate_fingerprint_with_seed,
+};
 use crate::models::{
     AppSettings, CloneMode, CloseCleanupPolicy, ExtensionRecord, FingerprintConfig,
     FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, Profile,
@@ -497,6 +499,19 @@ impl Store {
             profile.last_proxy_check = None;
             if patch.proxy_error.is_none() {
                 profile.proxy_error = None;
+            }
+            if patch.fingerprint.is_none() && !profile.fingerprint.timezone_manual {
+                let sys_tz = crate::locale::system_timezone();
+                profile.fingerprint.timezone = sys_tz.clone();
+                if !profile
+                    .fingerprint
+                    .geolocation
+                    .as_ref()
+                    .is_some_and(|g| g.manual)
+                {
+                    profile.fingerprint.geolocation =
+                        geolocation_for_timezone(profile.fingerprint.seed, &sys_tz);
+                }
             }
         } else if let Some(proxy) = patch.proxy {
             let new_key = proxy_identity_key(&proxy);
@@ -2356,6 +2371,92 @@ mod tests {
             .unwrap();
         assert!(p_cleared.proxy.is_none());
         assert!(p_cleared.last_proxy_check.is_none());
+    }
+
+    #[test]
+    fn update_profile_clear_proxy_resets_auto_timezone_and_geo_to_system() {
+        let store = Store::open_in_memory().unwrap();
+        let sys_tz = crate::locale::system_timezone();
+        let foreign_tz = if sys_tz == "Europe/Berlin" {
+            "America/New_York"
+        } else {
+            "Europe/Berlin"
+        };
+
+        // Case 1: timezone_manual = false, geolocation.manual = false -> both reset to system timezone.
+        let mut fp_auto = generate_fingerprint(
+            "p_clear_proxy_auto",
+            PlatformOs::MacOs,
+            136,
+            8,
+            Some(foreign_tz),
+            None,
+        );
+        fp_auto.timezone_manual = false;
+        let p_auto = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Auto TZ".to_owned(),
+                    proxy: Some(sample_proxy()),
+                    fingerprint: Some(fp_auto),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(p_auto.fingerprint.timezone, foreign_tz);
+
+        let cleared_auto = store
+            .update_profile(
+                &p_auto.id,
+                ProfileUpdateInput {
+                    clear_proxy: true,
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared_auto.fingerprint.timezone, sys_tz);
+        assert_eq!(
+            cleared_auto.fingerprint.geolocation,
+            geolocation_for_timezone(cleared_auto.fingerprint.seed, &sys_tz)
+        );
+
+        // Case 2: timezone_manual = true -> timezone and geolocation stay untouched.
+        let mut fp_manual = generate_fingerprint(
+            "p_clear_proxy_manual",
+            PlatformOs::MacOs,
+            136,
+            8,
+            Some(foreign_tz),
+            None,
+        );
+        fp_manual.timezone_manual = true;
+        let orig_geo = fp_manual.geolocation.clone();
+        let p_manual = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Manual TZ".to_owned(),
+                    proxy: Some(sample_proxy()),
+                    fingerprint: Some(fp_manual),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let cleared_manual = store
+            .update_profile(
+                &p_manual.id,
+                ProfileUpdateInput {
+                    clear_proxy: true,
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared_manual.fingerprint.timezone, foreign_tz);
+        assert_eq!(cleared_manual.fingerprint.geolocation, orig_geo);
     }
 
     fn sample_proxy() -> ProxySpec {

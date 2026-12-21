@@ -41,11 +41,19 @@ function emitProgress(progress: RuntimeDownloadProgress) {
   for (const fn of progressListeners) fn(progress);
 }
 
+function systemTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
+  } catch {
+    return "America/New_York";
+  }
+}
+
 function makeFingerprint(
   os: PlatformOs,
   seed: number,
-  timezone = "Asia/Singapore",
-  locale = "en-SG",
+  timezone = systemTimezone(),
+  locale = "en-US",
 ): FingerprintConfig {
   if (os === "windows") {
     return {
@@ -720,7 +728,11 @@ export const mockApi = {
           ? patch.proxy_error
           : current.proxy_error,
       last_proxy_check: patch.clear_proxy ? null : current.last_proxy_check,
-      fingerprint: patch.fingerprint ?? current.fingerprint,
+      fingerprint:
+        patch.fingerprint ??
+        (patch.clear_proxy && !current.fingerprint.timezone_manual
+          ? { ...current.fingerprint, timezone: systemTimezone() }
+          : current.fingerprint),
       webrtc_policy: patch.webrtc_policy ?? current.webrtc_policy,
       keep_open:
         patch.keep_open !== undefined && patch.keep_open !== null
@@ -921,8 +933,8 @@ export const mockApi = {
     locale?: string | null,
   ): Promise<FingerprintConfig> {
     const seed = Math.floor(100_000_000 + Math.random() * 899_999_999);
-    const tz = timezone?.trim() || "Europe/Berlin";
-    const loc = locale?.trim() || "de-DE";
+    const tz = timezone?.trim() || systemTimezone();
+    const loc = locale?.trim() || "en-US";
     return makeFingerprint(platformOs, seed, tz, loc);
   },
 

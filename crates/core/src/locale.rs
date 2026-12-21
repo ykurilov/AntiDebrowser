@@ -1,6 +1,18 @@
 //! Offline ISO-3166-1 alpha-2 -> Chromium-consistent BCP-47 locale, IANA timezone -> ISO country,
 //! mismatch detection, and approximate city coordinates for consistent geolocation.
 
+const FALLBACK_TIMEZONE: &str = "America/New_York";
+
+/// Returns the host system's IANA timezone name (e.g. `"Asia/Makassar"`, `"Europe/Berlin"`),
+/// falling back to `"America/New_York"` if detection fails or returns an empty value.
+pub fn system_timezone() -> String {
+    iana_time_zone::get_timezone()
+        .ok()
+        .map(|tz| tz.trim().to_owned())
+        .filter(|tz| !tz.is_empty())
+        .unwrap_or_else(|| FALLBACK_TIMEZONE.to_owned())
+}
+
 /// Normalizes any BCP-47 locale tag to an exact Chromium `.lproj`/V8/ICU locale tag that preserves
 /// a 1-to-1 match across `navigator.language`, `navigator.languages[0]`, `Accept-Language`,
 /// `Intl.DateTimeFormat().resolvedOptions().locale`, and `WorkerGlobalScope` inside Patched
@@ -1231,6 +1243,13 @@ mod tests {
             .expect("expected mismatch warning for bare ru in US");
         assert!(warn_bare.contains("US"));
         assert!(warn_bare.contains("America/New_York"));
+    }
+
+    #[test]
+    fn system_timezone_returns_non_empty_trimmed_iana_name() {
+        let tz = system_timezone();
+        assert!(!tz.is_empty());
+        assert_eq!(tz, tz.trim());
     }
 
     #[test]

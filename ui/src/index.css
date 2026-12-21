@@ -279,21 +279,6 @@ textarea:focus-visible {
   }
 }
 
-@keyframes pulseRing {
-  0% {
-    transform: scale(0.95);
-    opacity: 0.75;
-  }
-  70% {
-    transform: scale(1.75);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.75);
-    opacity: 0;
-  }
-}
-
 .animate-sheet-in {
   animation: sheetIn 190ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
@@ -304,8 +289,4 @@ textarea:focus-visible {
 
 .animate-inspector-in {
   animation: inspectorIn 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-
-.animate-pulse-ring {
-  animation: pulseRing 2.1s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
 }

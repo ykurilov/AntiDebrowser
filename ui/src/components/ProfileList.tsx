@@ -413,14 +413,8 @@ export function ProfileList({
             <div className="flex items-start justify-between gap-4">
               {/* Left side: Avatar + Identity + Capsules */}
               <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                {/* Monogram Avatar with live emerald halo */}
+                {/* Monogram Avatar */}
                 <div className="relative shrink-0 mt-0.5">
-                  {isRunning && (
-                    <span
-                      style={{ border: "2px solid var(--success)" }}
-                      className="absolute -inset-1 rounded-[15px] opacity-35 animate-pulse-ring pointer-events-none"
-                    />
-                  )}
                   <div
                     style={{
                       background: `linear-gradient(135deg, ${palette.from}, ${palette.to})`,

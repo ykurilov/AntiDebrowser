@@ -30,14 +30,15 @@ export function avatarPaletteFromSeed(seed: number): AvatarPalette {
 }
 
 export function profileInitials(name: string): string {
-  const cleaned = name
+  const words = name
     .replace(/[·•\-_/|]+/g, " ")
     .trim()
     .split(/\s+/)
+    .map((word) => word.match(/[\p{L}\p{N}]+/gu)?.join("") ?? "")
     .filter(Boolean);
-  if (cleaned.length === 0) return "PR";
-  if (cleaned.length === 1) return cleaned[0]!.slice(0, 2).toUpperCase();
-  return (cleaned[0]![0]! + cleaned[1]![0]!).toUpperCase();
+  if (words.length === 0) return "PR";
+  if (words.length === 1) return Array.from(words[0]!).slice(0, 2).join("").toUpperCase();
+  return (Array.from(words[0]!)[0]! + Array.from(words[1]!)[0]!).toUpperCase();
 }
 
 export function countryCodeToFlag(code: string | null | undefined): string {
