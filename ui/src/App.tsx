@@ -461,8 +461,15 @@ export function App() {
         },
       }));
       try {
-        const view = await api.startProfile(profileId, true);
+        const view = await api.startProfile(profileId, false);
         setRuntimeById((prev) => ({ ...prev, [profileId]: view }));
+        // Refresh profiles silently so auto-synced GeoIP (flag, IP, timezone, locale) reflects immediately.
+        const freshProfiles = await api
+          .listProfiles({ include_trashed: true })
+          .catch(() => null);
+        if (freshProfiles) {
+          setProfiles(freshProfiles);
+        }
       } catch (err) {
         const msg = formatError(err);
         setRuntimeById((prev) => ({

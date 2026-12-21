@@ -126,7 +126,7 @@ export const api = {
 
   async startProfile(
     profileId: string,
-    syncGeoip = true,
+    syncGeoip = false,
   ): Promise<ProfileRuntimeView> {
     if (!isTauriRuntime()) return mockApi.startProfile(profileId);
     const res = await invoke<

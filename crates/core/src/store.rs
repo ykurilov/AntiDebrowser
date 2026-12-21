@@ -18,6 +18,7 @@ use crate::models::{
 use crate::profile_id::{
     generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
 };
+use crate::proxy::proxy_identity_key;
 
 const SETTINGS_KEY_APP: &str = "app_settings";
 
@@ -473,7 +474,14 @@ impl Store {
                 profile.proxy_error = None;
             }
         } else if let Some(proxy) = patch.proxy {
-            if profile.proxy.as_ref() != Some(&proxy) {
+            let new_key = proxy_identity_key(&proxy);
+            let proxy_changed = profile
+                .proxy
+                .as_ref()
+                .map(proxy_identity_key)
+                .as_deref()
+                != Some(new_key.as_str());
+            if proxy_changed {
                 profile.last_proxy_check = None;
                 if patch.proxy_error.is_none() {
                     profile.proxy_error = None;
@@ -2147,5 +2155,103 @@ mod tests {
             .find(|g| g.name == "Marketing")
             .unwrap();
         assert_eq!(group.extension_defaults, vec![ext_b.id]);
+    }
+
+    #[test]
+    fn update_profile_resets_last_proxy_check_on_proxy_change_and_preserves_on_notes_update() {
+        let store = Store::open_in_memory().unwrap();
+
+        let proxy_a = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "de-proxy.example.com".to_owned(),
+            port: 1080,
+            username: "user1".to_owned(),
+            password: RedactedString::new("pass1"),
+        };
+
+        let p = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "GeoIP Profile".to_owned(),
+                    proxy: Some(proxy_a.clone()),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let check = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some("91.64.218.73".to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(70),
+            geo: None,
+            attempts: vec![],
+            checked_at: 1_700_000_000_000,
+        };
+        let p = store.save_proxy_check(&p.id, &check).unwrap();
+        assert_eq!(p.last_proxy_check.as_ref(), Some(&check));
+
+        // Updating only notes must preserve last_proxy_check.
+        let p_notes = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    notes: Some("Updated comment".to_owned()),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p_notes.last_proxy_check.as_ref(), Some(&check));
+
+        // Updating with equivalent proxy identity (uppercase host) must preserve last_proxy_check.
+        let proxy_a_upper = ProxySpec {
+            host: "DE-PROXY.EXAMPLE.COM".to_owned(),
+            ..proxy_a.clone()
+        };
+        let p_same = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    proxy: Some(proxy_a_upper),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p_same.last_proxy_check.as_ref(), Some(&check));
+
+        // Changing password/host/port/scheme changes proxy_identity_key -> must reset last_proxy_check.
+        let proxy_b = ProxySpec {
+            password: RedactedString::new("pass2"),
+            ..proxy_a
+        };
+        let p_changed = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    proxy: Some(proxy_b),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(p_changed.last_proxy_check.is_none());
+
+        // Saving check again and then clearing proxy -> must also reset last_proxy_check.
+        store.save_proxy_check(&p.id, &check).unwrap();
+        let p_cleared = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput {
+                    clear_proxy: true,
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(p_cleared.proxy.is_none());
+        assert!(p_cleared.last_proxy_check.is_none());
     }
 }

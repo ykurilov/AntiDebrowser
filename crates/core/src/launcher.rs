@@ -32,8 +32,9 @@ use crate::fingerprint::{
 };
 use crate::locale;
 use crate::models::{
-    FingerprintVerdict, LaunchRecord, ObservedFingerprint, Profile, ProfileLifecycleState,
-    ProfileRuntimeView, ProfileUpdateInput, RuntimeInfo, WebRtcPolicy,
+    FingerprintVerdict, GeolocationConfig, LaunchRecord, ObservedFingerprint, Profile,
+    ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyStatus,
+    RuntimeInfo, WebRtcPolicy,
 };
 use crate::prefs::{clean_post_stop_caches, has_restorable_session, prepare_profile_preferences};
 use crate::process_macos::{
@@ -129,6 +130,58 @@ pub struct ChromiumCommandSpec {
     pub args: Vec<String>,
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+}
+
+fn is_loopback_proxy_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed == "127.0.0.1"
+        || unbracketed == "::1"
+}
+
+/// Decides whether launching `profile` should perform an exit GeoIP lookup before starting Chromium.
+///
+/// - Profiles without a proxy never run GeoIP.
+/// - Explicit `options.sync_geoip = true` always runs GeoIP for proxied profiles.
+/// - Loopback proxy hosts (`127.0.0.1`, `::1`, `localhost`) skip implicit GeoIP so local tests stay offline/fast.
+/// - Otherwise, GeoIP runs automatically on first launch (or after proxy change) when `exit_ip` is missing
+///   or when `!timezone_manual` and `geo.timezone` has not yet been resolved.
+/// - Once `last_proxy_check` holds `exit_ip` (and `geo.timezone` unless `timezone_manual`), subsequent launches
+///   return `false` and start instantaneously.
+pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> bool {
+    let Some(ref proxy) = profile.proxy else {
+        return false;
+    };
+    if options.sync_geoip {
+        return true;
+    }
+    if is_loopback_proxy_host(&proxy.host) {
+        return false;
+    }
+
+    let has_exit_ip = profile
+        .last_proxy_check
+        .as_ref()
+        .and_then(|c| c.exit_ip.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_exit_ip {
+        return true;
+    }
+
+    let has_geo_timezone = profile
+        .last_proxy_check
+        .as_ref()
+        .and_then(|c| c.geo.as_ref())
+        .and_then(|g| g.timezone.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    !profile.fingerprint.timezone_manual && !has_geo_timezone
 }
 
 /// Pure function assembling Chromium's exact argv and environment variables.
@@ -446,9 +499,15 @@ impl Launcher {
         };
         let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
 
-        // Optional GeoIP synchronization before generating prefs/extensions/argv.
-        let mut exit_ip: Option<String> = None;
-        if options.sync_geoip {
+        // Preserve previously resolved exit_ip so instant subsequent launches still pass `--fingerprint-webrtc-ip`.
+        let mut exit_ip: Option<String> = profile
+            .last_proxy_check
+            .as_ref()
+            .and_then(|c| c.exit_ip.clone())
+            .filter(|ip| !ip.trim().is_empty());
+
+        // Smart GeoIP synchronization on first launch (or after proxy change / explicit request).
+        if should_auto_sync_geoip(&profile, &options) {
             if let (Some(ref proxy_spec), Some(ref relay_handle)) = (&profile.proxy, &relay) {
                 let cache_key = proxy_identity_key(proxy_spec);
                 let local_url = relay_handle.local_proxy_url();
@@ -465,18 +524,62 @@ impl Launcher {
                 .ok()
                 .flatten();
 
-                if let Some(geo) = geo_opt {
+                if let Some(mut geo) = geo_opt {
+                    let locale_missing = geo
+                        .locale
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty();
+                    if locale_missing {
+                        geo.locale = Some(locale::locale_for_country_or_tz(
+                            geo.country_code.as_deref(),
+                            geo.timezone.as_deref(),
+                        ));
+                    }
+
                     exit_ip = Some(geo.ip.clone());
+
                     if !profile.fingerprint.timezone_manual {
-                        if let Some(ref tz) = geo.timezone {
+                        if let Some(tz) = geo
+                            .timezone
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             let mut updated_fp = profile.fingerprint.clone();
-                            updated_fp.timezone = tz.clone();
+                            updated_fp.timezone = tz.to_owned();
                             let new_locale = locale::locale_for_country_or_tz(
                                 geo.country_code.as_deref(),
                                 Some(tz),
                             );
                             updated_fp.locale = new_locale.clone();
                             updated_fp.languages = locale::languages_for_locale(&new_locale);
+
+                            let geo_is_manual = updated_fp
+                                .geolocation
+                                .as_ref()
+                                .is_some_and(|g| g.manual);
+                            if !geo_is_manual {
+                                if let (Some(lat), Some(lon)) = (geo.latitude, geo.longitude) {
+                                    updated_fp.geolocation = Some(GeolocationConfig {
+                                        latitude: lat,
+                                        longitude: lon,
+                                        accuracy: 100.0,
+                                        manual: false,
+                                    });
+                                } else if let Some((lat, lon)) =
+                                    locale::approx_coordinates_for_timezone(tz)
+                                {
+                                    updated_fp.geolocation = Some(GeolocationConfig {
+                                        latitude: lat,
+                                        longitude: lon,
+                                        accuracy: 100.0,
+                                        manual: false,
+                                    });
+                                }
+                            }
+
                             if let Ok(updated) = self.store.update_profile(
                                 profile_id,
                                 ProfileUpdateInput {
@@ -486,6 +589,41 @@ impl Launcher {
                             ) {
                                 profile = updated;
                             }
+                        }
+                    }
+
+                    let needs_saved_check = match profile.last_proxy_check.as_ref() {
+                        None => true,
+                        Some(existing) => {
+                            let has_ip = existing
+                                .exit_ip
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            let has_tz = existing
+                                .geo
+                                .as_ref()
+                                .and_then(|g| g.timezone.as_deref())
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            !has_ip || !has_tz
+                        }
+                    };
+                    if needs_saved_check {
+                        let check = ProxyCheckResult {
+                            status: ProxyStatus::Working,
+                            failure_reason: None,
+                            diagnostic_message: "Автоматически определено при запуске".to_owned(),
+                            exit_ip: Some(geo.ip.clone()),
+                            direct_ip: None,
+                            rotating: false,
+                            latency_ms: None,
+                            geo: Some(geo),
+                            attempts: Vec::new(),
+                            checked_at: Utc::now().timestamp_millis(),
+                        };
+                        if let Ok(updated) = self.store.save_proxy_check(profile_id, &check) {
+                            profile = updated;
                         }
                     }
                 }
@@ -2173,5 +2311,114 @@ mod tests {
         .await;
 
         Ok(body)
+    }
+
+    #[test]
+    fn should_auto_sync_geoip_handles_first_launch_cached_manual_loopback_and_explicit_sync() {
+        use crate::models::GeoIpInfo;
+
+        let store = Store::open_in_memory().unwrap();
+        let default_opts = LaunchOptions::default();
+        let explicit_opts = LaunchOptions {
+            sync_geoip: true,
+            ..LaunchOptions::default()
+        };
+
+        // 1. No proxy -> always false, even if explicit sync_geoip = true.
+        let p_direct = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Direct".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert!(!should_auto_sync_geoip(&p_direct, &default_opts));
+        assert!(!should_auto_sync_geoip(&p_direct, &explicit_opts));
+
+        // 2. External proxy without last_proxy_check -> true on first launch.
+        let p_external = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "External".to_owned(),
+                    proxy: Some(ProxySpec {
+                        scheme: ProxyScheme::Socks5,
+                        host: "de-edge.proxynode.io".to_owned(),
+                        port: 1080,
+                        username: "u".to_owned(),
+                        password: RedactedString::new("p"),
+                    }),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert!(should_auto_sync_geoip(&p_external, &default_opts));
+
+        // 3. External proxy with saved last_proxy_check containing exit_ip + geo.timezone -> false (instant!).
+        let mut p_checked = p_external.clone();
+        p_checked.last_proxy_check = Some(ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some("91.64.218.73".to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(50),
+            geo: Some(GeoIpInfo {
+                ip: "91.64.218.73".to_owned(),
+                country_code: Some("DE".to_owned()),
+                country_name: Some("Germany".to_owned()),
+                region: Some("Berlin".to_owned()),
+                city: Some("Berlin".to_owned()),
+                timezone: Some("Europe/Berlin".to_owned()),
+                locale: Some("de-DE".to_owned()),
+                isp: None,
+                latitude: Some(52.52),
+                longitude: Some(13.405),
+                source: "geojs".to_owned(),
+            }),
+            attempts: vec![],
+            checked_at: 1_700_000_000_000,
+        });
+        assert!(!should_auto_sync_geoip(&p_checked, &default_opts));
+
+        // Explicit sync_geoip = true still forces sync even when already checked.
+        assert!(should_auto_sync_geoip(&p_checked, &explicit_opts));
+
+        // 4. timezone_manual = true with known exit_ip (even without geo.timezone) -> false!
+        let mut p_manual = p_external.clone();
+        p_manual.fingerprint.timezone_manual = true;
+        p_manual.last_proxy_check = Some(ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some("91.64.218.73".to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(50),
+            geo: None,
+            attempts: vec![],
+            checked_at: 1_700_000_000_000,
+        });
+        assert!(!should_auto_sync_geoip(&p_manual, &default_opts));
+
+        // 5. Loopback proxy hosts (127.0.0.1, ::1, localhost) without explicit sync_geoip -> false;
+        //    with explicit sync_geoip = true -> true.
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            let mut p_loop = p_external.clone();
+            p_loop.proxy.as_mut().unwrap().host = host.to_owned();
+            assert!(
+                !should_auto_sync_geoip(&p_loop, &default_opts),
+                "loopback host {host} should not auto-sync implicitly"
+            );
+            assert!(
+                should_auto_sync_geoip(&p_loop, &explicit_opts),
+                "loopback host {host} should sync when explicitly requested"
+            );
+        }
     }
 }
