@@ -88,7 +88,8 @@ fn build_main_window(app: &AppHandle, background: bool) -> tauri::Result<()> {
     {
         builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(18.0, 27.0));
     }
 
     let window = builder.build()?;

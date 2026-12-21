@@ -10,7 +10,6 @@ interface ToolbarProps {
   searchPlaceholder?: string;
   viewMode: ViewMode;
   showViewSwitcher?: boolean;
-  compact?: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSearchChange: (q: string) => void;
   onViewModeChange: (mode: ViewMode) => void;
@@ -26,7 +25,6 @@ export function Toolbar({
   searchPlaceholder,
   viewMode,
   showViewSwitcher = true,
-  compact = false,
   searchInputRef,
   onSearchChange,
   onViewModeChange,
@@ -55,7 +53,7 @@ export function Toolbar({
         >
           {count}
         </span>
-        {subtitle && !compact && (
+        {subtitle && (
           <span className="hidden lg:inline text-[12px] text-[var(--text-tertiary)] truncate pointer-events-none">
             · {subtitle}
           </span>
@@ -68,21 +66,14 @@ export function Toolbar({
         className="flex items-center justify-end gap-2 min-w-0 flex-1"
       >
         {/* Glass Search Capsule (⌘K) */}
-        <div
-          className={`relative min-w-[130px] flex-1 ${
-            compact ? "max-w-[200px]" : "max-w-[248px]"
-          }`}
-        >
+        <div className="relative min-w-[130px] flex-1 max-w-[248px]">
           <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
           <input
             ref={searchInputRef}
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder={
-              searchPlaceholder ??
-              (compact ? "Поиск…" : "Поиск профилей, прокси…")
-            }
+            placeholder={searchPlaceholder ?? "Поиск профилей, прокси…"}
             className="lg-search-input w-full pl-8 pr-11 text-[12.5px]"
           />
           {searchQuery ? (
@@ -119,24 +110,20 @@ export function Toolbar({
               onClick={() => onViewModeChange("cards")}
               title="Карточки"
               data-active={viewMode === "cards" ? "true" : "false"}
-              className={`lg-segmented-item h-full inline-flex items-center gap-1.5 ${
-                compact ? "px-2.5" : "px-2.5"
-              } text-[12px]`}
+              className="lg-segmented-item h-full inline-flex items-center gap-1.5 px-2.5 text-[12px]"
             >
               <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              {!compact && <span className="hidden xl:inline">Карточки</span>}
+              <span className="hidden xl:inline">Карточки</span>
             </button>
             <button
               type="button"
               onClick={() => onViewModeChange("table")}
               title="Таблица"
               data-active={viewMode === "table" ? "true" : "false"}
-              className={`lg-segmented-item h-full inline-flex items-center gap-1.5 ${
-                compact ? "px-2.5" : "px-2.5"
-              } text-[12px]`}
+              className="lg-segmented-item h-full inline-flex items-center gap-1.5 px-2.5 text-[12px]"
             >
               <List className="w-3.5 h-3.5 shrink-0" />
-              {!compact && <span className="hidden xl:inline">Таблица</span>}
+              <span className="hidden xl:inline">Таблица</span>
             </button>
           </div>
         )}

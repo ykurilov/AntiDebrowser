@@ -115,7 +115,7 @@ export function Sidebar({
       {/* Safe top area for native macOS traffic lights + draggable header */}
       <div
         data-tauri-drag-region
-        className="pt-[38px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0"
+        className="pt-[42px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0"
       >
         <BrandLogo size={28} className="shrink-0 pointer-events-none" />
         <div className="min-w-0 flex-1 pointer-events-none">

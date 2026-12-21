@@ -53,11 +53,9 @@ function getCloseCleanupBadge(policy?: CloseCleanupPolicy | null): {
 interface ProfileListProps {
   profiles: Profile[];
   runtimeById: Record<string, ProfileRuntimeView>;
-  selectedProfileId: string | null;
   viewMode: ViewMode;
   isTrashView: boolean;
   hasActiveFilters: boolean;
-  onSelectProfile: (profileId: string) => void;
   onStartProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onFocusProfile: (profileId: string) => void;
@@ -73,11 +71,9 @@ interface ProfileListProps {
 export function ProfileList({
   profiles,
   runtimeById,
-  selectedProfileId,
   viewMode,
   isTrashView,
   hasActiveFilters,
-  onSelectProfile,
   onStartProfile,
   onStopProfile,
   onFocusProfile,
@@ -166,7 +162,6 @@ export function ProfileList({
                 const state = rt?.state ?? "stopped";
                 const isRunning = state === "running";
                 const isBusy = state === "starting" || state === "stopping";
-                const isSelected = selectedProfileId === profile.id;
                 const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
                 const proxy = getProxyCapsule(profile);
                 const cleanupBadge = getCloseCleanupBadge(profile.close_cleanup);
@@ -174,15 +169,18 @@ export function ProfileList({
                 return (
                   <tr
                     key={profile.id}
-                    onClick={() => onSelectProfile(profile.id)}
+                    onClick={
+                      !isTrashView ? () => onEditProfile(profile) : undefined
+                    }
                     style={{
                       borderTop:
                         idx > 0 ? "1px solid var(--border-hairline)" : undefined,
-                      backgroundColor: isSelected
-                        ? "var(--bg-card-selected)"
-                        : undefined,
                     }}
-                    className="group hig-transition hover:bg-[var(--bg-card-hover)] cursor-pointer"
+                    className={
+                      !isTrashView
+                        ? "group hig-transition hover:bg-[var(--bg-card-hover)] cursor-pointer"
+                        : "group hig-transition"
+                    }
                   >
                     {/* Profile */}
                     <td className="py-2.5 pl-4 pr-3">
@@ -309,7 +307,6 @@ export function ProfileList({
           const state = rt?.state ?? "stopped";
           const isRunning = state === "running";
           const isBusy = state === "starting" || state === "stopping";
-          const isSelected = selectedProfileId === profile.id;
           const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
           const proxy = getProxyCapsule(profile);
           const cleanupBadge = getCloseCleanupBadge(profile.close_cleanup);
@@ -317,23 +314,19 @@ export function ProfileList({
           return (
             <article
               key={profile.id}
-              onClick={() => onSelectProfile(profile.id)}
+              onClick={
+                !isTrashView ? () => onEditProfile(profile) : undefined
+              }
               style={{
                 borderTop:
                   idx > 0 ? "1px solid var(--border-hairline)" : undefined,
-                backgroundColor: isSelected
-                  ? "var(--bg-card-selected)"
-                  : undefined,
               }}
-              className="group relative px-4 py-3.5 hig-transition hover:bg-[var(--bg-card-hover)] cursor-pointer"
+              className={
+                !isTrashView
+                  ? "group relative px-4 py-3.5 hig-transition hover:bg-[var(--bg-card-hover)] cursor-pointer"
+                  : "group relative px-4 py-3.5 hig-transition"
+              }
             >
-              {/* Subtle macOS selection bar */}
-              {isSelected && (
-                <span
-                  style={{ backgroundColor: "var(--accent)" }}
-                  className="absolute left-1 top-3 bottom-3 w-[3px] rounded-full"
-                />
-              )}
 
               <div className="flex items-center justify-between gap-4">
                 {/* Left: Squircle Avatar + Clean 2-Line Typography */}
@@ -583,10 +576,16 @@ function ProfileActions({
 }) {
   if (isTrashView) {
     return (
-      <div className="inline-flex items-center gap-1.5">
+      <div
+        className="inline-flex items-center gap-1.5"
+        onClick={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
-          onClick={onRestore}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRestore();
+          }}
           className="lg-btn-tinted"
         >
           <RotateCcw className="w-3 h-3" />
@@ -598,7 +597,10 @@ function ProfileActions({
   }
 
   return (
-    <div className="inline-flex items-center gap-1.5">
+    <div
+      className="inline-flex items-center gap-1.5"
+      onClick={(e) => e.stopPropagation()}
+    >
       {isBusy ? (
         <span className="lg-btn opacity-75 pointer-events-none">
           <Loader2 className="w-3 h-3 animate-spin" />
@@ -608,7 +610,10 @@ function ProfileActions({
         <>
           <button
             type="button"
-            onClick={onFocus}
+            onClick={(e) => {
+              e.stopPropagation();
+              onFocus();
+            }}
             className="lg-btn"
           >
             <AppWindow className="w-3.5 h-3.5 text-[var(--accent-text)]" />
@@ -616,7 +621,10 @@ function ProfileActions({
           </button>
           <button
             type="button"
-            onClick={onStop}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStop();
+            }}
             className="lg-btn-danger"
           >
             <Square className="w-2.5 h-2.5 fill-current" />
@@ -626,7 +634,10 @@ function ProfileActions({
       ) : (
         <button
           type="button"
-          onClick={onStart}
+          onClick={(e) => {
+            e.stopPropagation();
+            onStart();
+          }}
           className="lg-btn-tinted"
         >
           <Play className="w-2.5 h-2.5 fill-current" />
@@ -638,7 +649,10 @@ function ProfileActions({
       <div className="lg-pill-group">
         <button
           type="button"
-          onClick={onEdit}
+          onClick={(e) => {
+            e.stopPropagation();
+            onEdit();
+          }}
           title="Редактировать профиль"
           aria-label="Редактировать профиль"
         >
@@ -646,7 +660,10 @@ function ProfileActions({
         </button>
         <button
           type="button"
-          onClick={onClone}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClone();
+          }}
           title="Клонировать профиль"
           aria-label="Клонировать профиль"
         >
@@ -654,7 +671,10 @@ function ProfileActions({
         </button>
         <button
           type="button"
-          onClick={onTrash}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTrash();
+          }}
           title={
             isRunning ? "Сначала остановите профиль" : "Переместить в корзину"
           }

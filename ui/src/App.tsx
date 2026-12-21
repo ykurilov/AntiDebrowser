@@ -4,7 +4,6 @@ import { api, formatError, isTauriRuntime } from "./api/client";
 import { CloneProfileModal } from "./components/CloneProfileModal";
 import { ExtensionsWorkspace } from "./components/ExtensionsWorkspace";
 import { ProfileFormModal } from "./components/ProfileFormModal";
-import { ProfileInspector } from "./components/ProfileInspector";
 import { ProfileList } from "./components/ProfileList";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -56,13 +55,10 @@ export function App() {
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
-  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(
-    null,
-  );
 
   // Modals & notifications
   const [createOpen, setCreateOpen] = useState(false);
-  const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [cloneTarget, setCloneTarget] = useState<Profile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("runtime");
@@ -235,7 +231,7 @@ export function App() {
     };
   }, [touchRuntime, syncFromBackend]);
 
-  // Global keyboard shortcuts: ⌘K (search), ⌘N (new profile), Esc (close sheet/inspector)
+  // Global keyboard shortcuts: ⌘K (search), ⌘N (new profile), Esc (close sheet)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -244,25 +240,23 @@ export function App() {
         searchInputRef.current?.select();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        setEditingProfile(null);
+        setEditingProfileId(null);
         setCreateOpen(true);
       } else if (e.key === "Escape") {
         if (createOpen) {
           setCreateOpen(false);
-        } else if (editingProfile) {
-          setEditingProfile(null);
+        } else if (editingProfileId) {
+          setEditingProfileId(null);
         } else if (cloneTarget) {
           setCloneTarget(null);
         } else if (settingsOpen) {
           setSettingsOpen(false);
-        } else if (selectedProfileId) {
-          setSelectedProfileId(null);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createOpen, editingProfile, cloneTarget, settingsOpen, selectedProfileId]);
+  }, [createOpen, editingProfileId, cloneTarget, settingsOpen]);
 
   // Derived counts, tags, filtered profiles
   const activeProfiles = useMemo(
@@ -366,9 +360,12 @@ export function App() {
 
   const isExtensionsView = activeSection === "extensions";
 
-  const selectedProfile = useMemo(
-    () => profiles.find((p) => p.id === selectedProfileId) ?? null,
-    [profiles, selectedProfileId],
+  const editingProfile = useMemo(
+    () =>
+      editingProfileId
+        ? (profiles.find((p) => p.id === editingProfileId) ?? null)
+        : null,
+    [profiles, editingProfileId],
   );
 
   const activeRuntime = useMemo(() => {
@@ -430,7 +427,6 @@ export function App() {
           ? { ...createdByBackend, last_proxy_check: input.last_proxy_check }
           : createdByBackend;
       setProfiles((prev) => [created, ...prev]);
-      setSelectedProfileId(created.id);
       if (activeSection === "trash" || activeSection === "extensions") {
         setActiveSection("all");
       }
@@ -500,25 +496,6 @@ export function App() {
       prev.map((p) => (p.id === updated.id ? updated : p)),
     );
   }, []);
-
-  const handleSetKeepOpen = useCallback(
-    async (profileId: string, keepOpen: boolean) => {
-      try {
-        const updated = await api.setKeepOpen(profileId, keepOpen);
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === profileId ? updated : p)),
-        );
-        notify(
-          "info",
-          keepOpen ? "Включён режим Keep Open" : "Режим Keep Open отключён",
-          updated.name,
-        );
-      } catch (err) {
-        notify("error", "Ошибка изменения Keep Open", formatError(err));
-      }
-    },
-    [notify],
-  );
 
   const handleStartProfile = useCallback(
     async (profileId: string) => {
@@ -641,7 +618,6 @@ export function App() {
     async (profileId: string, newName: string, mode: CloneMode) => {
       const cloned = await api.cloneProfile(profileId, newName, mode);
       setProfiles((prev) => [cloned, ...prev]);
-      setSelectedProfileId(cloned.id);
       notify(
         "success",
         "Профиль клонирован",
@@ -660,15 +636,15 @@ export function App() {
         setProfiles((prev) =>
           prev.map((p) => (p.id === profile.id ? trashed : p)),
         );
-        if (selectedProfileId === profile.id) {
-          setSelectedProfileId(null);
+        if (editingProfileId === profile.id) {
+          setEditingProfileId(null);
         }
         notify("info", "Перемещено в корзину", profile.name);
       } catch (err) {
         notify("error", "Не удалось переместить в корзину", formatError(err));
       }
     },
-    [notify, selectedProfileId],
+    [notify, editingProfileId],
   );
 
   const handleRestoreProfile = useCallback(
@@ -696,15 +672,15 @@ export function App() {
       try {
         await api.purgeProfile(profile.id);
         setProfiles((prev) => prev.filter((p) => p.id !== profile.id));
-        if (selectedProfileId === profile.id) {
-          setSelectedProfileId(null);
+        if (editingProfileId === profile.id) {
+          setEditingProfileId(null);
         }
         notify("info", "Профиль удалён навсегда", profile.name);
       } catch (err) {
         notify("error", "Не удалось удалить профиль", formatError(err));
       }
     },
-    [notify, selectedProfileId],
+    [notify, editingProfileId],
   );
 
   // Groups
@@ -881,9 +857,6 @@ export function App() {
         isPreviewMode={isPreviewMode}
         onSelectSection={(sec) => {
           setActiveSection(sec);
-          if (sec === "extensions") {
-            setSelectedProfileId(null);
-          }
         }}
         onSelectGroup={setSelectedGroup}
         onSelectTag={setSelectedTag}
@@ -904,12 +877,11 @@ export function App() {
           }
           viewMode={viewMode}
           showViewSwitcher={!isExtensionsView}
-          compact={!isExtensionsView && Boolean(selectedProfile)}
           searchInputRef={searchInputRef}
           onSearchChange={setSearchQuery}
           onViewModeChange={setViewMode}
           onNewProfile={() => {
-            setEditingProfile(null);
+            setEditingProfileId(null);
             setCreateOpen(true);
           }}
           onOpenSettings={() => {
@@ -945,19 +917,15 @@ export function App() {
           <ProfileList
             profiles={filteredProfiles}
             runtimeById={runtimeById}
-            selectedProfileId={selectedProfileId}
             viewMode={viewMode}
             isTrashView={activeSection === "trash"}
             hasActiveFilters={hasActiveFilters}
-            onSelectProfile={(id) =>
-              setSelectedProfileId((prev) => (prev === id ? null : id))
-            }
             onStartProfile={(id) => void handleStartProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
             onFocusProfile={(id) => void handleFocusProfile(id)}
             onEditProfile={(p) => {
               setCreateOpen(false);
-              setEditingProfile(p);
+              setEditingProfileId(p.id);
             }}
             onCloneProfile={(p) => setCloneTarget(p)}
             onTrashProfile={(p) => void handleTrashProfile(p)}
@@ -970,69 +938,41 @@ export function App() {
               setActiveSection("all");
             }}
             onCreateProfile={() => {
-              setEditingProfile(null);
+              setEditingProfileId(null);
               setCreateOpen(true);
             }}
           />
         )}
       </main>
 
-      {/* Right Panel: Profile Inspector (400px) */}
-      {!isExtensionsView && selectedProfile && (
-        <ProfileInspector
-          key={selectedProfile.id}
-          profile={selectedProfile}
-          runtime={runtimeById[selectedProfile.id]}
-          activeRuntime={activeRuntime}
-          groups={groups}
-          extensions={extensions}
-          dataDir={settings.data_dir}
-          onClose={() => setSelectedProfileId(null)}
-          onUpdateProfile={handleUpdateProfile}
-          onProfileReplaced={handleProfileReplaced}
-          onSetKeepOpen={handleSetKeepOpen}
-          onStartProfile={(id) => void handleStartProfile(id)}
-          onStopProfile={(id) => void handleStopProfile(id)}
-          onFocusProfile={(id) => void handleFocusProfile(id)}
-          onEditProfile={(p) => {
-            setCreateOpen(false);
-            setEditingProfile(p);
-          }}
-          onCloneProfile={(p) => setCloneTarget(p)}
-          onTrashProfile={(p) => void handleTrashProfile(p)}
-          onRestoreProfile={(p) => void handleRestoreProfile(p)}
-          onPurgeProfile={(p) => void handlePurgeProfile(p)}
-          onOpenExtensionsWorkspace={() => {
-            setSelectedProfileId(null);
-            setSelectedGroup(null);
-            setSelectedTag(null);
-            setSearchQuery("");
-            setActiveSection("extensions");
-          }}
-          onNotify={notify}
-        />
-      )}
-
       {/* Modals (Apple Sheet) */}
       {(createOpen || editingProfile) && (
         <ProfileFormModal
           key={editingProfile ? editingProfile.id : "create-new"}
           editingProfile={editingProfile}
-          isRunning={
-            editingProfile
-              ? runtimeById[editingProfile.id]?.state === "running"
-              : false
-          }
+          runtime={editingProfile ? runtimeById[editingProfile.id] : undefined}
+          activeRuntime={activeRuntime}
+          dataDir={settings.data_dir}
           groups={groups}
           extensions={extensions}
           defaultGroupName={selectedGroup ?? ""}
           defaultWebRtcPolicy={settings.default_webrtc_policy}
           onClose={() => {
             setCreateOpen(false);
-            setEditingProfile(null);
+            setEditingProfileId(null);
           }}
           onCreate={handleCreateProfile}
           onUpdate={handleEditProfileSave}
+          onProfileReplaced={handleProfileReplaced}
+          onOpenExtensionsWorkspace={() => {
+            setCreateOpen(false);
+            setEditingProfileId(null);
+            setSelectedGroup(null);
+            setSelectedTag(null);
+            setSearchQuery("");
+            setActiveSection("extensions");
+          }}
+          onNotify={notify}
         />
       )}
 

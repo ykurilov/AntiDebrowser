@@ -372,7 +372,7 @@ export type NavSection =
   | "extensions"
   | "trash";
 export type ViewMode = "cards" | "table";
-export type InspectorTab = "overview" | "proxy" | "fingerprint" | "session";
+export type ProfileModalTab = "general" | "proxy" | "fingerprint" | "session";
 export type SettingsTab = "runtime" | "mcp" | "general";
 
 export interface ToastMessage {
