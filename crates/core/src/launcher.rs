@@ -93,6 +93,8 @@ pub enum LauncherError {
     StopFailed(String),
     #[error("profile '{0}' is not currently running")]
     NotRunning(String),
+    #[error("Браузер этого профиля уже закрыт")]
+    BrowserAlreadyClosed(String),
 }
 
 /// Options controlling how a profile is started.
@@ -347,17 +349,21 @@ struct RunningProfileHandle {
     keep_open: bool,
     child: Option<Child>,
     relay: Option<ProxyRelayHandle>,
-    window_fit_cancel: Option<CancellationToken>,
+    cancel_token: CancellationToken,
     window_fit_task: Option<tokio::task::JoinHandle<()>>,
+    exit_watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningProfileHandle {
-    fn shutdown_aux_tasks(&mut self) {
-        if let Some(cancel) = self.window_fit_cancel.take() {
-            cancel.cancel();
-        }
+    fn shutdown_aux_tasks(&mut self, abort_exit_watcher: bool) {
+        self.cancel_token.cancel();
         if let Some(task) = self.window_fit_task.take() {
             task.abort();
+        }
+        if let Some(task) = self.exit_watcher_task.take() {
+            if abort_exit_watcher {
+                task.abort();
+            }
         }
         if let Some(relay) = self.relay.take() {
             relay.close();
@@ -780,19 +786,29 @@ impl Launcher {
         let _ = self.store.upsert_launch(&final_record);
         let _ = self.store.touch_last_open(profile_id);
 
+        // Shared cancellation token for aux background tasks (window_fit + external Cmd+Q watcher).
+        let cancel_token = CancellationToken::new();
+
         // Spawn stealth browser-level window_fit watcher for windowed launches.
-        let (window_fit_cancel, window_fit_task) = if !effective_headless {
-            let cancel = CancellationToken::new();
-            let task = spawn_window_fit_watcher(
+        let window_fit_task = if !effective_headless {
+            Some(spawn_window_fit_watcher(
                 debug_port,
                 profile.fingerprint.avail_width,
                 profile.fingerprint.avail_height,
-                cancel.clone(),
-            );
-            (Some(cancel), Some(task))
+                cancel_token.clone(),
+            ))
         } else {
-            (None, None)
+            None
         };
+
+        let exit_watcher_task = Some(self.spawn_external_exit_watcher(
+            profile_id.to_owned(),
+            started_at,
+            debug_port,
+            spec.program.clone(),
+            user_data_dir.clone(),
+            cancel_token.clone(),
+        ));
 
         let handle = RunningProfileHandle {
             profile_id: profile_id.to_owned(),
@@ -808,8 +824,9 @@ impl Launcher {
             keep_open: profile.keep_open,
             child: Some(child),
             relay,
-            window_fit_cancel,
+            cancel_token,
             window_fit_task,
+            exit_watcher_task,
         };
 
         let view = handle.to_view(Some(&persona_digest));
@@ -960,7 +977,7 @@ impl Launcher {
             if let Some(ref mut child) = h.child {
                 let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             }
-            h.shutdown_aux_tasks();
+            h.shutdown_aux_tasks(true);
         }
 
         // 4. Clean persisted launch row and release debug port.
@@ -990,13 +1007,79 @@ impl Launcher {
     }
 
     /// Raises and focuses the browser window of a running profile (only for explicit user action).
+    /// If the browser process has already exited externally (e.g. Cmd+Q), cleans up its state and
+    /// returns `LauncherError::BrowserAlreadyClosed`.
     pub async fn focus_profile(&self, profile_id: &str) -> Result<(), LauncherError> {
-        let debug_port = self
-            .resolve_running_debug_port(profile_id)
-            .await
-            .ok_or_else(|| LauncherError::NotRunning(profile_id.to_owned()))?;
-        raise_browser_window(debug_port).await?;
-        Ok(())
+        let running_meta = {
+            let map = self.running.read().await;
+            map.get(profile_id).map(|h| {
+                (
+                    h.debug_port,
+                    Some(h.pid),
+                    Some(h.started_at),
+                    h.binary_path.clone(),
+                    h.user_data_dir.clone(),
+                )
+            })
+        };
+
+        let (debug_port, pid, started_at_opt, binary_path, user_data_dir) =
+            if let Some(meta) = running_meta {
+                meta
+            } else if let Some(launch) = self.store.get_launch(profile_id).ok().flatten() {
+                (
+                    launch.debug_port,
+                    (launch.pid > 0).then_some(launch.pid),
+                    None,
+                    PathBuf::from(launch.binary_path),
+                    PathBuf::from(launch.user_data_dir),
+                )
+            } else {
+                return Err(LauncherError::NotRunning(profile_id.to_owned()));
+            };
+
+        let bin_check = binary_path.clone();
+        let dir_check = user_data_dir.clone();
+        let alive = tokio::task::spawn_blocking(move || {
+            has_live_owner(&bin_check, debug_port, &dir_check)
+        })
+        .await
+        .unwrap_or(true);
+
+        if !alive {
+            if let Some(started_at) = started_at_opt {
+                self.handle_external_exit(profile_id, started_at, debug_port)
+                    .await;
+            } else {
+                let _ = self.store.delete_launch(profile_id);
+                self.release_debug_port(debug_port);
+            }
+            return Err(LauncherError::BrowserAlreadyClosed(profile_id.to_owned()));
+        }
+
+        match raise_browser_window(debug_port, pid).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let bin_recheck = binary_path;
+                let dir_recheck = user_data_dir;
+                let still_alive = tokio::task::spawn_blocking(move || {
+                    has_live_owner(&bin_recheck, debug_port, &dir_recheck)
+                })
+                .await
+                .unwrap_or(true);
+                if !still_alive {
+                    if let Some(started_at) = started_at_opt {
+                        self.handle_external_exit(profile_id, started_at, debug_port)
+                            .await;
+                    } else {
+                        let _ = self.store.delete_launch(profile_id);
+                        self.release_debug_port(debug_port);
+                    }
+                    return Err(LauncherError::BrowserAlreadyClosed(profile_id.to_owned()));
+                }
+                Err(LauncherError::Cdp(err))
+            }
+        }
     }
 
     /// Captures a live 23-field fingerprint inside an isolated Secure Context background tab,
@@ -1087,21 +1170,19 @@ impl Launcher {
                     };
                     let _ = self.store.upsert_launch(&updated_launch);
 
-                    let (window_fit_cancel, window_fit_task) = if !launch.headless {
-                        if let Some(ref prof) = profile_opt {
-                            let cancel = CancellationToken::new();
-                            let task = spawn_window_fit_watcher(
+                    let cancel_token = CancellationToken::new();
+
+                    let window_fit_task = if !launch.headless {
+                        profile_opt.as_ref().map(|prof| {
+                            spawn_window_fit_watcher(
                                 launch.debug_port,
                                 prof.fingerprint.avail_width,
                                 prof.fingerprint.avail_height,
-                                cancel.clone(),
-                            );
-                            (Some(cancel), Some(task))
-                        } else {
-                            (None, None)
-                        }
+                                cancel_token.clone(),
+                            )
+                        })
                     } else {
-                        (None, None)
+                        None
                     };
 
                     self.reserve_explicit_port(launch.debug_port);
@@ -1109,6 +1190,15 @@ impl Launcher {
                     let current_digest = profile_opt.as_ref().map(|p| {
                         compute_persona_digest(&p.fingerprint, p.proxy.as_ref(), p.webrtc_policy)
                     });
+
+                    let exit_watcher_task = Some(self.spawn_external_exit_watcher(
+                        launch.profile_id.clone(),
+                        launch.started_at,
+                        launch.debug_port,
+                        bin_path.clone(),
+                        data_dir.clone(),
+                        cancel_token.clone(),
+                    ));
 
                     let handle = RunningProfileHandle {
                         profile_id: launch.profile_id.clone(),
@@ -1124,8 +1214,9 @@ impl Launcher {
                         keep_open,
                         child: None,
                         relay,
-                        window_fit_cancel,
+                        cancel_token,
                         window_fit_task,
+                        exit_watcher_task,
                     };
 
                     let view = handle.to_view(current_digest.as_deref());
@@ -1380,7 +1471,7 @@ impl Launcher {
         }
 
         if let Some((port, mut dead)) = stale_info {
-            dead.shutdown_aux_tasks();
+            dead.shutdown_aux_tasks(true);
             let _ = self.store.delete_launch(&profile.id);
             self.release_debug_port(port);
         }
@@ -1439,6 +1530,122 @@ impl Launcher {
                 map.remove(&profile_id);
             }
         });
+    }
+
+    fn clone_internal(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            data_dir: self.data_dir.clone(),
+            geo_cache: self.geo_cache.clone(),
+            running: self.running.clone(),
+            reserved_ports: self.reserved_ports.clone(),
+            profile_locks: self.profile_locks.clone(),
+            cache_clears: self.cache_clears.clone(),
+            status_tx: self.status_tx.clone(),
+        }
+    }
+
+    fn spawn_external_exit_watcher(
+        &self,
+        profile_id: String,
+        started_at: i64,
+        debug_port: u16,
+        binary_path: PathBuf,
+        user_data_dir: PathBuf,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        const POLL_INTERVAL: Duration = Duration::from_secs(2);
+        let launcher = self.clone_internal();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                let bin = binary_path.clone();
+                let dir = user_data_dir.clone();
+                let alive = tokio::task::spawn_blocking(move || {
+                    has_live_owner(&bin, debug_port, &dir)
+                })
+                .await
+                .unwrap_or(true);
+
+                if !alive {
+                    if !cancel.is_cancelled() {
+                        tracing::info!(
+                            profile_id = %profile_id,
+                            debug_port,
+                            "detected external browser exit; cleaning up profile runtime state"
+                        );
+                        launcher
+                            .handle_external_exit(&profile_id, started_at, debug_port)
+                            .await;
+                    }
+                    break;
+                }
+            }
+        })
+    }
+
+    async fn handle_external_exit(
+        &self,
+        profile_id: &str,
+        expected_started_at: i64,
+        expected_debug_port: u16,
+    ) -> bool {
+        let lock = self.get_profile_lock(profile_id);
+        let _guard = lock.lock().await;
+
+        let mut handle = {
+            let mut map = self.running.write().await;
+            let matches_launch = map.get(profile_id).is_some_and(|h| {
+                h.started_at == expected_started_at && h.debug_port == expected_debug_port
+            });
+            if !matches_launch {
+                return false;
+            }
+            match map.remove(profile_id) {
+                Some(h) => h,
+                None => return false,
+            }
+        };
+
+        if let Some(ref mut child) = handle.child {
+            let _ = child.try_wait();
+        }
+        handle.shutdown_aux_tasks(false);
+
+        let _ = self.store.delete_launch(profile_id);
+        self.release_debug_port(handle.debug_port);
+
+        self.spawn_post_stop_cache_clear(profile_id.to_owned(), handle.user_data_dir);
+
+        let keep_open = self
+            .store
+            .get_profile(profile_id)
+            .ok()
+            .flatten()
+            .map(|p| p.keep_open)
+            .unwrap_or(handle.keep_open);
+
+        self.broadcast_status(ProfileRuntimeView {
+            profile_id: profile_id.to_owned(),
+            state: ProfileLifecycleState::Stopped,
+            pid: None,
+            debug_port: None,
+            relay_port: None,
+            needs_restart: false,
+            keep_open,
+            started_at: None,
+            error: None,
+        });
+
+        true
     }
 
     fn broadcast_status(&self, view: ProfileRuntimeView) {

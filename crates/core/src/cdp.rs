@@ -164,8 +164,10 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
 }
 
 /// Brings a profile's Chromium browser window to the foreground.
+/// If all windows were closed on macOS (0 `page` targets while the Chromium process stays alive),
+/// creates a fresh `chrome://newtab` window before focusing it.
 /// Should only be called on explicit user action (never automatically during background tasks).
-pub async fn raise_browser_window(debug_port: u16) -> Result<(), CdpError> {
+pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(), CdpError> {
     let timeout = Duration::from_secs(5);
     let version = fetch_cdp_version(debug_port, Duration::from_secs(2)).await?;
     let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, timeout).await?;
@@ -173,65 +175,97 @@ pub async fn raise_browser_window(debug_port: u16) -> Result<(), CdpError> {
     let targets_val = conn
         .send_command("Target.getTargets", json!({}), None, timeout)
         .await?;
-    let target_id = pick_page_target_id(&targets_val)
-        .ok_or_else(|| CdpError::InvalidResponse("no page target found".to_owned()))?;
 
-    let win_val = conn
+    let (target_id, created_new) = match pick_page_target_id(&targets_val) {
+        Some(existing_id) => (existing_id, false),
+        None => {
+            let created = match conn
+                .send_command(
+                    "Target.createTarget",
+                    json!({ "url": "chrome://newtab", "newWindow": true }),
+                    None,
+                    timeout,
+                )
+                .await
+            {
+                Ok(val) => val,
+                Err(_) => {
+                    conn.send_command(
+                        "Target.createTarget",
+                        json!({ "url": "chrome://newtab" }),
+                        None,
+                        timeout,
+                    )
+                    .await?
+                }
+            };
+            let new_id = created
+                .get("targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CdpError::InvalidResponse("Target.createTarget missing targetId".to_owned())
+                })?
+                .to_owned();
+            (new_id, true)
+        }
+    };
+
+    if let Ok(win_val) = conn
         .send_command(
             "Browser.getWindowForTarget",
             json!({ "targetId": target_id }),
             None,
             timeout,
         )
-        .await?;
-    let window_id = win_val
-        .get("windowId")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| CdpError::InvalidResponse("missing windowId".to_owned()))?;
+        .await
+    {
+        if let Some(window_id) = win_val.get("windowId").and_then(Value::as_i64) {
+            let current_state = win_val
+                .pointer("/bounds/windowState")
+                .and_then(Value::as_str)
+                .unwrap_or("normal");
 
-    let current_state = win_val
-        .pointer("/bounds/windowState")
-        .and_then(Value::as_str)
-        .unwrap_or("normal");
-
-    if current_state != "normal" {
-        let _ = conn
-            .send_command(
-                "Browser.setWindowBounds",
-                json!({
-                    "windowId": window_id,
-                    "bounds": { "windowState": "normal" }
-                }),
-                None,
-                timeout,
-            )
-            .await;
+            if current_state != "normal" {
+                let _ = conn
+                    .send_command(
+                        "Browser.setWindowBounds",
+                        json!({
+                            "windowId": window_id,
+                            "bounds": { "windowState": "normal" }
+                        }),
+                        None,
+                        timeout,
+                    )
+                    .await;
+            } else if !created_new {
+                // macOS reliable un-backgrounding trick for an already-open normal window:
+                // minimized -> 120ms -> normal + activateTarget.
+                let _ = conn
+                    .send_command(
+                        "Browser.setWindowBounds",
+                        json!({
+                            "windowId": window_id,
+                            "bounds": { "windowState": "minimized" }
+                        }),
+                        None,
+                        timeout,
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = conn
+                    .send_command(
+                        "Browser.setWindowBounds",
+                        json!({
+                            "windowId": window_id,
+                            "bounds": { "windowState": "normal" }
+                        }),
+                        None,
+                        timeout,
+                    )
+                    .await;
+            }
+        }
     }
-
-    // macOS reliable un-backgrounding trick: minimized -> 120ms -> normal + activateTarget.
-    let _ = conn
-        .send_command(
-            "Browser.setWindowBounds",
-            json!({
-                "windowId": window_id,
-                "bounds": { "windowState": "minimized" }
-            }),
-            None,
-            timeout,
-        )
-        .await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let _ = conn
-        .send_command(
-            "Browser.setWindowBounds",
-            json!({
-                "windowId": window_id,
-                "bounds": { "windowState": "normal" }
-            }),
-            None,
-            timeout,
-        )
-        .await;
 
     conn.send_command(
         "Target.activateTarget",
@@ -241,7 +275,41 @@ pub async fn raise_browser_window(debug_port: u16) -> Result<(), CdpError> {
     )
     .await?;
 
+    #[cfg(target_os = "macos")]
+    if let Some(process_pid) = pid.filter(|&p| p > 0) {
+        activate_macos_process(process_pid).await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn activate_macos_process(pid: u32) {
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
+    );
+    let mut cmd = tokio::process::Command::new("osascript");
+    cmd.args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(Duration::from_millis(1500), cmd.status()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => {
+            tracing::debug!(pid, code = ?status.code(), "osascript frontmost returned non-zero (non-fatal)");
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(pid, error = %err, "osascript frontmost failed to spawn (non-fatal)");
+        }
+        Err(_) => {
+            tracing::debug!(pid, "osascript frontmost timed out after 1.5s (non-fatal)");
+        }
+    }
 }
 
 /// Spawns a stealth browser-level CDP watcher (never attaches to pages!) that checks window bounds
@@ -823,10 +891,8 @@ fn pick_page_target_id(targets_result: &Value) -> Option<String> {
     let infos = targets_result.get("targetInfos")?.as_array()?;
     let page = infos
         .iter()
-        .find(|t| t.get("type").and_then(Value::as_str) == Some("page"));
-    let chosen = page.or_else(|| infos.first())?;
-    chosen
-        .get("targetId")
+        .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))?;
+    page.get("targetId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
 }
@@ -1190,5 +1256,28 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, CdpError::ProcessExited));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn pick_page_target_id_ignores_empty_and_non_page_targets() {
+        assert_eq!(pick_page_target_id(&json!({ "targetInfos": [] })), None);
+        assert_eq!(
+            pick_page_target_id(&json!({
+                "targetInfos": [
+                    { "targetId": "sw-1", "type": "service_worker", "url": "chrome-extension://abc/bg.js" },
+                    { "targetId": "other-1", "type": "other", "url": "" }
+                ]
+            })),
+            None
+        );
+        assert_eq!(
+            pick_page_target_id(&json!({
+                "targetInfos": [
+                    { "targetId": "sw-1", "type": "service_worker", "url": "chrome-extension://abc/bg.js" },
+                    { "targetId": "page-42", "type": "page", "url": "chrome://newtab/" }
+                ]
+            })),
+            Some("page-42".to_owned())
+        );
     }
 }

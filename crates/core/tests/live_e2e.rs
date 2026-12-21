@@ -969,3 +969,197 @@ async fn live_e2e_socks5_relay_argv_hygiene_and_webrtc_attestation() {
     http_cancel.cancel();
     http_server.abort();
 }
+
+// ============================================================================
+// Test 3: Focus Recreates Window on 0-Tab macOS Chromium + External Cmd+Q Exit
+// ============================================================================
+
+async fn cdp_browser_rpc(
+    debug_port: u16,
+    method: &str,
+    params: Value,
+) -> Result<Value, CdpError> {
+    let ver = fetch_cdp_version(debug_port, Duration::from_secs(5)).await?;
+    let (mut ws, _) = connect_async(&ver.web_socket_debugger_url)
+        .await
+        .map_err(|e| CdpError::WebSocket(e.to_string()))?;
+
+    let payload = json!({ "id": 1, "method": method, "params": params });
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .map_err(|e| CdpError::WebSocket(e.to_string()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CdpError::Timeout(method.to_owned()));
+        }
+        let frame = tokio::time::timeout(rem, ws.next())
+            .await
+            .map_err(|_| CdpError::Timeout(method.to_owned()))?;
+        match frame {
+            Some(Ok(Message::Text(txt))) => {
+                let v: Value = serde_json::from_str(txt.as_ref())?;
+                if v.get("id").and_then(Value::as_u64) == Some(1) {
+                    if let Some(err) = v.get("error") {
+                        return Err(CdpError::Protocol {
+                            method: method.to_owned(),
+                            message: err.to_string(),
+                        });
+                    }
+                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(CdpError::WebSocket(e.to_string())),
+            None => return Err(CdpError::WebSocket("CDP WebSocket closed".to_owned())),
+        }
+    }
+}
+
+fn extract_page_target_ids(targets_val: &Value) -> Vec<String> {
+    targets_val
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+                .filter_map(|t| t.get("targetId").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn live_e2e_focus_recreates_window_when_zero_pages_and_detects_external_exit() {
+    use antidebrowser_core::cdp::graceful_browser_close;
+    use antidebrowser_core::models::ProfileLifecycleState;
+
+    let mut guard = LiveTestGuard::new("e2e_focus_zero_tabs");
+    let chosen_rt = pick_live_cft_runtime(guard.path());
+
+    let store = Arc::new(Store::open(&guard.path().join("antidebrowser.sqlite")).unwrap());
+    store
+        .save_settings(&AppSettings {
+            active_runtime_id: Some(chosen_rt.id.clone()),
+            data_dir: guard.path().to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+    let launcher = Launcher::new(store.clone(), guard.path().to_path_buf());
+    let mut status_rx = launcher.subscribe_status();
+
+    let prof = store
+        .create_profile(
+            ProfileCreateInput {
+                id: Some("p_e2e_focus_0tab".to_owned()),
+                name: "E2E Focus Zero Tabs".to_owned(),
+                ..ProfileCreateInput::default()
+            },
+            136,
+            8,
+        )
+        .expect("create profile");
+    guard.register_profile(&prof.id);
+
+    let launch = launcher
+        .start_profile(
+            &prof.id,
+            LaunchOptions {
+                headless: true,
+                automation_client: true,
+                sync_geoip: false,
+            },
+        )
+        .await
+        .expect("start profile");
+    let debug_port = launch.runtime.debug_port.expect("debug port");
+
+    // 1. Close all open page targets via Target.closeTarget (simulating red X / Cmd+W on macOS).
+    let targets_before = cdp_browser_rpc(debug_port, "Target.getTargets", json!({}))
+        .await
+        .expect("get initial targets");
+    let page_ids = extract_page_target_ids(&targets_before);
+    assert!(
+        !page_ids.is_empty(),
+        "newly launched Chromium must have at least one page target"
+    );
+    for tid in page_ids {
+        let _ = cdp_browser_rpc(debug_port, "Target.closeTarget", json!({ "targetId": tid })).await;
+    }
+
+    // Wait briefly until Chromium reports 0 page targets while staying alive.
+    let zero_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let targets_now = cdp_browser_rpc(debug_port, "Target.getTargets", json!({}))
+            .await
+            .expect("Chromium must stay alive with 0 page targets");
+        if extract_page_target_ids(&targets_now).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < zero_deadline,
+            "timed out waiting for page targets to drop to 0"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 2. Call focus_profile -> must NOT fail with `no page target found`, and must recreate a page target!
+    launcher
+        .focus_profile(&prof.id)
+        .await
+        .expect("focus_profile must succeed and recreate a window when 0 page targets exist");
+
+    let targets_after = cdp_browser_rpc(debug_port, "Target.getTargets", json!({}))
+        .await
+        .expect("get targets after focus_profile");
+    let pages_after = extract_page_target_ids(&targets_after);
+    assert!(
+        !pages_after.is_empty(),
+        "focus_profile must have created a new page target, got: {targets_after}"
+    );
+
+    // 3. Simulate external Cmd+Q exit directly via CDP Browser.close (bypassing Launcher::stop_profile).
+    graceful_browser_close(debug_port, Duration::from_secs(3))
+        .await
+        .expect("close Chromium externally via Browser.close");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_stopped = false;
+    while Instant::now() < exit_deadline {
+        let rem = exit_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, status_rx.recv()).await {
+            Ok(Ok(view))
+                if view.profile_id == prof.id && view.state == ProfileLifecycleState::Stopped =>
+            {
+                saw_stopped = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+
+    assert!(
+        saw_stopped,
+        "background external-exit watcher must broadcast Stopped status after external browser quit"
+    );
+    assert!(
+        launcher.runtime_view(&prof.id).await.is_none(),
+        "profile must be removed from running map after external exit"
+    );
+    assert!(
+        store.get_launch(&prof.id).unwrap().is_none(),
+        "launch record must be deleted from SQLite after external exit"
+    );
+
+    launcher.wait_for_cache_clear(&prof.id).await;
+    let user_data_dir = resolve_profile_dir(&launcher.profiles_root(), &prof.id).unwrap();
+    assert!(
+        find_profile_dir_holders(&user_data_dir)
+            .unwrap_or_default()
+            .is_empty(),
+        "no Chromium process may remain holding user_data_dir after external exit"
+    );
+}
