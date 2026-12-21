@@ -68,7 +68,10 @@ export function Toolbar({
       </div>
 
       {/* Right: Search + View Switcher + Settings + New Profile */}
-      <div className="flex items-center justify-end gap-2 min-w-0 flex-1">
+      <div
+        data-tauri-drag-region
+        className="flex items-center justify-end gap-2 min-w-0 flex-1"
+      >
         {/* Search Input (⌘K) */}
         <div
           className={`relative min-w-[130px] flex-1 ${

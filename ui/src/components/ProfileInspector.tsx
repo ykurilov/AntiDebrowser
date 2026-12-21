@@ -638,12 +638,20 @@ export function ProfileInspector({
     >
       {/* Inspector Header */}
       <div
+        data-tauri-drag-region
         style={{ borderBottom: "1px solid var(--border-hairline)" }}
         className="px-4 pt-4 pb-3 space-y-3 shrink-0"
       >
-        <div className="flex items-start justify-between gap-2.5">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
+        <div
+          data-tauri-drag-region
+          className="flex items-start justify-between gap-2.5"
+        >
+          <div
+            data-tauri-drag-region
+            className="flex items-center gap-3 min-w-0 flex-1"
+          >
             <div
+              data-tauri-drag-region
               style={{
                 background: `linear-gradient(135deg, ${palette.from}, ${palette.to})`,
                 boxShadow: isRunning ? "var(--running-glow)" : undefined,
@@ -652,9 +660,12 @@ export function ProfileInspector({
             >
               {profileInitials(profile.name)}
             </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+            <div data-tauri-drag-region className="min-w-0 flex-1">
+              <div
+                data-tauri-drag-region
+                className="flex items-center gap-1.5 min-w-0"
+              >
+                <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate pointer-events-none">
                   {profile.name}
                 </h2>
                 {!isTrashed && (
@@ -670,7 +681,10 @@ export function ProfileInspector({
                 )}
               </div>
 
-              <div className="flex items-center gap-2 mt-0.5 text-[11.5px]">
+              <div
+                data-tauri-drag-region
+                className="flex items-center gap-2 mt-0.5 text-[11.5px]"
+              >
                 <span className="font-mono-tabular text-[var(--text-tertiary)]">
                   {formatSerial(profile.serial, profile.custom_no)}
                 </span>
