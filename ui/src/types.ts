@@ -255,6 +255,14 @@ export interface ProfileRuntimeView {
   error: string | null;
 }
 
+export interface LaunchOutcome {
+  runtime: ProfileRuntimeView;
+  already_open: boolean;
+  owned_by_connection: boolean;
+  keep_open: boolean;
+  warning: string | null;
+}
+
 export interface ExtensionRecord {
   id: string;
   name: string;

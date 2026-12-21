@@ -67,6 +67,9 @@ const OWNER_STATE_UNKNOWN_MESSAGE: &str =
     "Не удалось проверить, работает ли уже браузер профиля; повторите попытку";
 const RELAY_RESTORE_FAILED_MESSAGE: &str =
     "Не удалось восстановить локальный прокси-мост; перезапустите профиль";
+/// Non-fatal warning returned in [`LaunchOutcome::warning`] when automatic exit GeoIP
+/// lookup fails or times out during profile startup.
+pub const GEOIP_FALLBACK_WARNING: &str = "Не удалось определить страну и часовой пояс прокси — браузер открыт со старым поясом. Проверьте прокси вручную.";
 
 /// Key inside `LaunchRecord.persona_json` holding the proxy the browser was actually launched with.
 const LAUNCH_ACTIVE_PROXY_KEY: &str = "antidebrowser_active_proxy";
@@ -128,6 +131,17 @@ pub struct LaunchOutcome {
     pub already_open: bool,
     pub owned_by_connection: bool,
     pub keep_open: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Builds the non-fatal startup warning when auto-GeoIP was attempted and failed/timed out.
+pub fn geoip_fallback_warning(geoip_attempted: bool, geoip_succeeded: bool) -> Option<String> {
+    if geoip_attempted && !geoip_succeeded {
+        Some(GEOIP_FALLBACK_WARNING.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Outcome returned by [`Launcher::stop_profile`].
@@ -583,7 +597,7 @@ impl Launcher {
         };
 
         // Loopback proxy relay + smart GeoIP synchronization (first launch, proxy change, rotation, explicit request).
-        let (relay, exit_ip) = self
+        let (relay, exit_ip, launch_warning) = self
             .start_relay_and_sync_geoip(profile_id, &mut profile, &options)
             .await?;
         let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
@@ -790,6 +804,7 @@ impl Launcher {
             already_open: false,
             owned_by_connection: options.automation_client && !profile.keep_open,
             keep_open: profile.keep_open,
+            warning: launch_warning,
         })
     }
 
@@ -1415,6 +1430,7 @@ impl Launcher {
                         already_open: true,
                         owned_by_connection: false,
                         keep_open: true,
+                        warning: None,
                     }));
                 }
 
@@ -1431,6 +1447,7 @@ impl Launcher {
                     already_open: true,
                     owned_by_connection: false,
                     keep_open: false,
+                    warning: None,
                 }))
             }
             OwnerCheck::Unknown => Err(LauncherError::LaunchFailed(
@@ -1478,6 +1495,7 @@ impl Launcher {
                     already_open: true,
                     owned_by_connection: false,
                     keep_open: profile.keep_open,
+                    warning: None,
                 }))
             }
             Ok(None) => {
@@ -1620,7 +1638,7 @@ impl Launcher {
         profile_id: &str,
         profile: &mut Profile,
         options: &LaunchOptions,
-    ) -> Result<(Option<ProxyRelayHandle>, Option<String>), LauncherError> {
+    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
         for attempt in 0..2 {
             let relay = match profile.proxy {
                 Some(ref proxy_spec) => Some(ProxyRelayHandle::start(proxy_spec.clone(), 0).await?),
@@ -1635,11 +1653,11 @@ impl Launcher {
                 .filter(|ip| !ip.trim().is_empty());
 
             if !should_auto_sync_geoip(profile, options) {
-                return Ok((relay, saved_exit_ip));
+                return Ok((relay, saved_exit_ip, None));
             }
             let (Some(launch_proxy), Some(relay_handle)) = (profile.proxy.clone(), relay.as_ref())
             else {
-                return Ok((relay, saved_exit_ip));
+                return Ok((relay, saved_exit_ip, None));
             };
 
             let cache_key = proxy_identity_key(&launch_proxy);
@@ -1658,7 +1676,15 @@ impl Launcher {
             .flatten();
 
             let Some(geo) = geo_opt else {
-                return Ok((relay, saved_exit_ip));
+                tracing::warn!(
+                    profile_id,
+                    "Auto-GeoIP lookup failed or timed out during launch; continuing with existing timezone"
+                );
+                return Ok((
+                    relay,
+                    saved_exit_ip,
+                    geoip_fallback_warning(true, false),
+                ));
             };
 
             let fresh = self
@@ -1691,7 +1717,7 @@ impl Launcher {
             *profile = fresh;
             let exit_ip = geo.ip.clone();
             self.apply_launch_geoip(profile_id, profile, geo, options.sync_geoip);
-            return Ok((relay, Some(exit_ip)));
+            return Ok((relay, Some(exit_ip), geoip_fallback_warning(true, true)));
         }
 
         Err(LauncherError::LaunchFailed(
@@ -3440,5 +3466,49 @@ mod tests {
 
         finish_cache_clear(&clears, "p_clear01", 2);
         assert!(clears.lock().unwrap().get("p_clear01").is_none());
+    }
+
+    #[test]
+    fn geoip_fallback_warning_triggers_only_when_attempted_and_failed() {
+        assert_eq!(geoip_fallback_warning(false, false), None);
+        assert_eq!(geoip_fallback_warning(false, true), None);
+        assert_eq!(geoip_fallback_warning(true, true), None);
+        assert_eq!(
+            geoip_fallback_warning(true, false).as_deref(),
+            Some(GEOIP_FALLBACK_WARNING)
+        );
+    }
+
+    #[test]
+    fn launch_outcome_warning_defaults_to_none_and_roundtrips_json() {
+        let legacy_json = serde_json::json!({
+            "runtime": {
+                "profile_id": "p_warn01",
+                "state": "running",
+                "pid": 42,
+                "debug_port": 9333,
+                "relay_port": null,
+                "needs_restart": false,
+                "keep_open": false,
+                "started_at": 1_700_000_000_000_i64,
+                "error": null
+            },
+            "already_open": false,
+            "owned_by_connection": false,
+            "keep_open": false
+        });
+        let parsed: LaunchOutcome =
+            serde_json::from_value(legacy_json).expect("deserialize LaunchOutcome without warning");
+        assert_eq!(parsed.warning, None);
+
+        let with_warning = LaunchOutcome {
+            warning: geoip_fallback_warning(true, false),
+            ..parsed
+        };
+        let encoded = serde_json::to_value(&with_warning).expect("serialize LaunchOutcome");
+        assert_eq!(
+            encoded.get("warning"),
+            Some(&serde_json::json!(GEOIP_FALLBACK_WARNING))
+        );
     }
 }

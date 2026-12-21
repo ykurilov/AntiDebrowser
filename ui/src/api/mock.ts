@@ -6,6 +6,7 @@ import type {
   ExtensionRecord,
   FingerprintConfig,
   GroupRecord,
+  LaunchOutcome,
   McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
@@ -796,7 +797,7 @@ export const mockApi = {
     return mockApi.updateProfile(profileId, { keep_open: keepOpen });
   },
 
-  async startProfile(profileId: string): Promise<ProfileRuntimeView> {
+  async startProfile(profileId: string): Promise<LaunchOutcome> {
     const profile = mockProfiles.find((p) => p.id === profileId);
     if (!profile) throw new Error("Профиль не найден");
     if (profile.proxy_error) {
@@ -831,7 +832,13 @@ export const mockApi = {
     mockRuntimeViews[profileId] = running;
     profile.last_open_at = running.started_at;
     emitStatus(structuredClone(running));
-    return structuredClone(running);
+    return {
+      runtime: structuredClone(running),
+      already_open: false,
+      owned_by_connection: false,
+      keep_open: profile.keep_open,
+      warning: null,
+    };
   },
 
   async stopProfile(profileId: string): Promise<ProfileRuntimeView> {

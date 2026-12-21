@@ -309,6 +309,9 @@ pub fn run() -> i32 {
         RunEvent::Reopen { .. } => {
             reveal_main_window(app_handle);
         }
+        RunEvent::ExitRequested { api, code, .. } => {
+            shutdown::handle_exit_requested(app_handle, &api, code);
+        }
         RunEvent::Exit => {
             shutdown::handle_app_exit(app_handle);
         }
@@ -479,11 +482,43 @@ mod tests {
 
     #[test]
     fn shutdown_dialog_pluralizes_russian_profile_count() {
-        assert!(shutdown::format_running_profiles_message(1).contains("запущен 1 профиль"));
-        assert!(shutdown::format_running_profiles_message(2).contains("запущено 2 профиля"));
-        assert!(shutdown::format_running_profiles_message(5).contains("запущено 5 профилей"));
-        assert!(shutdown::format_running_profiles_message(11).contains("запущено 11 профилей"));
-        assert!(shutdown::format_running_profiles_message(21).contains("запущен 21 профиль"));
+        assert_eq!(
+            shutdown::shutdown_dialog_message(1),
+            "Сейчас запущен 1 профиль. Закрыть все браузеры и выйти из приложения?"
+        );
+        assert_eq!(
+            shutdown::shutdown_dialog_message(2),
+            "Сейчас запущено 2 профиля. Закрыть все браузеры и выйти из приложения?"
+        );
+        assert_eq!(
+            shutdown::shutdown_dialog_message(5),
+            "Сейчас запущено 5 профилей. Закрыть все браузеры и выйти из приложения?"
+        );
+        assert_eq!(
+            shutdown::shutdown_dialog_message(11),
+            "Сейчас запущено 11 профилей. Закрыть все браузеры и выйти из приложения?"
+        );
+        assert_eq!(
+            shutdown::shutdown_dialog_message(21),
+            "Сейчас запущен 21 профиль. Закрыть все браузеры и выйти из приложения?"
+        );
+        assert_eq!(
+            shutdown::format_running_profiles_message(3),
+            shutdown::shutdown_dialog_message(3)
+        );
+    }
+
+    #[test]
+    fn exit_requested_guard_respects_code_confirmed_flag_and_active_profiles() {
+        // Explicit exit code (app.exit(0)) always proceeds without prompting.
+        assert!(shutdown::should_allow_immediate_exit(Some(0), false, 3));
+        // Already-confirmed exit always proceeds.
+        assert!(shutdown::should_allow_immediate_exit(None, true, 3));
+        // Zero active profiles exits immediately without dialog.
+        assert!(shutdown::should_allow_immediate_exit(None, false, 0));
+        // Active profiles without prior confirmation must show confirmation dialog.
+        assert!(!shutdown::should_allow_immediate_exit(None, false, 1));
+        assert!(!shutdown::should_allow_immediate_exit(None, false, 4));
     }
 
     #[tokio::test]
@@ -798,6 +833,7 @@ mod tests {
             already_open: false,
             owned_by_connection: false,
             keep_open: false,
+            warning: Some("Тестовое предупреждение GeoIP".to_owned()),
         };
         let lo_json = serde_json::to_value(&launch_outcome).expect("serialize LaunchOutcome");
         assert!(lo_json.get("runtime").is_some());
@@ -807,6 +843,10 @@ mod tests {
             Some(&serde_json::json!(false))
         );
         assert_eq!(lo_json.get("keep_open"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            lo_json.get("warning"),
+            Some(&serde_json::json!("Тестовое предупреждение GeoIP"))
+        );
 
         let close_outcome = CloseOutcome {
             closed: true,

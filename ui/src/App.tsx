@@ -538,13 +538,17 @@ export function App() {
         },
       }));
       try {
-        const view = await api.startProfile(profileId, false);
+        const outcome = await api.startProfile(profileId, false);
+        const view = outcome.runtime;
         // A status event that arrived during startup is newer than this reply (for example a quick Stopped).
         if (
           (runtimeTouchedAtRef.current[profileId] ?? 0) === optimisticStamp
         ) {
           touchRuntime(profileId);
           setRuntimeById((prev) => ({ ...prev, [profileId]: view }));
+        }
+        if (outcome.warning) {
+          notify("warning", "Часовой пояс прокси не определён", outcome.warning);
         }
         // Refresh profiles silently so auto-synced GeoIP (flag, IP, timezone, locale) reflects immediately.
         const freshProfiles = await api

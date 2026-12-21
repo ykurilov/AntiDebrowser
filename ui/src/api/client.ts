@@ -10,6 +10,7 @@ import type {
   FingerprintConfig,
   FingerprintVerdict,
   GroupRecord,
+  LaunchOutcome,
   McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
@@ -127,15 +128,28 @@ export const api = {
   async startProfile(
     profileId: string,
     syncGeoip = false,
-  ): Promise<ProfileRuntimeView> {
+  ): Promise<LaunchOutcome> {
     if (!isTauriRuntime()) return mockApi.startProfile(profileId);
     const res = await invoke<
-      ProfileRuntimeView | { runtime: ProfileRuntimeView }
+      ProfileRuntimeView | Partial<LaunchOutcome>
     >("start_profile", { profileId, syncGeoip });
     if (res && typeof res === "object" && "runtime" in res && res.runtime) {
-      return res.runtime;
+      return {
+        runtime: res.runtime,
+        already_open: Boolean(res.already_open),
+        owned_by_connection: Boolean(res.owned_by_connection),
+        keep_open: Boolean(res.keep_open),
+        warning: typeof res.warning === "string" && res.warning.trim() ? res.warning : null,
+      };
     }
-    return res as ProfileRuntimeView;
+    const runtime = res as ProfileRuntimeView;
+    return {
+      runtime,
+      already_open: false,
+      owned_by_connection: false,
+      keep_open: Boolean(runtime.keep_open),
+      warning: null,
+    };
   },
 
   async stopProfile(profileId: string): Promise<ProfileRuntimeView | null> {

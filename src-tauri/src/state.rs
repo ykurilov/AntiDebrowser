@@ -19,6 +19,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub cancel_bg: CancellationToken,
     pub closing: AtomicBool,
+    pub confirmed_exit: AtomicBool,
     pub local_api: Mutex<Option<LocalApiHandle>>,
 }
 
@@ -36,6 +37,7 @@ impl AppState {
             data_dir,
             cancel_bg: CancellationToken::new(),
             closing: AtomicBool::new(false),
+            confirmed_exit: AtomicBool::new(false),
             local_api: Mutex::new(None),
         })
     }
