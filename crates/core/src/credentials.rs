@@ -2,14 +2,39 @@
 
 use std::net::IpAddr;
 
+use serde::Serialize;
 use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedOriginPattern {
-    host: String,
-    is_ip: bool,
-    required_scheme: Option<String>,
-    required_port: Option<u16>,
+const FORBIDDEN_SUFFIXES: &[&str] = &[
+    // Multi-label public suffixes (ccTLD)
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
+    "com.br", "org.br", "net.br", "gov.br",
+    "co.id", "or.id", "web.id", "go.id",
+    "com.sg", "org.sg", "net.sg", "gov.sg",
+    "co.nz", "co.za", "co.in", "co.kr",
+    "com.ua", "com.tr", "com.mx", "com.ar", "com.tw", "com.hk", "com.cn",
+    // Shared multi-tenant hosting suffixes
+    "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev",
+    "herokuapp.com", "appspot.com", "blogspot.com", "wordpress.com",
+    "s3.amazonaws.com", "cloudfront.net", "firebaseapp.com", "web.app",
+    "workers.dev", "fly.dev", "onrender.com", "railway.app",
+    "azurewebsites.net", "ngrok.io", "ngrok-free.app",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsedOriginPattern {
+    pub host: String,
+    pub is_ip: bool,
+    pub required_scheme: Option<String>,
+    pub required_port: Option<u16>,
+}
+
+/// Parses and validates `origin_pattern` into its canonical structured matcher.
+pub(crate) fn parse_origin_pattern_spec(raw: &str) -> Result<ParsedOriginPattern, String> {
+    parse_origin_pattern(raw)
 }
 
 /// Validates that `origin_pattern` is a safe, non-empty host/origin pattern.
@@ -121,6 +146,9 @@ fn parse_origin_pattern(raw: &str) -> Result<ParsedOriginPattern, String> {
             if labels.last().is_some_and(|tld| tld.chars().all(|c| c.is_ascii_digit())) {
                 return Err(format!("origin_pattern '{host}' looks like an incomplete IP address"));
             }
+            if FORBIDDEN_SUFFIXES.contains(&host.as_str()) {
+                return Err(format!("origin_pattern '{host}' is a public or shared multi-tenant suffix and is too broad"));
+            }
         }
     }
 
@@ -192,5 +220,35 @@ mod tests {
         ] {
             assert!(validate_origin_pattern(bad_pat).is_err() && !origin_matches_pattern("https://suno.com/login", bad_pat));
         }
+    }
+
+    #[test]
+    fn audit2_public_and_shared_suffixes_rejected_while_tenants_allowed() {
+        for forbidden in [
+            "co.uk", "*.co.uk", "https://co.uk", "https://*.co.uk",
+            "com.au", "*.com.au", "*.org.uk", "*.net.au", "*.co.jp",
+            "*.com.br", "*.co.id", "*.com.sg",
+            "github.io", "*.github.io", "https://github.io",
+            "vercel.app", "*.vercel.app", "netlify.app", "*.netlify.app",
+            "pages.dev", "*.pages.dev", "herokuapp.com", "*.herokuapp.com",
+            "appspot.com", "*.appspot.com", "blogspot.com", "*.blogspot.com",
+            "wordpress.com", "*.wordpress.com", "s3.amazonaws.com", "*.s3.amazonaws.com",
+            "cloudfront.net", "*.cloudfront.net", "firebaseapp.com", "*.firebaseapp.com",
+            "web.app", "*.web.app", "workers.dev", "*.workers.dev",
+            "fly.dev", "*.fly.dev", "onrender.com", "*.onrender.com",
+            "railway.app", "*.railway.app",
+        ] {
+            assert!(validate_origin_pattern(forbidden).is_err(), "expected error for {forbidden}");
+            assert!(!origin_matches_pattern("https://attacker.github.io/login", forbidden), "must not match {forbidden}");
+            assert!(!origin_matches_pattern("https://attacker.vercel.app/login", forbidden), "must not match {forbidden}");
+            assert!(!origin_matches_pattern("https://shop.co.uk/login", forbidden), "must not match {forbidden}");
+        }
+        for allowed in ["my-app.vercel.app", "https://my-app.vercel.app/login", "*.myorg.github.io", "shop.co.uk", "*.shop.co.uk"] {
+            assert!(validate_origin_pattern(allowed).is_ok(), "expected ok for {allowed}");
+        }
+        assert!(origin_matches_pattern("https://my-app.vercel.app/login", "my-app.vercel.app"));
+        assert!(!origin_matches_pattern("https://other-app.vercel.app/login", "my-app.vercel.app"));
+        assert!(origin_matches_pattern("https://docs.myorg.github.io/auth", "*.myorg.github.io"));
+        assert!(!origin_matches_pattern("https://evil.github.io/auth", "*.myorg.github.io"));
     }
 }

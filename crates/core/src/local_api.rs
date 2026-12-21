@@ -635,7 +635,13 @@ fn resolve_profile_identifier(state: &LocalApiState, raw: &str) -> Result<Profil
         return if profile.block_agent_access { Err(agent_access_blocked()) } else { Ok(profile) };
     }
     if let Some(p) = state.store.get_profile(identifier).map_err(map_store_error)? {
-        return if p.block_agent_access { Err(agent_access_blocked()) } else { Ok(p) };
+        if p.block_agent_access {
+            return Err(agent_access_blocked());
+        }
+        if p.trashed_at > 0 {
+            return Err(json_err(409, "profile_trashed", format!("profile '{}' is in trash", p.id)));
+        }
+        return Ok(p);
     }
 
     let needle = identifier.to_lowercase();
@@ -647,14 +653,14 @@ fn resolve_profile_identifier(state: &LocalApiState, raw: &str) -> Result<Profil
     if matches.is_empty() {
         return Err(json_err(404, "not_found", format!("profile '{identifier}' not found")));
     }
-    let accessible: Vec<Profile> = matches.into_iter().filter(|p| !p.block_agent_access).collect();
-    if accessible.is_empty() {
+    if matches.len() == 1 {
+        let p = matches.into_iter().next().unwrap();
+        return if p.block_agent_access { Err(agent_access_blocked()) } else { Ok(p) };
+    }
+    if matches.iter().all(|p| p.block_agent_access) {
         return Err(agent_access_blocked());
     }
-    if accessible.len() == 1 {
-        return Ok(accessible.into_iter().next().unwrap());
-    }
-    let ids: Vec<String> = accessible.iter().map(|p| p.id.clone()).collect();
+    let ids: Vec<String> = matches.iter().filter(|p| !p.block_agent_access).map(|p| p.id.clone()).collect();
     Err(json_status(409, &json!({
         "error": format!("multiple profiles match name '{identifier}': {}", ids.join(", ")),
         "code": "ambiguous_profile_name",
@@ -759,6 +765,7 @@ async fn handle_delete_profile(raw_id: &str, state: &LocalApiState) -> ApiResult
     let _guard = lock.lock().await;
     match state.store.get_profile(id).map_err(map_store_error)? {
         Some(p) if p.block_agent_access => return Err(agent_access_blocked()),
+        Some(p) if p.trashed_at > 0 => return Err(json_err(409, "profile_trashed", format!("profile '{id}' is in trash"))),
         Some(_) => {}
         None => return Err(json_err(404, "not_found", format!("profile '{id}' not found"))),
     }
@@ -1131,6 +1138,32 @@ mod tests {
         assert_eq!(st, 200);
         assert!(serde_json::from_value::<PacingConfig>(added).unwrap().domain_rules.iter().any(|r| r.domain == "instagram.com" && r.mode == PacingMode::Careful));
         expect_changed(&mut rx, "POST /v1/pacing/domain").await;
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit2_rejects_trashed_by_id_and_ambiguous_blocked_namesake() {
+        let t = TestApi::start("audit2-resolver").await;
+        let trashed = mk_profile(&t.store, "Will Trash", false);
+        t.store.trash_profile(&trashed.id).unwrap();
+        for (m, path, body) in [
+            (Method::GET, format!("/v1/profiles/{}/status", trashed.id), None),
+            (Method::GET, format!("/v1/profiles/{}/credentials", trashed.id), None),
+            (Method::POST, format!("/v1/profiles/{}/open", trashed.id), Some(json!({}))),
+            (Method::PATCH, format!("/v1/profiles/{}", trashed.id), Some(json!({ "name": "Nope" }))),
+        ] {
+            let (st, resp) = t.json(m, &path, body.as_ref()).await;
+            assert_eq!((st, &resp["code"]), (409, &json!("profile_trashed")), "path={path}");
+        }
+
+        // Namesake: 1 accessible + 1 blocked -> must return 409 ambiguous_profile_name (NOT open accessible!)
+        let vis = mk_profile(&t.store, "Shared Name", false);
+        let blk = mk_profile(&t.store, "shared name", true);
+        let (st, conflict) = t.json(Method::GET, "/v1/profiles/Shared%20Name/status", None).await;
+        assert_eq!((st, &conflict["code"]), (409, &json!("ambiguous_profile_name")));
+        let cids: Vec<&str> = conflict["profile_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(cids.contains(&vis.id.as_str()) && !cids.contains(&blk.id.as_str()), "must not leak blocked profile id");
 
         t.shutdown().await;
     }

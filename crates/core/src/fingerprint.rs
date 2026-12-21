@@ -217,38 +217,56 @@ pub fn compute_window_size(screen_width: u32, screen_height: u32) -> (u32, u32) 
 }
 
 /// Compares the 9 stable verdict fields, ignoring volatile fields like `ua`/`chrome`/`webrtc`.
+/// Missing (`None` or empty) fields are never treated as matched.
 pub fn evaluate_attestation(expected: &ObservedFingerprint, observed: &ObservedFingerprint) -> FingerprintVerdict {
+    const MISSING: &str = "<missing>";
     let mut mismatches = Vec::new();
-    let mut cmp = |field: &str, eq: bool, exp: String, obs: String| {
-        if !eq {
-            mismatches.push(FingerprintMismatch { field: field.to_owned(), expected: exp, observed: obs });
+    let cmp_opt_str = |out: &mut Vec<FingerprintMismatch>, field: &str, exp: &Option<String>, obs: &Option<String>| {
+        let e = exp.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let o = obs.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if !(e.is_some() && e == o) {
+            out.push(FingerprintMismatch {
+                field: field.to_owned(),
+                expected: e.unwrap_or(MISSING).to_owned(),
+                observed: o.unwrap_or(MISSING).to_owned(),
+            });
         }
     };
-    let s = |o: &Option<String>| o.clone().unwrap_or_default();
-    cmp("canvas", expected.canvas == observed.canvas, s(&expected.canvas), s(&observed.canvas));
-    cmp("audio", expected.audio == observed.audio, s(&expected.audio), s(&observed.audio));
-    cmp("webgl_vendor", expected.webgl_vendor == observed.webgl_vendor, s(&expected.webgl_vendor), s(&observed.webgl_vendor));
-    cmp("webgl_renderer", expected.webgl_renderer == observed.webgl_renderer, s(&expected.webgl_renderer), s(&observed.webgl_renderer));
-    cmp(
-        "hardware_concurrency",
-        expected.hardware_concurrency == observed.hardware_concurrency,
-        expected.hardware_concurrency.map_or_else(String::new, |v| v.to_string()),
-        observed.hardware_concurrency.map_or_else(String::new, |v| v.to_string()),
-    );
-    let mem_eq = match (expected.device_memory, observed.device_memory) {
-        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
-        (None, None) => true,
-        _ => false,
-    };
-    cmp(
-        "device_memory",
-        mem_eq,
-        expected.device_memory.map_or_else(String::new, |v| v.to_string()),
-        observed.device_memory.map_or_else(String::new, |v| v.to_string()),
-    );
-    cmp("languages", expected.languages == observed.languages, expected.languages.join(","), observed.languages.join(","));
-    cmp("screen", expected.screen == observed.screen, s(&expected.screen), s(&observed.screen));
-    cmp("platform", expected.platform == observed.platform, s(&expected.platform), s(&observed.platform));
+    cmp_opt_str(&mut mismatches, "canvas", &expected.canvas, &observed.canvas);
+    cmp_opt_str(&mut mismatches, "audio", &expected.audio, &observed.audio);
+    cmp_opt_str(&mut mismatches, "webgl_vendor", &expected.webgl_vendor, &observed.webgl_vendor);
+    cmp_opt_str(&mut mismatches, "webgl_renderer", &expected.webgl_renderer, &observed.webgl_renderer);
+
+    let hc_exp = expected.hardware_concurrency.filter(|&v| v > 0);
+    let hc_obs = observed.hardware_concurrency.filter(|&v| v > 0);
+    if !(hc_exp.is_some() && hc_exp == hc_obs) {
+        mismatches.push(FingerprintMismatch {
+            field: "hardware_concurrency".to_owned(),
+            expected: hc_exp.map_or_else(|| MISSING.to_owned(), |v| v.to_string()),
+            observed: hc_obs.map_or_else(|| MISSING.to_owned(), |v| v.to_string()),
+        });
+    }
+
+    let mem_exp = expected.device_memory.filter(|v| v.is_finite() && *v > 0.0);
+    let mem_obs = observed.device_memory.filter(|v| v.is_finite() && *v > 0.0);
+    let mem_eq = matches!((mem_exp, mem_obs), (Some(a), Some(b)) if (a - b).abs() < 1e-6);
+    if !mem_eq {
+        mismatches.push(FingerprintMismatch {
+            field: "device_memory".to_owned(),
+            expected: mem_exp.map_or_else(|| MISSING.to_owned(), |v| v.to_string()),
+            observed: mem_obs.map_or_else(|| MISSING.to_owned(), |v| v.to_string()),
+        });
+    }
+
+    if expected.languages.is_empty() || expected.languages != observed.languages {
+        mismatches.push(FingerprintMismatch {
+            field: "languages".to_owned(),
+            expected: if expected.languages.is_empty() { MISSING.to_owned() } else { expected.languages.join(",") },
+            observed: if observed.languages.is_empty() { MISSING.to_owned() } else { observed.languages.join(",") },
+        });
+    }
+    cmp_opt_str(&mut mismatches, "screen", &expected.screen, &observed.screen);
+    cmp_opt_str(&mut mismatches, "platform", &expected.platform, &observed.platform);
 
     FingerprintVerdict { matched: mismatches.is_empty(), mismatches, checked_at: Utc::now().timestamp_millis() }
 }
@@ -619,5 +637,25 @@ mod tests {
         let pm: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(patched.join("manifest.json")).unwrap()).unwrap();
         assert!(pm.get("content_scripts").is_none() && !patched.join("inject.js").exists());
         assert!(std::fs::read_to_string(patched.join("background.js")).unwrap().contains("default_public_interface_only"));
+    }
+
+    #[test]
+    fn audit2_attestation_rejects_missing_or_empty_fields() {
+        let empty = ObservedFingerprint::default();
+        let v_empty = evaluate_attestation(&empty, &empty);
+        assert!(!v_empty.matched, "all-None fingerprints must never report matched=true");
+        assert_eq!(v_empty.mismatches.len(), 9);
+
+        let partial = ObservedFingerprint {
+            platform: Some("MacIntel".into()), languages: vec!["en-US".into()],
+            hardware_concurrency: Some(8), device_memory: None,
+            webgl_vendor: Some("Google Inc. (Apple)".into()), webgl_renderer: Some("ANGLE".into()),
+            canvas: None, audio: Some("a1".into()), screen: Some("1440x900".into()),
+            ..Default::default()
+        };
+        let v_partial = evaluate_attestation(&partial, &partial);
+        assert!(!v_partial.matched, "partial baseline with None fields must not match");
+        let missing_fields: Vec<&str> = v_partial.mismatches.iter().map(|m| m.field.as_str()).collect();
+        assert_eq!(missing_fields, vec!["canvas", "device_memory"]);
     }
 }

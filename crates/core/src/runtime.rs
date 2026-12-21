@@ -40,6 +40,29 @@ const KNOWN_APP_RELS: &[&str] = &[
     "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
     "Chromium.app/Contents/MacOS/Chromium",
 ];
+const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const ARCHIVE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 600 * 1024 * 1024;
+
+/// Validates that a CfT version string has strict `digits(.digits)*` form (no `/`, `..`, spaces).
+pub fn is_valid_cft_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version.split('.').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+struct PartFileGuard(Option<PathBuf>);
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self { Self(Some(path)) }
+    fn disarm(&mut self) { self.0 = None; }
+}
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -110,10 +133,12 @@ pub fn is_forbidden_runtime_path(path: &Path) -> bool {
 pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<RuntimeInfo> {
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
 
-    // 1. Custom path
+    // 1. Custom path (must probe as a real Chromium/Chrome executable)
     if let Some(p) = custom_path.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| resolve_custom_runtime_binary(Path::new(s))) {
-        let kind = detect_custom_runtime_kind(&p);
-        push_candidate(&mut out, &mut seen, &p, "custom".into(), None, kind, false);
+        if let Some(ver) = probe_verified_chromium_version(&p) {
+            let kind = detect_custom_runtime_kind(&p);
+            push_candidate_with_version(&mut out, &mut seen, &p, "custom".into(), None, kind, false, ver);
+        }
     }
 
     // 2. Managed runtimes under <data_dir>/runtimes/*/
@@ -205,6 +230,8 @@ struct RuntimeInstallSpec<'a> {
     executable_rel: Option<&'a str>,
     expected_exec_sha: Option<&'a str>,
     throttle_progress: bool,
+    chunk_idle_timeout: Duration,
+    max_archive_bytes: u64,
 }
 
 async fn install_runtime_archive(
@@ -212,6 +239,14 @@ async fn install_runtime_archive(
     spec: RuntimeInstallSpec<'_>,
     on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
 ) -> Result<RuntimeInfo, RuntimeError> {
+    if spec.dir_name.is_empty()
+        || spec.dir_name.starts_with('.')
+        || spec.dir_name.contains('/')
+        || spec.dir_name.contains('\\')
+        || spec.dir_name.contains("..")
+    {
+        return Err(RuntimeError::DownloadFailed(format!("invalid runtime directory name '{}'", spec.dir_name)));
+    }
     let runtime_id = format!("managed-{}", spec.dir_name);
     let runtimes_root = data_dir.join("runtimes");
     fs::create_dir_all(&runtimes_root)?;
@@ -245,21 +280,43 @@ async fn install_runtime_archive(
     }
 
     let part_path = runtimes_root.join(format!(".{}-{}.zip.part", spec.dir_name, Uuid::new_v4().simple()));
-    let resp = client.get(spec.url).send().await.map_err(|e| RuntimeError::Http(e.to_string()))?;
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let resp = tokio::time::timeout(spec.chunk_idle_timeout, client.get(spec.url).send())
+        .await
+        .map_err(|_| RuntimeError::DownloadFailed("download request timed out waiting for headers".into()))?
+        .map_err(|e| RuntimeError::Http(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(RuntimeError::DownloadFailed(format!("download returned HTTP {}", resp.status())));
+    }
+    if let Some(cl) = resp.content_length() {
+        if cl > spec.max_archive_bytes {
+            return Err(RuntimeError::DownloadFailed(format!(
+                "archive Content-Length ({cl} bytes) exceeds maximum allowed size ({} bytes)",
+                spec.max_archive_bytes
+            )));
+        }
     }
     let total_bytes = resp.content_length().or(spec.expected_archive_size);
     let mut downloaded = 0u64;
 
-    let dl_res: Result<String, RuntimeError> = async {
+    let archive_sha: String = {
         let (mut out_file, mut hasher, mut stream) = (File::create(&part_path)?, Sha256::new(), resp.bytes_stream());
         let (mut last_at, mut last_bytes) = (Instant::now(), 0u64);
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::time::timeout(spec.chunk_idle_timeout, stream.next())
+                .await
+                .map_err(|_| RuntimeError::DownloadFailed("download stalled (chunk idle timeout)".into()))?;
+            let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|e| RuntimeError::DownloadFailed(e.to_string()))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > spec.max_archive_bytes {
+                return Err(RuntimeError::DownloadFailed(format!(
+                    "archive exceeded maximum allowed size ({} bytes)",
+                    spec.max_archive_bytes
+                )));
+            }
             out_file.write_all(&chunk)?;
             hasher.update(&chunk);
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
             if !spec.throttle_progress || downloaded.saturating_sub(last_bytes) >= 256 * 1024 || last_at.elapsed() >= Duration::from_millis(120) {
                 (last_bytes, last_at) = (downloaded, Instant::now());
                 emit("downloading", downloaded, total_bytes);
@@ -268,18 +325,11 @@ async fn install_runtime_archive(
         out_file.sync_all()?;
         let mut hex = String::with_capacity(64);
         for b in hasher.finalize() { let _ = write!(hex, "{b:02x}"); }
-        Ok(hex)
-    }
-    .await;
-
-    let archive_sha = match dl_res {
-        Ok(s) => s,
-        Err(e) => { let _ = fs::remove_file(&part_path); return Err(e); }
+        hex
     };
     if let Some(exp) = spec.expected_archive_sha {
         emit("verifying_archive", downloaded, total_bytes.or(Some(downloaded)));
         if !archive_sha.eq_ignore_ascii_case(exp) {
-            let _ = fs::remove_file(&part_path);
             return Err(RuntimeError::ChecksumMismatch { expected: exp.to_ascii_lowercase(), actual: archive_sha });
         }
     }
@@ -289,6 +339,7 @@ async fn install_runtime_archive(
     fs::create_dir_all(&stage_dir)?;
     let unpack = unpack_runtime_zip(&part_path, &stage_dir);
     let _ = fs::remove_file(&part_path);
+    part_guard.disarm();
     if let Err(err) = unpack {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(err);
@@ -363,6 +414,8 @@ pub async fn download_patched_chromium(
             executable_rel: Some(PATCHED_CHROMIUM_EXECUTABLE_REL),
             expected_exec_sha: Some(PATCHED_CHROMIUM_EXECUTABLE_SHA256),
             throttle_progress: true,
+            chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT,
+            max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
         },
         on_progress,
     )
@@ -375,18 +428,31 @@ pub async fn download_chrome_for_testing(
     on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
 ) -> Result<RuntimeInfo, RuntimeError> {
     on_progress(RuntimeDownloadProgress { runtime_id: "cft-latest".into(), downloaded_bytes: 0, total_bytes: None, stage: "fetching_manifest".into() });
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().map_err(|e| RuntimeError::Http(e.to_string()))?;
-    let resp = client.get(CFT_MANIFEST_URL).send().await.map_err(|e| RuntimeError::Http(e.to_string()))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(MANIFEST_REQUEST_TIMEOUT)
+        .timeout(MANIFEST_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| RuntimeError::Http(e.to_string()))?;
+    let resp = tokio::time::timeout(MANIFEST_REQUEST_TIMEOUT, client.get(CFT_MANIFEST_URL).send())
+        .await
+        .map_err(|_| RuntimeError::DownloadFailed("CfT manifest request timed out".into()))?
+        .map_err(|e| RuntimeError::Http(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(RuntimeError::DownloadFailed(format!("manifest request returned HTTP {}", resp.status())));
     }
-    let manifest: Value = resp.json().await.map_err(|e| RuntimeError::DownloadFailed(format!("invalid CfT manifest JSON: {e}")))?;
+    let manifest: Value = tokio::time::timeout(MANIFEST_REQUEST_TIMEOUT, resp.json())
+        .await
+        .map_err(|_| RuntimeError::DownloadFailed("CfT manifest body read timed out".into()))?
+        .map_err(|e| RuntimeError::DownloadFailed(format!("invalid CfT manifest JSON: {e}")))?;
     let platform = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" }
     } else if cfg!(target_os = "windows") { "win64" } else { "linux64" };
 
     let version = manifest.pointer("/channels/Stable/version").and_then(Value::as_str)
         .ok_or_else(|| RuntimeError::DownloadFailed("missing Stable version in CfT manifest".into()))?;
+    if !is_valid_cft_version(version) {
+        return Err(RuntimeError::DownloadFailed(format!("invalid CfT version '{version}' in manifest")));
+    }
     let url = manifest.pointer("/channels/Stable/downloads/chrome").and_then(Value::as_array)
         .and_then(|arr| arr.iter().find(|d| d.get("platform").and_then(Value::as_str) == Some(platform)))
         .and_then(|d| d.get("url")?.as_str())
@@ -399,6 +465,8 @@ pub async fn download_chrome_for_testing(
             url, dir_name: &dir_name, version, kind: RuntimeKind::ChromeForTesting,
             expected_archive_sha: None, expected_archive_size: None, archive_root: None,
             executable_rel: None, expected_exec_sha: None, throttle_progress: false,
+            chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT,
+            max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
         },
         on_progress,
     )
@@ -450,16 +518,57 @@ fn make_runtime_info(id: String, name: String, version: String, kind: RuntimeKin
 
 fn push_candidate(out: &mut Vec<RuntimeInfo>, seen: &mut HashSet<PathBuf>, bin: &Path, id: String, label: Option<String>, kind: RuntimeKind, managed: bool) {
     let canon = canonicalize_or_abs(bin);
+    let ver = probe_binary_version(&canon).unwrap_or_else(|| "unknown".into());
+    push_candidate_with_version(out, seen, &canon, id, label, kind, managed, ver);
+}
+
+fn push_candidate_with_version(
+    out: &mut Vec<RuntimeInfo>,
+    seen: &mut HashSet<PathBuf>,
+    bin: &Path,
+    id: String,
+    label: Option<String>,
+    kind: RuntimeKind,
+    managed: bool,
+    ver: String,
+) {
+    let canon = canonicalize_or_abs(bin);
     if is_forbidden_runtime_path(&canon) || !seen.insert(canon.clone()) {
         return;
     }
-    let ver = probe_binary_version(&canon).unwrap_or_else(|| "unknown".into());
     let name = label.unwrap_or_else(|| match kind {
         RuntimeKind::ChromeForTesting => extract_chromium_major(&ver).map_or_else(|| "Chrome for Testing".into(), |m| format!("Chrome for Testing {m}")),
         RuntimeKind::StockChromium => extract_chromium_major(&ver).map_or_else(|| "Chromium".into(), |m| format!("Chromium {m}")),
         RuntimeKind::PatchedChromium => patched_display_name(&ver, Some(&ver)),
     });
     out.push(make_runtime_info(id, name, ver, kind, &canon, None, managed));
+}
+
+fn probe_verified_chromium_version(bin: &Path) -> Option<String> {
+    let ver = probe_binary_version(bin)?;
+    let lower = ver.to_ascii_lowercase();
+    if (lower.contains("chromium") || lower.contains("chrome")) && extract_chromium_major(&ver).is_some() {
+        Some(ver)
+    } else {
+        None
+    }
+}
+
+/// Validates a user-supplied custom Chromium path (binary, `.app` bundle, or directory),
+/// requiring `--version` to identify a real Chromium/Chrome executable.
+pub fn validate_custom_runtime_path(custom: &Path) -> Result<RuntimeInfo, RuntimeError> {
+    let bin = resolve_custom_runtime_binary(custom)
+        .ok_or_else(|| RuntimeError::InvalidBinary(format!("'{}' is not an allowed executable or .app bundle", custom.display())))?;
+    let canon = canonicalize_or_abs(&bin);
+    let ver = probe_verified_chromium_version(&canon)
+        .ok_or_else(|| RuntimeError::InvalidBinary(format!("'{}' did not report a Chromium/Chrome version", canon.display())))?;
+    let kind = detect_custom_runtime_kind(&canon);
+    let name = match kind {
+        RuntimeKind::ChromeForTesting => extract_chromium_major(&ver).map_or_else(|| "Chrome for Testing".into(), |m| format!("Chrome for Testing {m}")),
+        RuntimeKind::StockChromium => extract_chromium_major(&ver).map_or_else(|| "Chromium".into(), |m| format!("Chromium {m}")),
+        RuntimeKind::PatchedChromium => patched_display_name(&ver, Some(&ver)),
+    };
+    Ok(make_runtime_info("custom".into(), name, ver, kind, &canon, None, false))
 }
 
 fn resolve_custom_runtime_binary(custom: &Path) -> Option<PathBuf> {
@@ -486,7 +595,7 @@ fn detect_custom_runtime_kind(bin: &Path) -> RuntimeKind {
     let l = bin.to_string_lossy().to_lowercase();
     if l.contains("apostate") || l.contains("cloak") || l.contains("patched")
         || bin.parent().is_some_and(|p| p.join("patched.marker").exists())
-        || run_command_with_timeout(bin, &["--help"], Duration::from_secs(2))
+        || run_command_with_timeout(bin, &["--help"], Duration::from_secs(2), false)
             .is_some_and(|o| o.contains("--fingerprint-noise") || o.contains("--fingerprint-platform") || o.contains("--aliasmode-window-label"))
     {
         return RuntimeKind::PatchedChromium;
@@ -533,18 +642,21 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Some(hit);
     }
-    let trimmed = run_command_with_timeout(bin, &["--version"], Duration::from_secs(3))?.trim().to_owned();
+    let trimmed = run_command_with_timeout(bin, &["--version"], Duration::from_secs(3), true)?.trim().to_owned();
     if trimmed.is_empty() { return None; }
     if let Ok(mut c) = cache.lock() { c.insert(key, trimmed.clone()); }
     Some(trimmed)
 }
 
-fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration, require_success: bool) -> Option<String> {
     let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return Some(String::from_utf8_lossy(&child.wait_with_output().ok()?.stdout).into_owned()),
+            Ok(Some(st)) => {
+                if require_success && !st.success() { return None; }
+                return Some(String::from_utf8_lossy(&child.wait_with_output().ok()?.stdout).into_owned());
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => { let _ = child.kill(); let _ = child.wait(); return None; }
         }
@@ -670,6 +782,7 @@ mod tests {
                 expected_archive_sha: Some(asha), expected_archive_size: Some(archive_size),
                 archive_root: Some(PATCHED_CHROMIUM_ARCHIVE_ROOT), executable_rel: Some(PATCHED_CHROMIUM_EXECUTABLE_REL),
                 expected_exec_sha: Some(exec_sha), throttle_progress: true,
+                chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT, max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
             }
         }
         let bad_sha = "0".repeat(64);
@@ -683,5 +796,83 @@ mod tests {
 
         let cached = install_runtime_archive(&data_dir, mk("http://127.0.0.1:1/unreachable.zip", &archive_sha, archive_size, &exec_sha), |_| {}).await.unwrap();
         assert_eq!((cached.id, cached.sha256), (info.id, info.sha256));
+    }
+
+    #[test]
+    fn audit2_rejects_non_browser_custom_binary() {
+        let tmp = TempDirGuard::new("bad-custom");
+        let txt = tmp.path().join("notes.txt");
+        fs::write(&txt, b"hello world").unwrap();
+        assert!(!discover_runtimes(tmp.path(), Some(&txt.to_string_lossy())).iter().any(|r| r.id == "custom"));
+
+        let fake_tool = tmp.path().join("my-tool");
+        write_fake_bin(&fake_tool, "GNU coreutils 9.1");
+        assert!(!discover_runtimes(tmp.path(), Some(&fake_tool.to_string_lossy())).iter().any(|r| r.id == "custom"));
+
+        let good_chrome = tmp.path().join("my-chromium");
+        write_fake_bin(&good_chrome, "Chromium 142.0.7000.1");
+        assert!(discover_runtimes(tmp.path(), Some(&good_chrome.to_string_lossy())).iter().any(|r| r.id == "custom" && r.version.contains("142.0.7000.1")));
+        assert!(validate_custom_runtime_path(&txt).is_err());
+        assert!(validate_custom_runtime_path(&fake_tool).is_err());
+        assert!(validate_custom_runtime_path(&good_chrome).is_ok());
+    }
+
+    #[tokio::test]
+    async fn audit2_version_validation_download_idle_timeout_size_limit_and_part_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for ok in ["136.0.7103.92", "155", "1.2.3"] {
+            assert!(is_valid_cft_version(ok), "expected valid version: {ok}");
+        }
+        for bad in ["", "../evil", "136/foo", "136..1", ".136", "136.", "136 0", "136.0-beta"] {
+            assert!(!is_valid_cft_version(bad), "expected invalid version: {bad}");
+        }
+
+        let tmp = TempDirGuard::new("dl-limits");
+        let data_dir = tmp.path().join("app_data");
+
+        // 1. Oversized archive rejected and leaves no .part file
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l1.accept().await {
+                let _ = s.read(&mut [0u8; 512]).await;
+                let payload = vec![b'A'; 4096];
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).as_bytes()).await;
+                let _ = s.write_all(&payload).await;
+            }
+        });
+        let err1 = install_runtime_archive(&data_dir, RuntimeInstallSpec {
+            url: &format!("http://{addr1}/big.zip"), dir_name: "cft-136.0.0.1", version: "136.0.0.1",
+            kind: RuntimeKind::ChromeForTesting, expected_archive_sha: None, expected_archive_size: None,
+            archive_root: None, executable_rel: None, expected_exec_sha: None, throttle_progress: false,
+            chunk_idle_timeout: Duration::from_secs(2), max_archive_bytes: 1024,
+        }, |_| {}).await;
+        assert!(matches!(err1, Err(RuntimeError::DownloadFailed(_))));
+        s1.abort();
+
+        // 2. Stalled stream hits chunk idle timeout and cleans up .part file
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l2.accept().await {
+                let _ = s.read(&mut [0u8; 512]).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npart").await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let err2 = install_runtime_archive(&data_dir, RuntimeInstallSpec {
+            url: &format!("http://{addr2}/stall.zip"), dir_name: "cft-136.0.0.2", version: "136.0.0.2",
+            kind: RuntimeKind::ChromeForTesting, expected_archive_sha: None, expected_archive_size: None,
+            archive_root: None, executable_rel: None, expected_exec_sha: None, throttle_progress: false,
+            chunk_idle_timeout: Duration::from_millis(200), max_archive_bytes: 10_000,
+        }, |_| {}).await;
+        assert!(matches!(err2, Err(RuntimeError::DownloadFailed(_))));
+        s2.abort();
+
+        let leftovers: Vec<_> = fs::read_dir(data_dir.join("runtimes")).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part")).collect();
+        assert!(leftovers.is_empty(), "leftover .part files found: {leftovers:?}");
     }
 }
