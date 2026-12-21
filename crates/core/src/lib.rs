@@ -1,6 +1,8 @@
 //! AntiDebrowser core library (pure Rust, Chromium-only).
 
 pub mod cdp;
+pub mod credentials;
+pub use credentials::origin_matches_pattern;
 pub mod extensions;
 pub mod fingerprint;
 pub mod launcher;

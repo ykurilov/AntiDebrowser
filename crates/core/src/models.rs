@@ -680,6 +680,8 @@ pub struct AppSettings {
     pub auto_start_keep_open: bool,
     pub default_webrtc_policy: WebRtcPolicy,
     pub data_dir: String,
+    #[serde(default)]
+    pub default_agent_profile_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -691,8 +693,97 @@ impl Default for AppSettings {
             auto_start_keep_open: true,
             default_webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
             data_dir: String::new(),
+            default_agent_profile_id: None,
         }
     }
+}
+
+// ============================================================================
+// Profile Credentials (password never exposed to agents / Local API / MCP)
+// ============================================================================
+
+/// Safe metadata summary of a saved profile credential (strictly WITHOUT password).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSummary {
+    pub id: String,
+    pub profile_id: String,
+    pub label: String,
+    pub origin_pattern: String,
+    pub username: String,
+    pub notes: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Internal core credential record including the redacted password.
+///
+/// Intentionally does NOT implement `Serialize` so it can never be accidentally
+/// serialized into MCP, LocalApi, or Tauri responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub label: String,
+    pub origin_pattern: String,
+    pub username: String,
+    pub password: RedactedString,
+    pub notes: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl CredentialRecord {
+    /// Projects this internal record into a password-free [`CredentialSummary`].
+    pub fn to_summary(&self) -> CredentialSummary {
+        CredentialSummary {
+            id: self.id.clone(),
+            profile_id: self.profile_id.clone(),
+            label: self.label.clone(),
+            origin_pattern: self.origin_pattern.clone(),
+            username: self.username.clone(),
+            notes: self.notes.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Input payload for creating a saved credential on a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialCreateInput {
+    pub label: String,
+    pub origin_pattern: String,
+    pub username: String,
+    pub password: RedactedString,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Partial update payload for editing a saved credential.
+/// When `password` is `None` or empty, the existing password is preserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialUpdateInput {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub origin_pattern: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<RedactedString>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Safe outcome of a direct CDP credential autofill operation (strictly WITHOUT password).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialFillResult {
+    pub filled: bool,
+    pub username_filled: bool,
+    pub password_filled: bool,
+    pub submitted: bool,
+    pub origin: String,
+    pub label: String,
 }
 
 #[cfg(test)]
@@ -947,11 +1038,46 @@ mod tests {
             default_webrtc_policy: WebRtcPolicy::DefaultPublicInterfaceOnly,
             data_dir: "/Users/test/Library/Application Support/com.antidebrowser.desktop"
                 .to_string(),
+            default_agent_profile_id: Some("p_abc123def456".to_string()),
         };
 
         let settings_json = serde_json::to_string(&settings).expect("serialize AppSettings");
         let parsed_settings: AppSettings =
             serde_json::from_str(&settings_json).expect("deserialize AppSettings");
         assert_eq!(parsed_settings, settings);
+
+        // CredentialRecord masks password in Debug and projects cleanly to CredentialSummary.
+        let cred = CredentialRecord {
+            id: "c_0123456789ab".to_string(),
+            profile_id: "p_abc123def456".to_string(),
+            label: "Suno".to_string(),
+            origin_pattern: "suno.com".to_string(),
+            username: "user@example.com".to_string(),
+            password: RedactedString::new("super-secret-pw-999"),
+            notes: "Main account".to_string(),
+            created_at: 100,
+            updated_at: 200,
+        };
+        let debug_str = format!("{cred:?}");
+        assert!(!debug_str.contains("super-secret-pw-999"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let summary_json = serde_json::to_string(&cred.to_summary()).expect("serialize summary");
+        assert!(!summary_json.contains("super-secret-pw-999"));
+        assert!(!summary_json.contains("\"password\""));
+        assert!(summary_json.contains("\"origin_pattern\":\"suno.com\""));
+
+        let fill_result = CredentialFillResult {
+            filled: true,
+            username_filled: true,
+            password_filled: true,
+            submitted: false,
+            origin: "https://suno.com".to_string(),
+            label: "Suno".to_string(),
+        };
+        let fill_json = serde_json::to_string(&fill_result).expect("serialize fill result");
+        assert!(fill_json.contains("\"username_filled\":true"));
+        assert!(fill_json.contains("\"password_filled\":true"));
+        assert!(!fill_json.contains("password\""));
     }
 }

@@ -707,6 +707,7 @@ mod tests {
                 auto_start_keep_open: false,
                 default_webrtc_policy: WebRtcPolicy::DefaultPublicInterfaceOnly,
                 data_dir: String::new(),
+                default_agent_profile_id: None,
             },
         )
         .expect("save settings");

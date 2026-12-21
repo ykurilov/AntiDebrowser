@@ -27,6 +27,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 
+use crate::cdp::{fill_credential_via_cdp, CdpError};
 use crate::launcher::{LaunchOptions, Launcher, LauncherError};
 use crate::models::{
     PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState, ProfileRuntimeView,
@@ -342,6 +343,18 @@ struct ApiOpenProfileRequest {
     pub headless: bool,
     #[serde(default)]
     pub sync_geoip: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ApiFillCredentialRequest {
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub username_selector: Option<String>,
+    #[serde(default)]
+    pub password_selector: Option<String>,
+    #[serde(default)]
+    pub submit: bool,
 }
 
 // ============================================================================
@@ -849,24 +862,23 @@ async fn route_request(req: HttpRequest, state: &LocalApiState) -> HttpResponse 
         ("GET", ["v1", "profiles"]) => handle_list_profiles(raw_query, state).await,
         ("POST", ["v1", "profiles"]) => handle_create_profile(&req.body, state).await,
         ("PATCH", ["v1", "profiles", raw_id]) => {
-            let id = percent_decode(raw_id);
-            handle_update_profile(&id, &req.body, state).await
+            handle_update_profile(raw_id, &req.body, state).await
         }
-        ("DELETE", ["v1", "profiles", raw_id]) => {
-            let id = percent_decode(raw_id);
-            handle_delete_profile(&id, state).await
-        }
+        ("DELETE", ["v1", "profiles", raw_id]) => handle_delete_profile(raw_id, state).await,
         ("POST", ["v1", "profiles", raw_id, "open"]) => {
-            let id = percent_decode(raw_id);
-            handle_open_profile(&id, &req.body, state).await
+            handle_open_profile(raw_id, &req.body, state).await
         }
         ("POST", ["v1", "profiles", raw_id, "close"]) => {
-            let id = percent_decode(raw_id);
-            handle_close_profile(&id, &req.body, state).await
+            handle_close_profile(raw_id, &req.body, state).await
         }
         ("GET", ["v1", "profiles", raw_id, "status"]) => {
-            let id = percent_decode(raw_id);
-            handle_profile_status(&id, state).await
+            handle_profile_status(raw_id, state).await
+        }
+        ("GET", ["v1", "profiles", raw_id, "credentials"]) => {
+            handle_list_credentials(raw_id, state).await
+        }
+        ("POST", ["v1", "profiles", raw_id, "credentials", raw_cred_id, "fill"]) => {
+            handle_fill_credential(raw_id, raw_cred_id, &req.body, state).await
         }
         _ => HttpResponse::error(404, "not_found", format!("unknown route: {} {}", req.method, raw_path)),
     }
@@ -878,6 +890,117 @@ fn agent_access_blocked_response() -> HttpResponse {
         "agent_access_blocked",
         "Доступ к этому профилю закрыт для ИИ-агентов",
     )
+}
+
+fn load_default_agent_profile_id(state: &LocalApiState) -> Option<String> {
+    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
+    state
+        .store
+        .get_settings(&data_dir_str)
+        .ok()
+        .and_then(|s| s.default_agent_profile_id)
+}
+
+/// Resolves a profile path segment (`id`, `"default"`, or percent-encoded case-insensitive `name`)
+/// and enforces `block_agent_access` (`403 Forbidden`) as the very first check on any matched profile.
+fn resolve_profile_identifier(state: &LocalApiState, raw: &str) -> Result<Profile, HttpResponse> {
+    let decoded = percent_decode(raw);
+    let identifier = decoded.trim();
+    if identifier.is_empty() {
+        return Err(HttpResponse::error(
+            404,
+            "not_found",
+            "profile identifier must not be empty",
+        ));
+    }
+
+    if identifier == "default" {
+        let Some(default_id) = load_default_agent_profile_id(state) else {
+            return Err(HttpResponse::error(
+                404,
+                "default_profile_not_configured",
+                "default_profile_not_configured",
+            ));
+        };
+        let profile = match state.store.get_profile(&default_id) {
+            Ok(Some(p)) if p.trashed_at == 0 => p,
+            Ok(_) => {
+                return Err(HttpResponse::error(
+                    404,
+                    "default_profile_not_configured",
+                    "default_profile_not_configured",
+                ));
+            }
+            Err(err) => return Err(map_store_error(err)),
+        };
+        if profile.block_agent_access {
+            return Err(agent_access_blocked_response());
+        }
+        return Ok(profile);
+    }
+
+    // 1. Exact profile ID lookup.
+    match state.store.get_profile(identifier) {
+        Ok(Some(profile)) => {
+            if profile.block_agent_access {
+                return Err(agent_access_blocked_response());
+            }
+            return Ok(profile);
+        }
+        Ok(None) => {}
+        Err(err) => return Err(map_store_error(err)),
+    }
+
+    // 2. Exact case-insensitive name match among active (non-trashed) profiles.
+    let needle = identifier.to_lowercase();
+    let profiles = state
+        .store
+        .list_profiles(&ProfileListFilter::default())
+        .map_err(map_store_error)?;
+    let matches: Vec<Profile> = profiles
+        .into_iter()
+        .filter(|p| p.name.to_lowercase() == needle)
+        .collect();
+
+    if matches.is_empty() {
+        return Err(HttpResponse::error(
+            404,
+            "not_found",
+            format!("profile '{identifier}' not found"),
+        ));
+    }
+
+    if matches.len() == 1 {
+        let profile = matches.into_iter().next().unwrap();
+        if profile.block_agent_access {
+            return Err(agent_access_blocked_response());
+        }
+        return Ok(profile);
+    }
+
+    let accessible: Vec<Profile> = matches
+        .into_iter()
+        .filter(|p| !p.block_agent_access)
+        .collect();
+    if accessible.is_empty() {
+        return Err(agent_access_blocked_response());
+    }
+    if accessible.len() == 1 {
+        return Ok(accessible.into_iter().next().unwrap());
+    }
+
+    let ids: Vec<String> = accessible.iter().map(|p| p.id.clone()).collect();
+    Err(HttpResponse::json(
+        409,
+        &json!({
+            "error": format!(
+                "multiple profiles match name '{identifier}': {}",
+                ids.join(", ")
+            ),
+            "code": "ambiguous_profile_name",
+            "profile_ids": ids,
+        }),
+    ))
 }
 
 async fn handle_health(state: &LocalApiState) -> HttpResponse {
@@ -893,6 +1016,7 @@ async fn handle_health(state: &LocalApiState) -> HttpResponse {
                 .is_some_and(|p| p.block_agent_access)
         })
         .count();
+    let default_agent_profile_id = load_default_agent_profile_id(state);
     HttpResponse::json(
         200,
         &json!({
@@ -901,6 +1025,7 @@ async fn handle_health(state: &LocalApiState) -> HttpResponse {
             "pid": state.pid,
             "generation": state.generation,
             "active_profiles": active_profiles,
+            "default_agent_profile_id": default_agent_profile_id,
         }),
     )
 }
@@ -983,7 +1108,14 @@ async fn handle_list_profiles(raw_query: Option<&str>, state: &LocalApiState) ->
         ));
     }
 
-    HttpResponse::json(200, &json!({ "profiles": out }))
+    let default_agent_profile_id = load_default_agent_profile_id(state);
+    HttpResponse::json(
+        200,
+        &json!({
+            "profiles": out,
+            "default_agent_profile_id": default_agent_profile_id,
+        }),
+    )
 }
 
 async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpResponse {
@@ -1031,15 +1163,12 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
     }
 }
 
-async fn handle_update_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
-    match state.store.get_profile(id) {
-        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return HttpResponse::error(404, "not_found", format!("profile '{id}' not found"));
-        }
-        Err(err) => return map_store_error(err),
-    }
+async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+    let resolved = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let id = resolved.id.as_str();
 
     let req: ApiUpdateProfileRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -1094,7 +1223,13 @@ async fn handle_update_profile(id: &str, body: &[u8], state: &LocalApiState) -> 
     }
 }
 
-async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse {
+async fn handle_delete_profile(raw_id: &str, state: &LocalApiState) -> HttpResponse {
+    let resolved = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let id = resolved.id.as_str();
+
     let lock = state.launcher.get_profile_lock(id);
     let _guard = lock.lock().await;
 
@@ -1129,15 +1264,12 @@ async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse 
     }
 }
 
-async fn handle_open_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
-    match state.store.get_profile(id) {
-        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return HttpResponse::error(404, "not_found", format!("profile '{id}' not found"));
-        }
-        Err(err) => return map_store_error(err),
-    }
+async fn handle_open_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+    let resolved = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let id = resolved.id.as_str();
 
     let req: ApiOpenProfileRequest = if body.is_empty() {
         ApiOpenProfileRequest::default()
@@ -1200,7 +1332,7 @@ async fn handle_open_profile(id: &str, body: &[u8], state: &LocalApiState) -> Ht
     )
 }
 
-async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+async fn handle_close_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
     let req: ApiCloseProfileRequest = if body.is_empty() {
         ApiCloseProfileRequest::default()
     } else {
@@ -1210,14 +1342,11 @@ async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> H
         }
     };
 
-    let profile = match state.store.get_profile(id) {
-        Ok(Some(p)) => p,
-        Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
-        Err(err) => return map_store_error(err),
+    let profile = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
-    if profile.block_agent_access {
-        return agent_access_blocked_response();
-    }
+    let id = profile.id.as_str();
 
     match state
         .launcher
@@ -1238,15 +1367,12 @@ async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> H
     }
 }
 
-async fn handle_profile_status(id: &str, state: &LocalApiState) -> HttpResponse {
-    let profile = match state.store.get_profile(id) {
-        Ok(Some(p)) => p,
-        Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
-        Err(err) => return map_store_error(err),
+async fn handle_profile_status(raw_id: &str, state: &LocalApiState) -> HttpResponse {
+    let profile = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
-    if profile.block_agent_access {
-        return agent_access_blocked_response();
-    }
+    let id = profile.id.as_str();
 
     let view = state.launcher.runtime_view(id).await;
     let launch_rec = state.store.get_launch(id).ok().flatten();
@@ -1284,6 +1410,98 @@ async fn handle_profile_status(id: &str, state: &LocalApiState) -> HttpResponse 
             "headless": headless,
         }),
     )
+}
+
+async fn handle_list_credentials(raw_id: &str, state: &LocalApiState) -> HttpResponse {
+    let profile = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match state.store.list_credentials(&profile.id) {
+        Ok(credentials) => HttpResponse::json(
+            200,
+            &json!({
+                "profile_id": profile.id,
+                "credentials": credentials,
+            }),
+        ),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn handle_fill_credential(
+    raw_id: &str,
+    raw_cred_id: &str,
+    body: &[u8],
+    state: &LocalApiState,
+) -> HttpResponse {
+    let profile = match resolve_profile_identifier(state, raw_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let req: ApiFillCredentialRequest = if body.is_empty() {
+        ApiFillCredentialRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
+        }
+    };
+
+    let cred_id = percent_decode(raw_cred_id);
+    let credential = match state.store.get_credential_secret(&cred_id) {
+        Ok(Some(c)) if c.profile_id == profile.id => c,
+        Ok(_) => {
+            return HttpResponse::error(
+                404,
+                "not_found",
+                format!("credential '{cred_id}' not found for profile '{}'", profile.id),
+            );
+        }
+        Err(err) => return map_store_error(err),
+    };
+
+    let debug_port = match state.launcher.runtime_view(&profile.id).await {
+        Some(view) if view.state == ProfileLifecycleState::Running => view.debug_port,
+        _ => None,
+    };
+    let Some(debug_port) = debug_port else {
+        return HttpResponse::error(
+            409,
+            "profile_not_running",
+            format!("profile '{}' is not running", profile.id),
+        );
+    };
+
+    match fill_credential_via_cdp(
+        debug_port,
+        req.target_id.as_deref(),
+        &credential,
+        req.username_selector.as_deref(),
+        req.password_selector.as_deref(),
+        req.submit,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(result) => {
+            let val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+            HttpResponse::json(200, &val)
+        }
+        Err(CdpError::OriginMismatch {
+            actual_url,
+            origin_pattern,
+        }) => HttpResponse::error(
+            403,
+            "origin_mismatch",
+            format!("page URL '{actual_url}' does not match credential pattern '{origin_pattern}'"),
+        ),
+        Err(CdpError::TargetNotFound(msg)) => HttpResponse::error(404, "target_not_found", msg),
+        Err(CdpError::Timeout(msg)) => HttpResponse::error(408, "cdp_timeout", msg),
+        Err(err) => HttpResponse::error(500, "cdp_error", err.to_string()),
+    }
 }
 
 fn map_store_error(err: StoreError) -> HttpResponse {
@@ -1937,6 +2155,270 @@ mod tests {
             !stored_created.block_agent_access,
             "agents must not create blocked profiles via Local API"
         );
+
+        api.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_api_resolves_default_russian_name_conflict_and_credentials() {
+        use crate::models::{CredentialCreateInput, RedactedString};
+
+        let (dir, store, api, client, auth) = start_test_api("resolver-creds").await;
+        let base = format!("http://127.0.0.1:{}", api.port());
+
+        // 1. Before configuring default -> health/profiles report null, /default/status -> 404 default_profile_not_configured.
+        let health0: Value = client
+            .get(format!("{base}/v1/health"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health0["default_agent_profile_id"].is_null());
+
+        let missing_default = client
+            .get(format!("{base}/v1/profiles/default/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_default.status(), 404);
+        let missing_default_json: Value = missing_default.json().await.unwrap();
+        assert_eq!(missing_default_json["code"], "default_profile_not_configured");
+
+        // 2. Create Russian-named profile, set as default, verify /health, /profiles, /default, and percent-encoded Russian name.
+        let ru_profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Профиль для агентов".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let other_profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Other Agent".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let blocked_profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Личный секрет".to_owned(),
+                    block_agent_access: true,
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        store
+            .set_default_agent_profile_id(Some(&ru_profile.id))
+            .unwrap();
+
+        let health1: Value = client
+            .get(format!("{base}/v1/health"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health1["default_agent_profile_id"], ru_profile.id);
+
+        let profiles1: Value = client
+            .get(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(profiles1["default_agent_profile_id"], ru_profile.id);
+
+        // Resolve by "default".
+        let by_default: Value = client
+            .get(format!("{base}/v1/profiles/default/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_default["profile_id"], ru_profile.id);
+        assert_eq!(by_default["name"], "Профиль для агентов");
+
+        // Resolve by percent-encoded Russian name (case-insensitive!).
+        let encoded_ru = "%D0%BF%D1%80%D0%BE%D1%84%D0%B8%D0%BB%D1%8C%20%D0%B4%D0%BB%D1%8F%20%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2";
+        let by_ru_name: Value = client
+            .get(format!("{base}/v1/profiles/{encoded_ru}/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_ru_name["profile_id"], ru_profile.id);
+
+        // Blocked profile resolved by Russian name -> 403 agent_access_blocked.
+        let encoded_blocked = "%D0%9B%D0%B8%D1%87%D0%BD%D1%8B%D0%B9%20%D1%81%D0%B5%D0%BA%D1%80%D0%B5%D1%82";
+        let blocked_by_name = client
+            .get(format!("{base}/v1/profiles/{encoded_blocked}/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_by_name.status(), 403);
+        let blocked_json: Value = blocked_by_name.json().await.unwrap();
+        assert_eq!(blocked_json["code"], "agent_access_blocked");
+
+        // 3. Duplicate profile names -> 409 Conflict with list of IDs.
+        let dup1 = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Duplicate Name".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let dup2 = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "duplicate name".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let conflict_resp = client
+            .get(format!("{base}/v1/profiles/Duplicate%20Name/status"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), 409);
+        let conflict_json: Value = conflict_resp.json().await.unwrap();
+        assert_eq!(conflict_json["code"], "ambiguous_profile_name");
+        let ids: Vec<&str> = conflict_json["profile_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&dup1.id.as_str()));
+        assert!(ids.contains(&dup2.id.as_str()));
+
+        // 4. Credentials endpoints: GET never leaks password, POST /fill enforces access/ownership/running.
+        let cred = store
+            .create_credential(
+                &ru_profile.id,
+                CredentialCreateInput {
+                    label: "Suno".to_owned(),
+                    origin_pattern: "suno.com".to_owned(),
+                    username: "me@suno.com".to_owned(),
+                    password: RedactedString::new("TOP_SECRET_CRED_PASS_42"),
+                    notes: "Main".to_owned(),
+                },
+            )
+            .unwrap();
+        let blocked_cred = store
+            .create_credential(
+                &blocked_profile.id,
+                CredentialCreateInput {
+                    label: "Bank".to_owned(),
+                    origin_pattern: "bank.example.com".to_owned(),
+                    username: "owner".to_owned(),
+                    password: RedactedString::new("BANK_PASS_99"),
+                    notes: String::new(),
+                },
+            )
+            .unwrap();
+
+        // GET /v1/profiles/default/credentials returns summary WITHOUT password.
+        let creds_resp = client
+            .get(format!("{base}/v1/profiles/default/credentials"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(creds_resp.status(), 200);
+        let creds_text = creds_resp.text().await.unwrap();
+        assert!(!creds_text.contains("TOP_SECRET_CRED_PASS_42"));
+        assert!(!creds_text.contains("\"password\""));
+        let creds_json: Value = serde_json::from_str(&creds_text).unwrap();
+        assert_eq!(creds_json["profile_id"], ru_profile.id);
+        assert_eq!(creds_json["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(creds_json["credentials"][0]["id"], cred.id);
+
+        // GET credentials for blocked profile -> 403.
+        let blocked_creds = client
+            .get(format!("{base}/v1/profiles/{}/credentials", blocked_profile.id))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_creds.status(), 403);
+
+        // POST /fill on blocked profile -> 403 agent_access_blocked.
+        let fill_blocked = client
+            .post(format!(
+                "{base}/v1/profiles/{}/credentials/{}/fill",
+                blocked_profile.id, blocked_cred.id
+            ))
+            .header("Authorization", &auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fill_blocked.status(), 403);
+        let fill_blocked_json: Value = fill_blocked.json().await.unwrap();
+        assert_eq!(fill_blocked_json["code"], "agent_access_blocked");
+
+        // POST /fill with credential belonging to a DIFFERENT profile -> 404.
+        let fill_wrong_owner = client
+            .post(format!(
+                "{base}/v1/profiles/{}/credentials/{}/fill",
+                other_profile.id, cred.id
+            ))
+            .header("Authorization", &auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fill_wrong_owner.status(), 404);
+
+        // POST /fill on stopped profile -> 409 profile_not_running.
+        let fill_stopped = client
+            .post(format!(
+                "{base}/v1/profiles/default/credentials/{}/fill",
+                cred.id
+            ))
+            .header("Authorization", &auth)
+            .json(&json!({ "submit": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fill_stopped.status(), 409);
+        let fill_stopped_json: Value = fill_stopped.json().await.unwrap();
+        assert_eq!(fill_stopped_json["code"], "profile_not_running");
 
         api.shutdown().await;
         let _ = fs::remove_dir_all(&dir);

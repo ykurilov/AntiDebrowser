@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{ObservedFingerprint, UaChBrand};
+use crate::credentials::origin_matches_pattern;
+use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
 const PROBE_URL: &str = "https://fingerprint.antidebrowser.invalid/?probe=1";
@@ -44,6 +45,13 @@ pub enum CdpError {
     InvalidResponse(String),
     #[error("CDP JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("origin mismatch: page URL '{actual_url}' does not match credential pattern '{origin_pattern}'")]
+    OriginMismatch {
+        actual_url: String,
+        origin_pattern: String,
+    },
+    #[error("CDP target not found: {0}")]
+    TargetNotFound(String),
 }
 
 /// Subset of Chromium `/json/version` metadata needed for CDP connection.
@@ -779,6 +787,456 @@ pub async fn get_browser_histogram_sum(
     Ok(None)
 }
 
+/// Safely fills a saved [`CredentialRecord`] directly into a running Chromium tab over CDP
+/// without ever exposing the password to external callers, MCP responses, globals, or console logs.
+///
+/// Security guarantees:
+/// - Verifies `origin_matches_pattern` against BOTH `Target.getTargets` metadata and live
+///   `window.location.href` inside the attached target BEFORE transmitting a single byte of password.
+/// - Never calls `Runtime.enable` on user tabs.
+/// - Always detaches (`Target.detachFromTarget`) before returning, even on error or timeout.
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_credential_via_cdp(
+    debug_port: u16,
+    target_id: Option<&str>,
+    credential: &CredentialRecord,
+    username_selector: Option<&str>,
+    password_selector: Option<&str>,
+    submit: bool,
+    timeout: Duration,
+) -> Result<CredentialFillResult, CdpError> {
+    let deadline = Instant::now() + timeout;
+    let version = fetch_cdp_version(debug_port, timeout.min(Duration::from_secs(3))).await?;
+    let rem = remaining_or_timeout(deadline, "connect browser WS")?;
+    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, rem).await?;
+
+    let rem = remaining_or_timeout(deadline, "Target.getTargets")?;
+    let targets_val = conn
+        .send_command("Target.getTargets", json!({}), None, rem)
+        .await?;
+
+    let (resolved_target_id, target_url_hint) =
+        pick_credential_page_target(&targets_val, target_id)?;
+
+    if !target_url_hint.is_empty()
+        && !origin_matches_pattern(&target_url_hint, &credential.origin_pattern)
+    {
+        return Err(CdpError::OriginMismatch {
+            actual_url: target_url_hint,
+            origin_pattern: credential.origin_pattern.clone(),
+        });
+    }
+
+    let rem = remaining_or_timeout(deadline, "Target.attachToTarget")?;
+    let attached = conn
+        .send_command(
+            "Target.attachToTarget",
+            json!({ "targetId": resolved_target_id, "flatten": true }),
+            None,
+            rem,
+        )
+        .await?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CdpError::InvalidResponse("Target.attachToTarget missing sessionId".to_owned())
+        })?
+        .to_owned();
+
+    let fill_result = fill_credential_in_session(
+        &mut conn,
+        &session_id,
+        credential,
+        username_selector,
+        password_selector,
+        submit,
+        deadline,
+    )
+    .await;
+
+    // Guaranteed detach from user target in every outcome.
+    let _ = conn
+        .send_command(
+            "Target.detachFromTarget",
+            json!({ "sessionId": session_id }),
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+
+    fill_result
+}
+
+async fn fill_credential_in_session(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    credential: &CredentialRecord,
+    username_selector: Option<&str>,
+    password_selector: Option<&str>,
+    submit: bool,
+    deadline: Instant,
+) -> Result<CredentialFillResult, CdpError> {
+    // 1. Live URL verification inside the page BEFORE sending any credential bytes.
+    let rem = remaining_or_timeout(deadline, "Runtime.evaluate location.href")?;
+    let href_eval = conn
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": "String(window.location.href || '')",
+                "returnByValue": true
+            }),
+            Some(session_id),
+            rem,
+        )
+        .await?;
+
+    if let Some(exc) = href_eval.get("exceptionDetails") {
+        return Err(CdpError::Protocol {
+            method: "Runtime.evaluate".to_owned(),
+            message: exc.to_string(),
+        });
+    }
+
+    let actual_url = href_eval
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    if !origin_matches_pattern(&actual_url, &credential.origin_pattern) {
+        return Err(CdpError::OriginMismatch {
+            actual_url,
+            origin_pattern: credential.origin_pattern.clone(),
+        });
+    }
+
+    let origin = url::Url::parse(&actual_url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|s| !s.is_empty() && s != "null")
+        .unwrap_or_else(|| actual_url.clone());
+
+    // 2. Fill fields inside a strictly isolated IIFE (no globals, no console, no secret echo).
+    let expression =
+        build_credential_fill_js(credential, username_selector, password_selector, submit)?;
+    let rem = remaining_or_timeout(deadline, "Runtime.evaluate credential fill")?;
+    let fill_eval = conn
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true
+            }),
+            Some(session_id),
+            rem,
+        )
+        .await?;
+
+    if let Some(exc) = fill_eval.get("exceptionDetails") {
+        let desc = exc
+            .pointer("/exception/description")
+            .or_else(|| exc.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("credential fill script threw an exception");
+        return Err(CdpError::Protocol {
+            method: "Runtime.evaluate".to_owned(),
+            message: desc.to_owned(),
+        });
+    }
+
+    let val = fill_eval
+        .pointer("/result/value")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CdpError::InvalidResponse("credential fill did not return a JSON object".to_owned())
+        })?;
+
+    if let Some(err_msg) = val.get("error").and_then(Value::as_str) {
+        return Err(CdpError::Protocol {
+            method: "Runtime.evaluate".to_owned(),
+            message: err_msg.to_owned(),
+        });
+    }
+
+    let username_filled = val
+        .get("usernameFilled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let password_filled = val
+        .get("passwordFilled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut submitted = val
+        .get("submitted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let needs_enter_key = val
+        .get("needsEnterKey")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let filled = username_filled || password_filled;
+
+    // 3. Fallback Enter key dispatch when submit was requested and no visible submit button existed.
+    if submit && filled && !submitted && needs_enter_key {
+        let rem = remaining_or_timeout(deadline, "Input.dispatchKeyEvent keyDown")?;
+        conn.send_command(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+                "text": "\r"
+            }),
+            Some(session_id),
+            rem,
+        )
+        .await?;
+
+        let rem = remaining_or_timeout(deadline, "Input.dispatchKeyEvent keyUp")?;
+        conn.send_command(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13
+            }),
+            Some(session_id),
+            rem,
+        )
+        .await?;
+        submitted = true;
+    }
+
+    Ok(CredentialFillResult {
+        filled,
+        username_filled,
+        password_filled,
+        submitted,
+        origin,
+        label: credential.label.clone(),
+    })
+}
+
+fn pick_credential_page_target(
+    targets_result: &Value,
+    requested_target_id: Option<&str>,
+) -> Result<(String, String), CdpError> {
+    let infos = targets_result
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CdpError::InvalidResponse("Target.getTargets missing targetInfos".to_owned()))?;
+
+    let target = match requested_target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req_id) => infos
+            .iter()
+            .find(|t| {
+                t.get("type").and_then(Value::as_str) == Some("page")
+                    && t.get("targetId").and_then(Value::as_str) == Some(req_id)
+            })
+            .ok_or_else(|| CdpError::TargetNotFound(format!("page target '{req_id}' not found")))?,
+        None => infos
+            .iter()
+            .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+            .ok_or_else(|| CdpError::TargetNotFound("no open page target found".to_owned()))?,
+    };
+
+    let target_id = target
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::InvalidResponse("target info missing targetId".to_owned()))?
+        .to_owned();
+    let url = target
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    Ok((target_id, url))
+}
+
+fn js_json_literal<T: Serialize + ?Sized>(value: &T) -> Result<String, CdpError> {
+    let raw = serde_json::to_string(value)?;
+    Ok(raw.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029"))
+}
+
+fn build_credential_fill_js(
+    credential: &CredentialRecord,
+    username_selector: Option<&str>,
+    password_selector: Option<&str>,
+    submit: bool,
+) -> Result<String, CdpError> {
+    let u_lit = js_json_literal(&credential.username)?;
+    let p_lit = js_json_literal(credential.password.expose())?;
+    let u_sel_lit = js_json_literal(&username_selector.map(str::trim).filter(|s| !s.is_empty()))?;
+    let p_sel_lit = js_json_literal(&password_selector.map(str::trim).filter(|s| !s.is_empty()))?;
+    let submit_lit = if submit { "true" } else { "false" };
+
+    Ok(format!(
+        r#"((u, p, uSel, pSel, doSubmit) => {{
+  try {{
+    const collectRoots = () => {{
+      const roots = [document];
+      const visited = new Set([document]);
+      const walk = (root) => {{
+        let nodes;
+        try {{ nodes = root.querySelectorAll('*'); }} catch (_) {{ return; }}
+        for (const el of nodes) {{
+          if (el.shadowRoot && !visited.has(el.shadowRoot)) {{
+            visited.add(el.shadowRoot);
+            roots.push(el.shadowRoot);
+            walk(el.shadowRoot);
+          }}
+        }}
+      }};
+      walk(document);
+      return roots;
+    }};
+
+    const isVisible = (el) => {{
+      if (!el || el.disabled) return false;
+      if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden') return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {{
+        return false;
+      }}
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }};
+
+    const queryAllDeep = (roots, selector) => {{
+      const out = [];
+      for (const root of roots) {{
+        try {{
+          for (const el of root.querySelectorAll(selector)) out.push(el);
+        }} catch (_) {{}}
+      }}
+      return out;
+    }};
+
+    const pickBySelector = (roots, selector) => {{
+      const matches = queryAllDeep(roots, selector);
+      return matches.find((el) => isVisible(el)) || matches[0] || null;
+    }};
+
+    const roots = collectRoots();
+
+    let pwEl = null;
+    if (pSel) {{
+      pwEl = pickBySelector(roots, pSel);
+    }} else {{
+      const pwCandidates = queryAllDeep(roots, 'input[type="password"]');
+      pwEl = pwCandidates.find((el) => isVisible(el)) || null;
+    }}
+
+    const isUsableUsernameInput = (el) => {{
+      if (!el || el === pwEl || !isVisible(el)) return false;
+      const t = String(el.type || 'text').toLowerCase();
+      if (['password', 'hidden', 'checkbox', 'radio', 'submit', 'button', 'file', 'reset', 'image'].includes(t)) {{
+        return false;
+      }}
+      return true;
+    }};
+
+    const pickUsernameInScope = (scopeRoots, anchorPw) => {{
+      const prioritySelectors = [
+        'input[autocomplete="username"], input[autocomplete="email"]',
+        'input[type="email"]',
+        'input[name*="email" i], input[name*="user" i], input[name*="login" i], input[id*="email" i], input[id*="user" i], input[id*="login" i]',
+        'input[type="text"], input:not([type])'
+      ];
+      for (const sel of prioritySelectors) {{
+        const candidates = queryAllDeep(scopeRoots, sel).filter(isUsableUsernameInput);
+        if (candidates.length === 0) continue;
+        if (anchorPw) {{
+          const before = candidates.filter((c) => {{
+            try {{
+              return Boolean(c.compareDocumentPosition(anchorPw) & Node.DOCUMENT_POSITION_FOLLOWING);
+            }} catch (_) {{
+              return false;
+            }}
+          }});
+          if (before.length > 0) return before[before.length - 1];
+        }}
+        return candidates[0];
+      }}
+      return null;
+    }};
+
+    let userEl = null;
+    if (uSel) {{
+      userEl = pickBySelector(roots, uSel);
+    }} else {{
+      const pwForm = pwEl && (pwEl.form || (typeof pwEl.closest === 'function' ? pwEl.closest('form') : null));
+      if (pwForm) {{
+        userEl = pickUsernameInScope([pwForm], pwEl);
+      }}
+      if (!userEl) {{
+        userEl = pickUsernameInScope(roots, pwEl);
+      }}
+    }}
+
+    const setNativeValue = (el, val) => {{
+      try {{ el.focus(); }} catch (_) {{}}
+      const proto = el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') {{
+        desc.set.call(el, val);
+      }} else {{
+        el.value = val;
+      }}
+      el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
+    }};
+
+    let usernameFilled = false;
+    let passwordFilled = false;
+
+    if (userEl) {{
+      setNativeValue(userEl, u);
+      usernameFilled = true;
+    }}
+    if (pwEl) {{
+      setNativeValue(pwEl, p);
+      passwordFilled = true;
+    }}
+
+    let submitted = false;
+    let needsEnterKey = false;
+    if (doSubmit && (usernameFilled || passwordFilled)) {{
+      const form = (pwEl && (pwEl.form || (typeof pwEl.closest === 'function' ? pwEl.closest('form') : null)))
+        || (userEl && (userEl.form || (typeof userEl.closest === 'function' ? userEl.closest('form') : null)));
+      let btn = null;
+      if (form) {{
+        const btns = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])'));
+        btn = btns.find((b) => !b.disabled && isVisible(b)) || null;
+      }}
+      if (btn) {{
+        btn.click();
+        submitted = true;
+      }} else {{
+        const focusTarget = pwEl || userEl;
+        if (focusTarget) {{
+          try {{ focusTarget.focus(); }} catch (_) {{}}
+        }}
+        needsEnterKey = true;
+      }}
+    }}
+
+    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey }};
+  }} catch (e) {{
+    return {{ error: String(e && e.message ? e.message : e) }};
+  }}
+}})({u_lit}, {p_lit}, {u_sel_lit}, {p_sel_lit}, {submit_lit})"#
+    ))
+}
+
 // ============================================================================
 // Internal WebSocket Connection & Parsing Helpers
 // ============================================================================
@@ -1310,5 +1768,192 @@ mod tests {
         assert!(window_fit_should_stop(&timeout, WINDOW_FIT_MAX_CONSECUTIVE_ERRORS));
         let closed = CdpError::WebSocket("CDP WebSocket closed".to_owned());
         assert!(window_fit_should_stop(&closed, 1));
+    }
+
+    async fn spawn_mock_cdp_server(
+        target_url: &'static str,
+        live_href: &'static str,
+        fill_response: Value,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let http_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let ws_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        // HTTP /json/version endpoint
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "Browser": "Chrome/136.0.0.0",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // WebSocket mock CDP handler
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            if let Ok((stream, _)) = ws_listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else {
+                            continue;
+                        };
+                        recorded.push(text.to_string());
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "Target.getTargets" => json!({
+                                "targetInfos": [
+                                    { "targetId": "page-1", "type": "page", "url": target_url }
+                                ]
+                            }),
+                            "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                            "Runtime.evaluate" => {
+                                let expr = req
+                                    .pointer("/params/expression")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if expr.contains("window.location.href") {
+                                    json!({ "result": { "value": live_href } })
+                                } else {
+                                    json!({ "result": { "value": fill_response } })
+                                }
+                            }
+                            "Input.dispatchKeyEvent" => json!({}),
+                            "Target.detachFromTarget" => {
+                                let reply = json!({ "id": id, "result": {} }).to_string();
+                                let _ = ws.send(Message::Text(reply.into())).await;
+                                break;
+                            }
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": id, "result": result }).to_string();
+                        let _ = ws.send(Message::Text(reply.into())).await;
+                    }
+                }
+            }
+            let _ = tx.send(recorded);
+        });
+
+        (http_port, rx)
+    }
+
+    fn sample_credential() -> CredentialRecord {
+        CredentialRecord {
+            id: "c_0123456789ab".to_owned(),
+            profile_id: "p_0123456789ab".to_owned(),
+            label: "Suno".to_owned(),
+            origin_pattern: "suno.com".to_owned(),
+            username: "artist@example.com".to_owned(),
+            password: crate::models::RedactedString::new("ULTRA_SECRET_PW_9876"),
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_credential_via_cdp_aborts_on_live_origin_mismatch_without_sending_password() {
+        // Target.getTargets claims suno.com, but live window.location.href redirected to evil-suno.com!
+        let (port, rx) = spawn_mock_cdp_server(
+            "https://suno.com/login",
+            "https://evil-suno.com/phish",
+            json!({}),
+        )
+        .await;
+        let cred = sample_credential();
+
+        let err = fill_credential_via_cdp(
+            port,
+            Some("page-1"),
+            &cred,
+            None,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, CdpError::OriginMismatch { .. }));
+
+        let sent_messages = rx.await.unwrap();
+        for msg in &sent_messages {
+            assert!(
+                !msg.contains("ULTRA_SECRET_PW_9876"),
+                "password must NEVER be transmitted over CDP when origin does not match"
+            );
+        }
+        assert!(
+            sent_messages
+                .iter()
+                .any(|m| m.contains("\"Target.detachFromTarget\"")),
+            "session must always be detached even on origin mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_credential_via_cdp_fills_submits_with_enter_fallback_and_detaches() {
+        let (port, rx) = spawn_mock_cdp_server(
+            "https://app.suno.com/login",
+            "https://app.suno.com/login",
+            json!({
+                "usernameFilled": true,
+                "passwordFilled": true,
+                "submitted": false,
+                "needsEnterKey": true
+            }),
+        )
+        .await;
+        let cred = sample_credential();
+
+        let res = fill_credential_via_cdp(
+            port,
+            None,
+            &cred,
+            None,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("fill credential");
+
+        assert!(res.filled);
+        assert!(res.username_filled);
+        assert!(res.password_filled);
+        assert!(res.submitted);
+        assert_eq!(res.origin, "https://app.suno.com");
+        assert_eq!(res.label, "Suno");
+
+        let json_out = serde_json::to_string(&res).unwrap();
+        assert!(!json_out.contains("ULTRA_SECRET_PW_9876"));
+
+        let sent_messages = rx.await.unwrap();
+        assert!(sent_messages
+            .iter()
+            .any(|m| m.contains("\"Input.dispatchKeyEvent\"")));
+        assert!(sent_messages
+            .iter()
+            .any(|m| m.contains("\"Target.detachFromTarget\"")));
+        assert!(!sent_messages
+            .iter()
+            .any(|m| m.contains("\"Runtime.enable\"")));
     }
 }

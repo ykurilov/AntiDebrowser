@@ -8,14 +8,18 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
+use crate::credentials::validate_origin_pattern;
 use crate::fingerprint::{
     fnv1a_32, generate_fingerprint, geolocation_for_timezone, regenerate_fingerprint_with_seed,
 };
 use crate::models::{
-    AppSettings, CloneMode, CloseCleanupPolicy, ExtensionRecord, FingerprintConfig,
+    AppSettings, CloneMode, CloseCleanupPolicy, CredentialCreateInput, CredentialRecord,
+    CredentialSummary, CredentialUpdateInput, ExtensionRecord, FingerprintConfig,
     FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, Profile,
-    ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, WebRtcPolicy,
+    ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, RedactedString,
+    WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
@@ -23,6 +27,7 @@ use crate::profile_id::{
 use crate::proxy::proxy_identity_key;
 
 const SETTINGS_KEY_APP: &str = "app_settings";
+const SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID: &str = "default_agent_profile_id";
 
 /// Lock and rebuildable cache files/directories excluded when cloning a profile with session data.
 pub const CLONE_EXCLUDED_NAMES: &[&str] = &[
@@ -206,7 +211,21 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_credentials (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                origin_pattern TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_profile_credentials_profile_id
+                ON profile_credentials(profile_id);",
         )?;
         let (has_close_cleanup_col, has_block_agent_access_col) = {
             let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
@@ -452,7 +471,7 @@ impl Store {
         id: &str,
         patch: ProfileUpdateInput,
     ) -> Result<Profile, StoreError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let mut profile = fetch_profile_by_id(&conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))?;
 
@@ -593,7 +612,8 @@ impl Store {
         let fp_observed_json = profile.fp_observed.as_ref().map(serde_json::to_string).transpose()?;
         let fp_verdict_json = profile.fp_verdict.as_ref().map(serde_json::to_string).transpose()?;
 
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE profiles SET
                 custom_no = ?2,
                 name = ?3,
@@ -654,6 +674,10 @@ impl Store {
                 bool_to_int(profile.block_agent_access),
             ],
         )?;
+        if profile.block_agent_access {
+            clear_default_agent_profile_if_matches(&tx, &profile.id)?;
+        }
+        tx.commit()?;
 
         Ok(profile)
     }
@@ -661,15 +685,18 @@ impl Store {
     /// Soft-deletes a profile into trash (`trashed_at = now_ms`, `keep_open = false`)
     /// without touching its `user_data_dir` on disk.
     pub fn trash_profile(&self, id: &str) -> Result<Profile, StoreError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         if fetch_profile_by_id(&conn, id)?.is_none() {
             return Err(StoreError::NotFound(format!("profile '{id}'")));
         }
         let now = now_ms();
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE profiles SET trashed_at = ?2, keep_open = 0, updated_at = ?2 WHERE id = ?1",
             params![id, now],
         )?;
+        clear_default_agent_profile_if_matches(&tx, id)?;
+        tx.commit()?;
         fetch_profile_by_id(&conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
@@ -725,6 +752,7 @@ impl Store {
         // 2. Delete database rows; on failure put the directory back.
         let delete_rows = (|| -> Result<(), StoreError> {
             let tx = conn.transaction()?;
+            clear_default_agent_profile_if_matches(&tx, id)?;
             tx.execute("DELETE FROM launches WHERE profile_id = ?1", params![id])?;
             tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
             tx.commit()?;
@@ -1340,6 +1368,189 @@ impl Store {
     }
 
     // ========================================================================
+    // Profile Credentials
+    // ========================================================================
+
+    /// Lists password-free [`CredentialSummary`] entries for `profile_id`.
+    pub fn list_credentials(&self, profile_id: &str) -> Result<Vec<CredentialSummary>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, label, origin_pattern, username, notes, created_at, updated_at
+             FROM profile_credentials
+             WHERE profile_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], row_to_credential_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a full internal [`CredentialRecord`] (including its redacted password) by ID.
+    ///
+    /// Intended strictly for trusted in-process autofill inside the Rust application.
+    pub fn get_credential_secret(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<CredentialRecord>, StoreError> {
+        let conn = self.lock()?;
+        fetch_credential_secret(&conn, credential_id)
+    }
+
+    /// Creates a saved credential on `profile_id` with a generated `c_<12_hex>` ID.
+    pub fn create_credential(
+        &self,
+        profile_id: &str,
+        input: CredentialCreateInput,
+    ) -> Result<CredentialSummary, StoreError> {
+        let label = input.label.trim().to_owned();
+        if label.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential label must not be empty".to_owned(),
+            ));
+        }
+        let origin_pattern = input.origin_pattern.trim().to_owned();
+        if origin_pattern.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential origin_pattern must not be empty".to_owned(),
+            ));
+        }
+        validate_origin_pattern(&origin_pattern).map_err(StoreError::InvalidInput)?;
+
+        let username = input.username.trim().to_owned();
+        if username.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential username must not be empty".to_owned(),
+            ));
+        }
+        if input.password.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential password must not be empty".to_owned(),
+            ));
+        }
+
+        let conn = self.lock()?;
+        let profile = fetch_profile_by_id(&conn, profile_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("profile '{profile_id}'")))?;
+        if profile.trashed_at > 0 {
+            return Err(StoreError::ProfileTrashed(profile_id.to_owned()));
+        }
+
+        let id = generate_credential_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO profile_credentials (
+                id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                &id,
+                profile_id,
+                &label,
+                &origin_pattern,
+                &username,
+                input.password.expose(),
+                &input.notes,
+                now,
+            ],
+        )?;
+
+        Ok(CredentialSummary {
+            id,
+            profile_id: profile_id.to_owned(),
+            label,
+            origin_pattern,
+            username,
+            notes: input.notes,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Updates a saved credential. When `input.password` is `None` or empty, the existing
+    /// password is preserved unchanged.
+    pub fn update_credential(
+        &self,
+        credential_id: &str,
+        input: CredentialUpdateInput,
+    ) -> Result<CredentialSummary, StoreError> {
+        let conn = self.lock()?;
+        let mut existing = fetch_credential_secret(&conn, credential_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("credential '{credential_id}'")))?;
+
+        if let Some(label) = input.label {
+            let trimmed = label.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "credential label must not be empty".to_owned(),
+                ));
+            }
+            existing.label = trimmed;
+        }
+        if let Some(origin_pattern) = input.origin_pattern {
+            let trimmed = origin_pattern.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "credential origin_pattern must not be empty".to_owned(),
+                ));
+            }
+            validate_origin_pattern(&trimmed).map_err(StoreError::InvalidInput)?;
+            existing.origin_pattern = trimmed;
+        }
+        if let Some(username) = input.username {
+            let trimmed = username.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "credential username must not be empty".to_owned(),
+                ));
+            }
+            existing.username = trimmed;
+        }
+        if let Some(password) = input.password {
+            if !password.is_empty() {
+                existing.password = password;
+            }
+        }
+        if let Some(notes) = input.notes {
+            existing.notes = notes;
+        }
+
+        existing.updated_at = now_ms();
+        conn.execute(
+            "UPDATE profile_credentials SET
+                label = ?2,
+                origin_pattern = ?3,
+                username = ?4,
+                password = ?5,
+                notes = ?6,
+                updated_at = ?7
+             WHERE id = ?1",
+            params![
+                &existing.id,
+                &existing.label,
+                &existing.origin_pattern,
+                &existing.username,
+                existing.password.expose(),
+                &existing.notes,
+                existing.updated_at,
+            ],
+        )?;
+
+        Ok(existing.to_summary())
+    }
+
+    /// Deletes a saved credential by ID, returning `true` if a row was removed.
+    pub fn delete_credential(&self, credential_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM profile_credentials WHERE id = ?1",
+            params![credential_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    // ========================================================================
     // Settings
     // ========================================================================
 
@@ -1354,30 +1565,68 @@ impl Store {
             )
             .optional()?;
 
-        match raw {
-            Some(json) => {
-                let mut settings: AppSettings = serde_json::from_str(&json)?;
-                if settings.data_dir.trim().is_empty() {
-                    settings.data_dir = default_data_dir.to_owned();
-                }
-                Ok(settings)
-            }
-            None => Ok(AppSettings {
-                data_dir: default_data_dir.to_owned(),
-                ..AppSettings::default()
-            }),
+        let mut settings = match raw {
+            Some(json) => serde_json::from_str::<AppSettings>(&json)?,
+            None => AppSettings::default(),
+        };
+
+        if let Some(explicit_default) = read_default_agent_profile_key(&conn)? {
+            settings.default_agent_profile_id = explicit_default;
+        } else {
+            settings.default_agent_profile_id = clean_opt_string(settings.default_agent_profile_id);
         }
+
+        if settings.data_dir.trim().is_empty() {
+            settings.data_dir = default_data_dir.to_owned();
+        }
+        Ok(settings)
     }
 
-    /// Persists global [`AppSettings`].
+    /// Persists global [`AppSettings`], validating `default_agent_profile_id` when set.
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        let json = serde_json::to_string(settings)?;
-        conn.execute(
+        self.update_settings(settings)
+    }
+
+    /// Validates and persists global [`AppSettings`], syncing `"default_agent_profile_id"` in `settings`.
+    pub fn update_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        let normalized_default = clean_opt_string(settings.default_agent_profile_id.clone());
+        let mut conn = self.lock()?;
+
+        if let Some(ref profile_id) = normalized_default {
+            validate_default_agent_profile(&conn, profile_id)?;
+        }
+
+        let mut normalized = settings.clone();
+        normalized.default_agent_profile_id = normalized_default.clone();
+        let json = serde_json::to_string(&normalized)?;
+
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![SETTINGS_KEY_APP, &json],
         )?;
+        write_default_agent_profile_key(&tx, normalized_default.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets or clears `default_agent_profile_id` directly, validating the target profile when set.
+    pub fn set_default_agent_profile_id(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let normalized = clean_opt_string(profile_id.map(ToOwned::to_owned));
+        let mut conn = self.lock()?;
+
+        if let Some(ref id) = normalized {
+            validate_default_agent_profile(&conn, id)?;
+        }
+
+        let tx = conn.transaction()?;
+        write_default_agent_profile_key(&tx, normalized.as_deref())?;
+        sync_app_settings_default_profile_id(&tx, normalized)?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1477,6 +1726,169 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         updated_at,
         last_open_at,
     })
+}
+
+fn row_to_credential_summary(row: &Row<'_>) -> rusqlite::Result<CredentialSummary> {
+    Ok(CredentialSummary {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        label: row.get(2)?,
+        origin_pattern: row.get(3)?,
+        username: row.get(4)?,
+        notes: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn fetch_credential_secret(
+    conn: &Connection,
+    credential_id: &str,
+) -> Result<Option<CredentialRecord>, StoreError> {
+    conn.query_row(
+        "SELECT id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at
+         FROM profile_credentials
+         WHERE id = ?1",
+        params![credential_id],
+        |row| {
+            let pw: String = row.get(5)?;
+            Ok(CredentialRecord {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                label: row.get(2)?,
+                origin_pattern: row.get(3)?,
+                username: row.get(4)?,
+                password: RedactedString::new(pw),
+                notes: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::Sqlite)
+}
+
+fn generate_credential_id() -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    format!("c_{}", &hex[..12])
+}
+
+fn validate_default_agent_profile(conn: &Connection, profile_id: &str) -> Result<(), StoreError> {
+    let profile = fetch_profile_by_id(conn, profile_id)?.ok_or_else(|| {
+        StoreError::InvalidInput(format!("default agent profile '{profile_id}' does not exist"))
+    })?;
+    if profile.trashed_at > 0 {
+        return Err(StoreError::InvalidInput(format!(
+            "default agent profile '{profile_id}' is in trash"
+        )));
+    }
+    if profile.block_agent_access {
+        return Err(StoreError::InvalidInput(format!(
+            "default agent profile '{profile_id}' has agent access blocked"
+        )));
+    }
+    Ok(())
+}
+
+fn read_default_agent_profile_key(conn: &Connection) -> Result<Option<Option<String>>, StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match raw {
+        Some(json) => {
+            let parsed: Option<String> = serde_json::from_str(&json)?;
+            Ok(Some(clean_opt_string(parsed)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn write_default_agent_profile_key(
+    conn: &Connection,
+    profile_id: Option<&str>,
+) -> Result<(), StoreError> {
+    match profile_id {
+        Some(id) => {
+            let json = serde_json::to_string(id)?;
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID, &json],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_app_settings_default_profile_id(
+    conn: &Connection,
+    default_agent_profile_id: Option<String>,
+) -> Result<(), StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_APP],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(json) = raw {
+        let mut settings: AppSettings = serde_json::from_str(&json)?;
+        if settings.default_agent_profile_id != default_agent_profile_id {
+            settings.default_agent_profile_id = default_agent_profile_id;
+            let updated_json = serde_json::to_string(&settings)?;
+            conn.execute(
+                "UPDATE settings SET value_json = ?2 WHERE key = ?1",
+                params![SETTINGS_KEY_APP, &updated_json],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_default_agent_profile_if_matches(
+    conn: &Connection,
+    profile_id: &str,
+) -> Result<(), StoreError> {
+    let key_matches = matches!(
+        read_default_agent_profile_key(conn)?,
+        Some(Some(ref current)) if current == profile_id
+    );
+    if key_matches {
+        write_default_agent_profile_key(conn, None)?;
+    }
+
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_APP],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = raw {
+        let mut settings: AppSettings = serde_json::from_str(&json)?;
+        if settings.default_agent_profile_id.as_deref() == Some(profile_id) {
+            settings.default_agent_profile_id = None;
+            let updated_json = serde_json::to_string(&settings)?;
+            conn.execute(
+                "UPDATE settings SET value_json = ?2 WHERE key = ?1",
+                params![SETTINGS_KEY_APP, &updated_json],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn row_to_group(row: &Row<'_>) -> rusqlite::Result<GroupRecord> {
@@ -2151,6 +2563,7 @@ mod tests {
             auto_start_keep_open: false,
             default_webrtc_policy: WebRtcPolicy::DefaultPublicInterfaceOnly,
             data_dir: "/Users/test/CustomData".to_owned(),
+            default_agent_profile_id: None,
         };
         store.save_settings(&updated_settings).unwrap();
         assert_eq!(
@@ -2915,5 +3328,316 @@ mod tests {
             .unwrap();
         assert!(cloned.block_agent_access);
         assert!(store.get_profile(&cloned.id).unwrap().unwrap().block_agent_access);
+    }
+
+    #[test]
+    fn default_agent_profile_id_validation_and_auto_clear() {
+        let tmp = TempDirGuard::new("store-default-agent-profile");
+        let profiles_root = tmp.path().join("profiles");
+        let store = Store::open_in_memory().unwrap();
+
+        let p1 = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Agent Default".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let blocked = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Private Blocked".to_owned(),
+                    block_agent_access: true,
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let trashed = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Trashed Profile".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        store.trash_profile(&trashed.id).unwrap();
+
+        // Reject nonexistent, blocked, and trashed profiles.
+        for bad_id in ["p_missing000000", blocked.id.as_str(), trashed.id.as_str()] {
+            let err = store
+                .update_settings(&AppSettings {
+                    default_agent_profile_id: Some(bad_id.to_owned()),
+                    ..AppSettings::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "expected InvalidInput for '{bad_id}', got {err:?}"
+            );
+        }
+
+        // Valid profile succeeds and is persisted under key "default_agent_profile_id".
+        store
+            .update_settings(&AppSettings {
+                default_agent_profile_id: Some(p1.id.clone()),
+                ..AppSettings::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_settings("/tmp/data")
+                .unwrap()
+                .default_agent_profile_id
+                .as_deref(),
+            Some(p1.id.as_str())
+        );
+
+        // Verify the dedicated settings table key is stored.
+        {
+            let conn = store.lock().unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = 'default_agent_profile_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(serde_json::from_str::<String>(&raw).unwrap(), p1.id);
+        }
+
+        // Auto-clear when block_agent_access becomes true.
+        store
+            .update_profile(
+                &p1.id,
+                ProfileUpdateInput {
+                    block_agent_access: Some(true),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_settings("/tmp/data")
+                .unwrap()
+                .default_agent_profile_id,
+            None
+        );
+
+        // Re-enable agent access, set default again, then trash -> auto-clears.
+        store
+            .update_profile(
+                &p1.id,
+                ProfileUpdateInput {
+                    block_agent_access: Some(false),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        store.set_default_agent_profile_id(Some(&p1.id)).unwrap();
+        assert_eq!(
+            store
+                .get_settings("/tmp/data")
+                .unwrap()
+                .default_agent_profile_id
+                .as_deref(),
+            Some(p1.id.as_str())
+        );
+
+        store.trash_profile(&p1.id).unwrap();
+        assert_eq!(
+            store
+                .get_settings("/tmp/data")
+                .unwrap()
+                .default_agent_profile_id,
+            None
+        );
+
+        // Restore, set default again, then purge -> auto-clears.
+        store.restore_profile(&p1.id).unwrap();
+        store.set_default_agent_profile_id(Some(&p1.id)).unwrap();
+        store.purge_profile(&p1.id, &profiles_root, false).unwrap();
+        assert_eq!(
+            store
+                .get_settings("/tmp/data")
+                .unwrap()
+                .default_agent_profile_id,
+            None
+        );
+    }
+
+    #[test]
+    fn profile_credentials_crud_password_preservation_and_cascade_delete() {
+        let tmp = TempDirGuard::new("store-credentials");
+        let profiles_root = tmp.path().join("profiles");
+        let store = Store::open_in_memory().unwrap();
+
+        let p1 = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Cred Profile".to_owned(),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        // Validation rejects empty fields and invalid origin patterns.
+        assert!(matches!(
+            store.create_credential(
+                &p1.id,
+                CredentialCreateInput {
+                    label: " ".to_owned(),
+                    origin_pattern: "suno.com".to_owned(),
+                    username: "a@b.com".to_owned(),
+                    password: RedactedString::new("secret"),
+                    notes: String::new(),
+                }
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.create_credential(
+                &p1.id,
+                CredentialCreateInput {
+                    label: "Bad Origin".to_owned(),
+                    origin_pattern: "com".to_owned(),
+                    username: "a@b.com".to_owned(),
+                    password: RedactedString::new("secret"),
+                    notes: String::new(),
+                }
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.create_credential(
+                &p1.id,
+                CredentialCreateInput {
+                    label: "Empty Pass".to_owned(),
+                    origin_pattern: "suno.com".to_owned(),
+                    username: "a@b.com".to_owned(),
+                    password: RedactedString::new(""),
+                    notes: String::new(),
+                }
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Create credential.
+        let created = store
+            .create_credential(
+                &p1.id,
+                CredentialCreateInput {
+                    label: "Suno Account".to_owned(),
+                    origin_pattern: "suno.com".to_owned(),
+                    username: "music@example.com".to_owned(),
+                    password: RedactedString::new("initial_s3cr3t!"),
+                    notes: "Primary login".to_owned(),
+                },
+            )
+            .unwrap();
+        assert!(created.id.starts_with("c_"));
+        assert_eq!(created.id.len(), 14);
+        assert_eq!(created.profile_id, p1.id);
+        assert_eq!(created.label, "Suno Account");
+
+        // List returns summaries without password.
+        let listed = store.list_credentials(&p1.id).unwrap();
+        assert_eq!(listed, vec![created.clone()]);
+        let listed_json = serde_json::to_string(&listed).unwrap();
+        assert!(!listed_json.contains("initial_s3cr3t!"));
+        assert!(!listed_json.contains("\"password\""));
+
+        // Secret lookup returns full record.
+        let secret = store.get_credential_secret(&created.id).unwrap().unwrap();
+        assert_eq!(secret.password.expose(), "initial_s3cr3t!");
+
+        // Update with None password -> preserves existing password.
+        let updated1 = store
+            .update_credential(
+                &created.id,
+                CredentialUpdateInput {
+                    label: Some("Suno Pro".to_owned()),
+                    notes: Some("Updated note".to_owned()),
+                    password: None,
+                    ..CredentialUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated1.label, "Suno Pro");
+        assert_eq!(updated1.notes, "Updated note");
+        assert_eq!(
+            store
+                .get_credential_secret(&created.id)
+                .unwrap()
+                .unwrap()
+                .password
+                .expose(),
+            "initial_s3cr3t!"
+        );
+
+        // Update with empty password -> also preserves existing password.
+        store
+            .update_credential(
+                &created.id,
+                CredentialUpdateInput {
+                    username: Some("pro@example.com".to_owned()),
+                    password: Some(RedactedString::new("")),
+                    ..CredentialUpdateInput::default()
+                },
+            )
+            .unwrap();
+        let after_empty_pw = store.get_credential_secret(&created.id).unwrap().unwrap();
+        assert_eq!(after_empty_pw.username, "pro@example.com");
+        assert_eq!(after_empty_pw.password.expose(), "initial_s3cr3t!");
+
+        // Update with new non-empty password -> replaces password.
+        store
+            .update_credential(
+                &created.id,
+                CredentialUpdateInput {
+                    password: Some(RedactedString::new("rotated_pw_2026")),
+                    ..CredentialUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_credential_secret(&created.id)
+                .unwrap()
+                .unwrap()
+                .password
+                .expose(),
+            "rotated_pw_2026"
+        );
+
+        // Create second credential and delete the first.
+        let second = store
+            .create_credential(
+                &p1.id,
+                CredentialCreateInput {
+                    label: "GitHub".to_owned(),
+                    origin_pattern: "https://github.com/login".to_owned(),
+                    username: "dev@example.com".to_owned(),
+                    password: RedactedString::new("gh_pass"),
+                    notes: String::new(),
+                },
+            )
+            .unwrap();
+        assert!(store.delete_credential(&created.id).unwrap());
+        assert!(!store.delete_credential(&created.id).unwrap());
+        assert_eq!(store.list_credentials(&p1.id).unwrap(), vec![second.clone()]);
+
+        // Purging the profile cascades and removes remaining credentials.
+        store.purge_profile(&p1.id, &profiles_root, false).unwrap();
+        assert!(store.get_credential_secret(&second.id).unwrap().is_none());
+        assert!(store.list_credentials(&p1.id).unwrap().is_empty());
     }
 }
