@@ -9,6 +9,8 @@
 //! 4. Creates new tabs strictly via `Target.createTarget { background: true }`.
 //! 5. `select_tab` updates only MCP's internal `active_target_id`, never raising OS windows.
 //! 6. Enforces per-target attach and command timeouts so one hung tab cannot stall the session.
+//! 7. NEVER keeps `Runtime.enable` on user tabs: the Runtime domain is enabled only for the
+//!    duration of `console_messages()`, which reads the console messages V8 replays on enable.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -30,6 +32,11 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_NAV_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSOLE_ENTRIES_PER_TARGET: usize = 500;
+const MAX_BUFFERED_LOAD_EVENTS: usize = 128;
+/// Upper bound for one `browser_wait_for` page check; the overall deadline still wins.
+const WAIT_CHECK_MAX_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to read already-queued socket frames before a navigation.
+const STALE_EVENT_DRAIN: Duration = Duration::from_millis(10);
 
 /// Errors returned by [`CdpBrowserSession`].
 #[derive(Debug, Error)]
@@ -251,7 +258,8 @@ pub struct CdpBrowserSession {
     console_logs: HashMap<String, VecDeque<ConsoleEntry>>,
     /// Per-session scoped focus emulation depth tracker.
     focus_tracker: FocusDepthTracker,
-    /// Events buffered while awaiting a specific command response.
+    /// Page load events (`Page.loadEventFired` / `Page.domContentEventFired`) received while
+    /// awaiting other command responses; consumed by navigation waits.
     buffered_events: VecDeque<Value>,
 }
 
@@ -471,6 +479,7 @@ impl CdpBrowserSession {
         let (target_id, session_id) = self.ensure_active_session().await?;
         let nav_timeout = timeout.unwrap_or(DEFAULT_NAV_TIMEOUT);
         let deadline = Instant::now() + nav_timeout;
+        self.discard_stale_load_events(&session_id).await;
 
         let nav_res = self
             .send_command(
@@ -544,6 +553,7 @@ impl CdpBrowserSession {
                 message: "missing previous entry id".to_owned(),
             })?;
 
+        self.discard_stale_load_events(&session_id).await;
         self.send_command(
             "Page.navigateToHistoryEntry",
             json!({ "entryId": prev_entry_id }),
@@ -811,7 +821,13 @@ impl CdpBrowserSession {
         );
 
         loop {
-            if let Ok(Value::Bool(true)) = self.eval_value_in_session(&session_id, &check_js).await
+            let check_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(WAIT_CHECK_MAX_TIMEOUT)
+                .max(Duration::from_millis(1));
+            if let Ok(Value::Bool(true)) = self
+                .eval_value_in_session_within(&session_id, &check_js, check_timeout)
+                .await
             {
                 return Ok(json!({
                     "matched": true,
@@ -832,27 +848,40 @@ impl CdpBrowserSession {
         }
     }
 
-    /// Returns captured console messages and uncaught exceptions for the active tab.
+    /// Returns console messages and uncaught exceptions stored by the page.
+    ///
+    /// `Runtime.enable` makes V8 replay every stored message before it answers, so the Runtime
+    /// domain is switched on only for this call and switched off again right after.
     pub async fn console_messages(
         &mut self,
         clear: bool,
     ) -> Result<Vec<ConsoleEntry>, CdpSessionError> {
-        let (target_id, _session_id) = self.ensure_active_session().await?;
-        self.drain_incoming_events(Duration::from_millis(25)).await;
+        let (target_id, session_id) = self.ensure_active_session().await?;
+        self.console_logs.remove(&target_id);
 
-        let entries = if clear {
-            self.console_logs
-                .remove(&target_id)
-                .map(|d| d.into_iter().collect())
-                .unwrap_or_default()
-        } else {
-            self.console_logs
-                .get(&target_id)
-                .map(|d| d.iter().cloned().collect())
-                .unwrap_or_default()
-        };
+        let collected = self
+            .send_command("Runtime.enable", json!({}), Some(&session_id), ATTACH_TIMEOUT)
+            .await;
+        if collected.is_ok() && clear {
+            let _ = self
+                .send_command(
+                    "Runtime.discardConsoleEntries",
+                    json!({}),
+                    Some(&session_id),
+                    ATTACH_TIMEOUT,
+                )
+                .await;
+        }
+        let _ = self
+            .send_command("Runtime.disable", json!({}), Some(&session_id), ATTACH_TIMEOUT)
+            .await;
+        collected?;
 
-        Ok(entries)
+        Ok(self
+            .console_logs
+            .remove(&target_id)
+            .map(|d| d.into_iter().collect())
+            .unwrap_or_default())
     }
 
     /// Cleanly closes the WebSocket connection (does NOT close Chromium).
@@ -915,15 +944,9 @@ impl CdpBrowserSession {
 
         // Per-target timeouts prevent one wedged tab from hanging the whole MCP session.
         // Notice: NEVER call Emulation.setFocusEmulationEnabled(true) here!
+        // Runtime is NOT enabled here (CDP hygiene): see `console_messages()`.
         self.send_command("Page.enable", json!({}), Some(&session_id), ATTACH_TIMEOUT)
             .await?;
-        self.send_command(
-            "Runtime.enable",
-            json!({}),
-            Some(&session_id),
-            ATTACH_TIMEOUT,
-        )
-        .await?;
 
         Ok(session_id)
     }
@@ -1168,6 +1191,16 @@ impl CdpBrowserSession {
         session_id: &str,
         expression: &str,
     ) -> Result<Value, CdpSessionError> {
+        self.eval_value_in_session_within(session_id, expression, DEFAULT_CMD_TIMEOUT)
+            .await
+    }
+
+    async fn eval_value_in_session_within(
+        &mut self,
+        session_id: &str,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<Value, CdpSessionError> {
         let res = self
             .send_command(
                 "Runtime.evaluate",
@@ -1177,7 +1210,7 @@ impl CdpBrowserSession {
                     "returnByValue": true,
                 }),
                 Some(session_id),
-                DEFAULT_CMD_TIMEOUT,
+                timeout,
             )
             .await?;
 
@@ -1240,10 +1273,10 @@ impl CdpBrowserSession {
             match tokio::time::timeout(slice, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
-                        self.record_event(&v);
                         if is_load_event_for_session(&v, session_id) {
                             return Ok(());
                         }
+                        self.record_event(&v);
                     }
                 }
                 Ok(Some(Ok(Message::Ping(p)))) => {
@@ -1298,17 +1331,23 @@ impl CdpBrowserSession {
         )
     }
 
+    /// Drops load events left over from an earlier navigation of `session_id` (buffered or still
+    /// queued on the socket) so they cannot complete the next navigation wait early.
+    async fn discard_stale_load_events(&mut self, session_id: &str) {
+        self.drain_incoming_events(STALE_EVENT_DRAIN).await;
+        self.buffered_events
+            .retain(|ev| !is_load_event_for_session(ev, session_id));
+    }
+
+    /// Records everything already received; load events stay buffered for navigation waits.
     async fn drain_incoming_events(&mut self, max_wait: Duration) {
-        while let Some(ev) = self.buffered_events.pop_front() {
-            self.record_event(&ev);
-        }
         let deadline = Instant::now() + max_wait;
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(rem, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
-                        self.record_event(&v);
+                        self.handle_incoming_event(v);
                     }
                 }
                 Ok(Some(Ok(Message::Ping(p)))) => {
@@ -1376,10 +1415,7 @@ impl CdpBrowserSession {
                         return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                     }
                     if msg.get("method").is_some() {
-                        self.record_event(&msg);
-                        if self.buffered_events.len() < 128 {
-                            self.buffered_events.push_back(msg);
-                        }
+                        self.handle_incoming_event(msg);
                     }
                 }
                 Some(Ok(Message::Binary(bin))) => {
@@ -1394,7 +1430,7 @@ impl CdpBrowserSession {
                             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                         }
                         if msg.get("method").is_some() {
-                            self.record_event(&msg);
+                            self.handle_incoming_event(msg);
                         }
                     }
                 }
@@ -1412,6 +1448,19 @@ impl CdpBrowserSession {
                     return Err(CdpSessionError::WebSocket(err.to_string()));
                 }
             }
+        }
+    }
+
+    /// Routes one CDP event exactly once: load events are buffered for navigation waits,
+    /// everything else updates session/console state immediately.
+    fn handle_incoming_event(&mut self, msg: Value) {
+        if is_load_event(&msg) {
+            if self.buffered_events.len() >= MAX_BUFFERED_LOAD_EVENTS {
+                self.buffered_events.pop_front();
+            }
+            self.buffered_events.push_back(msg);
+        } else {
+            self.record_event(&msg);
         }
     }
 
@@ -1560,12 +1609,15 @@ fn build_element_selector(
     ))
 }
 
+fn is_load_event(ev: &Value) -> bool {
+    matches!(
+        ev.get("method").and_then(Value::as_str),
+        Some("Page.loadEventFired" | "Page.domContentEventFired")
+    )
+}
+
 fn is_load_event_for_session(ev: &Value, session_id: &str) -> bool {
-    ev.get("sessionId").and_then(Value::as_str) == Some(session_id)
-        && matches!(
-            ev.get("method").and_then(Value::as_str),
-            Some("Page.loadEventFired" | "Page.domContentEventFired")
-        )
+    ev.get("sessionId").and_then(Value::as_str) == Some(session_id) && is_load_event(ev)
 }
 
 fn format_console_args(args: Option<&Value>) -> String {

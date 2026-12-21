@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 
@@ -329,6 +330,13 @@ struct ApiUpdateProfileRequest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+struct ApiCloseProfileRequest {
+    /// `started_at` of the instance the caller opened; a different running instance stays open.
+    #[serde(default)]
+    pub expected_started_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ApiOpenProfileRequest {
     #[serde(default)]
     pub headless: bool,
@@ -348,6 +356,14 @@ struct LocalApiState {
     generation: String,
     nonce: String,
     pid: u32,
+    profiles_changed: broadcast::Sender<()>,
+}
+
+impl LocalApiState {
+    fn notify_profiles_changed(&self) {
+        // No subscribers is fine: the UI may not be listening yet.
+        let _ = self.profiles_changed.send(());
+    }
 }
 
 /// Running loopback control API server handle.
@@ -360,6 +376,7 @@ pub struct LocalApiHandle {
     nonce: String,
     descriptor: RuntimeDescriptor,
     data_dir: PathBuf,
+    profiles_changed: broadcast::Sender<()>,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -394,6 +411,7 @@ impl LocalApiHandle {
 
         write_runtime_descriptor(&data_dir, &descriptor)?;
 
+        let (profiles_changed, _) = broadcast::channel(16);
         let state = Arc::new(LocalApiState {
             store,
             launcher,
@@ -402,6 +420,7 @@ impl LocalApiHandle {
             generation: generation.clone(),
             nonce: nonce.clone(),
             pid,
+            profiles_changed: profiles_changed.clone(),
         });
 
         let cancel = CancellationToken::new();
@@ -435,6 +454,7 @@ impl LocalApiHandle {
             nonce,
             descriptor,
             data_dir,
+            profiles_changed,
             cancel,
             task: Some(task),
         })
@@ -458,6 +478,12 @@ impl LocalApiHandle {
     /// Snapshot of the `RuntimeDescriptor` written to `agent-runtime.json`.
     pub fn descriptor(&self) -> &RuntimeDescriptor {
         &self.descriptor
+    }
+
+    /// Subscribes to notifications sent after every successful profile create, update, or delete
+    /// made through the local API, so the UI can refresh its profile list.
+    pub fn subscribe_profiles_changed(&self) -> broadcast::Receiver<()> {
+        self.profiles_changed.subscribe()
     }
 
     /// Stops the server and removes `agent-runtime.json` if its generation still matches.
@@ -835,7 +861,7 @@ async fn route_request(req: HttpRequest, state: &LocalApiState) -> HttpResponse 
         }
         ("POST", ["v1", "profiles", raw_id, "close"]) => {
             let id = percent_decode(raw_id);
-            handle_close_profile(&id, state).await
+            handle_close_profile(&id, &req.body, state).await
         }
         ("GET", ["v1", "profiles", raw_id, "status"]) => {
             let id = percent_decode(raw_id);
@@ -971,6 +997,7 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
 
     match state.store.create_profile(input, chromium_major, host_cores) {
         Ok(profile) => {
+            state.notify_profiles_changed();
             let safe = ProfileWithRuntime::from_profile(&profile, None, None, None);
             HttpResponse::json(201, &json!({ "profile": safe }))
         }
@@ -1013,6 +1040,7 @@ async fn handle_update_profile(id: &str, body: &[u8], state: &LocalApiState) -> 
 
     match state.store.update_profile(id, patch) {
         Ok(profile) => {
+            state.notify_profiles_changed();
             let view = state.launcher.runtime_view(id).await;
             let launch = state.store.get_launch(id).ok().flatten();
             let ws_url = match state.launcher.ws_url(id).await {
@@ -1047,14 +1075,17 @@ async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse 
     }
 
     match state.store.trash_profile(id) {
-        Ok(profile) => HttpResponse::json(
-            200,
-            &json!({
-                "deleted": true,
-                "trashed": true,
-                "profile_id": profile.id,
-            }),
-        ),
+        Ok(profile) => {
+            state.notify_profiles_changed();
+            HttpResponse::json(
+                200,
+                &json!({
+                    "deleted": true,
+                    "trashed": true,
+                    "profile_id": profile.id,
+                }),
+            )
+        }
         Err(err) => map_store_error(err),
     }
 }
@@ -1116,15 +1147,42 @@ async fn handle_open_profile(id: &str, body: &[u8], state: &LocalApiState) -> Ht
             "owned_by_connection": outcome.owned_by_connection,
             "keep_open": outcome.keep_open,
             "headless": headless,
+            "started_at": outcome.runtime.started_at,
         }),
     )
 }
 
-async fn handle_close_profile(id: &str, state: &LocalApiState) -> HttpResponse {
-    match state.store.get_profile(id) {
-        Ok(Some(_)) => {}
+async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+    let req: ApiCloseProfileRequest = if body.is_empty() {
+        ApiCloseProfileRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
+        }
+    };
+
+    let profile = match state.store.get_profile(id) {
+        Ok(Some(p)) => p,
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
         Err(err) => return map_store_error(err),
+    };
+
+    if let Some(expected) = req.expected_started_at {
+        let running_started_at = state.launcher.runtime_view(id).await.and_then(|v| v.started_at);
+        if running_started_at != Some(expected) {
+            // The caller's instance is gone; whatever runs now was opened by someone else.
+            return HttpResponse::json(
+                200,
+                &json!({
+                    "profile_id": id,
+                    "closed": false,
+                    "kept_open": false,
+                    "keep_open": profile.keep_open,
+                    "instance_changed": true,
+                }),
+            );
+        }
     }
 
     match state.launcher.stop_profile(id, true).await {
@@ -1135,6 +1193,7 @@ async fn handle_close_profile(id: &str, state: &LocalApiState) -> HttpResponse {
                 "closed": outcome.closed,
                 "kept_open": outcome.kept_open,
                 "keep_open": outcome.keep_open,
+                "instance_changed": false,
             }),
         ),
         Err(err) => map_launcher_error(err),
@@ -1549,6 +1608,130 @@ mod tests {
         api.shutdown().await;
         assert!(!runtime_descriptor_path(&dir).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn start_test_api(label: &str) -> (PathBuf, Arc<Store>, LocalApiHandle, reqwest::Client, String) {
+        let dir = temp_data_dir(label);
+        let store = Arc::new(Store::open(&dir.join("antidebrowser.sqlite")).expect("open store"));
+        let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
+        let api = LocalApiHandle::start(store.clone(), launcher, dir.clone(), "0.1.0-test".to_owned())
+            .await
+            .expect("start local api");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build reqwest client");
+        let auth = format!("Bearer {}", api.nonce());
+        (dir, store, api, client, auth)
+    }
+
+    async fn expect_profiles_changed(rx: &mut tokio::sync::broadcast::Receiver<()>, step: &str) {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("profiles_changed was not sent after {step}"))
+            .expect("profiles_changed channel open");
+    }
+
+    #[tokio::test]
+    async fn local_api_notifies_profiles_changed_after_create_update_delete() {
+        let (dir, _store, api, client, auth) = start_test_api("changed").await;
+        let base = format!("http://127.0.0.1:{}", api.port());
+        let mut rx = api.subscribe_profiles_changed();
+
+        let created: Value = client
+            .post(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "Watched" }))
+            .send()
+            .await
+            .expect("create")
+            .json()
+            .await
+            .expect("create json");
+        let id = created["profile"]["id"].as_str().expect("id").to_owned();
+        expect_profiles_changed(&mut rx, "POST /v1/profiles").await;
+
+        let patch = client
+            .patch(format!("{base}/v1/profiles/{id}"))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "Watched 2" }))
+            .send()
+            .await
+            .expect("patch");
+        assert_eq!(patch.status(), 200);
+        expect_profiles_changed(&mut rx, "PATCH /v1/profiles/{id}").await;
+
+        // Failed requests must not notify.
+        let bad = client
+            .patch(format!("{base}/v1/profiles/missing_profile"))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "x" }))
+            .send()
+            .await
+            .expect("bad patch");
+        assert_eq!(bad.status(), 404);
+        assert!(rx.try_recv().is_err(), "failed PATCH must not notify");
+
+        let del = client
+            .delete(format!("{base}/v1/profiles/{id}"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .expect("delete");
+        assert_eq!(del.status(), 200);
+        expect_profiles_changed(&mut rx, "DELETE /v1/profiles/{id}").await;
+
+        api.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_api_close_with_stale_expected_started_at_keeps_new_instance() {
+        let (dir, _store, api, client, auth) = start_test_api("close-guard").await;
+        let base = format!("http://127.0.0.1:{}", api.port());
+
+        let created: Value = client
+            .post(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "Guarded" }))
+            .send()
+            .await
+            .expect("create")
+            .json()
+            .await
+            .expect("create json");
+        let id = created["profile"]["id"].as_str().expect("id").to_owned();
+
+        // The MCP that opened instance `started_at=111` must never close whatever runs now.
+        let resp = client
+            .post(format!("{base}/v1/profiles/{id}/close"))
+            .header("Authorization", &auth)
+            .json(&json!({ "expected_started_at": 111 }))
+            .send()
+            .await
+            .expect("close with stale instance");
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.expect("close json");
+        assert_eq!(body["closed"], false);
+        assert_eq!(body["kept_open"], false);
+        assert_eq!(body["instance_changed"], true);
+
+        // Without the guard the regular close contract stays unchanged.
+        let plain: Value = client
+            .post(format!("{base}/v1/profiles/{id}/close"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .expect("plain close")
+            .json()
+            .await
+            .expect("plain close json");
+        assert_eq!(plain["closed"], false);
+        assert_eq!(plain["instance_changed"], false);
+
+        api.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }
