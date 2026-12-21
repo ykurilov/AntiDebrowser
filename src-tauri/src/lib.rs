@@ -136,7 +136,7 @@ pub fn run() -> i32 {
             commands::rename_group, commands::delete_group, commands::list_extensions, commands::install_extension,
             commands::install_extension_from_webstore, commands::delete_extension, commands::list_runtimes,
             commands::download_cft_runtime, commands::download_patched_chromium_runtime, commands::get_settings,
-            commands::save_settings, commands::get_mcp_status, commands::list_profile_credentials,
+            commands::save_settings, commands::patch_settings, commands::get_mcp_status, commands::list_profile_credentials,
             commands::create_profile_credential, commands::update_profile_credential,
             commands::delete_profile_credential, commands::get_mcp_clients_status,
             commands::install_mcp_for_client, commands::uninstall_mcp_for_client,
@@ -198,10 +198,11 @@ mod tests {
     use antidebrowser_core::launcher::{CloseOutcome, LaunchOutcome};
     use antidebrowser_core::local_api::{read_runtime_descriptor, runtime_descriptor_path};
     use antidebrowser_core::models::{
-        AppSettings, CloneMode, CredentialCreateInput, CredentialUpdateInput, FingerprintVerdict,
-        LaunchRecord, ObservedFingerprint, PacingConfig, PlatformOs, Profile, ProfileCreateInput,
-        ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult,
-        ProxyScheme, ProxySpec, ProxyStatus, RedactedString, ThemePreference, WebRtcPolicy,
+        AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialUpdateInput,
+        DomainPacingRule, FingerprintVerdict, LaunchRecord, ObservedFingerprint, PacingConfig,
+        PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
+        ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
+        ProxyStatus, RedactedString, ThemePreference, WebRtcPolicy,
     };
     use antidebrowser_core::store::ProfileListFilter;
     use serde_json::{json, Value};
@@ -328,6 +329,31 @@ mod tests {
         }).unwrap();
         assert_eq!(saved.data_dir, state.data_dir_str());
         assert_eq!(state.store.get_settings(&state.data_dir_str()).unwrap(), saved);
+
+        // patch_settings_impl updates theme/default_agent_profile_id atomically without clobbering pacing
+        let profile_for_default = mk_profile(&state, ProfileCreateInput { name: "Default Agent".into(), ..Default::default() });
+        state.store.patch_settings(&state.data_dir_str(), &AppSettingsPatch {
+            pacing: Some(PacingConfig {
+                default_mode: PacingMode::Normal,
+                domain_rules: vec![DomainPacingRule { domain: "suno.com".into(), mode: PacingMode::Careful }],
+            }),
+            ..Default::default()
+        }).unwrap();
+        let patched = commands::patch_settings_impl(&state, AppSettingsPatch {
+            theme: Some(ThemePreference::Light),
+            default_agent_profile_id: Some(Some(profile_for_default.id.clone())),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(patched.theme, ThemePreference::Light);
+        assert_eq!(patched.default_agent_profile_id.as_deref(), Some(profile_for_default.id.as_str()));
+        assert_eq!(patched.pacing.domain_rules.len(), 1);
+        assert_eq!(patched.pacing.domain_rules[0].domain, "suno.com");
+        let cleared = commands::patch_settings_impl(&state, AppSettingsPatch {
+            default_agent_profile_id: Some(None),
+            ..Default::default()
+        }).unwrap();
+        assert!(cleared.default_agent_profile_id.is_none());
+        assert_eq!(cleared.pacing.domain_rules.len(), 1);
 
         let with_ext = mk_profile(&state, ProfileCreateInput { name: "With Ext".into(), extensions: vec!["ext-1".into()], ..Default::default() });
         let without_ext = mk_profile(&state, ProfileCreateInput { name: "No Ext".into(), ..Default::default() });

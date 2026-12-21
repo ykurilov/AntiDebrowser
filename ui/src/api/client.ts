@@ -142,6 +142,7 @@ export const api = {
 
   getSettings: () => call<T.AppSettings>("get_settings", undefined, () => mockApi.getSettings()),
   saveSettings: (settings: T.AppSettings) => call<T.AppSettings>("save_settings", { settings }, () => mockApi.saveSettings(settings)),
+  patchSettings: (patch: Partial<T.AppSettings>) => call<T.AppSettings>("patch_settings", { patch }, () => mockApi.patchSettings(patch)),
   getMcpStatus: () => call<T.McpStatusPayload>("get_mcp_status", undefined, () => mockApi.getMcpStatus()),
 
   listProfileCredentials: (profileId: string) =>

@@ -389,6 +389,7 @@ export const mockApi = {
 
   getSettings: async () => clone(settings),
   saveSettings: async (next: T.AppSettings) => { settings = clone(next); return clone(settings); },
+  patchSettings: async (patch: Partial<T.AppSettings>) => { settings = clone({ ...settings, ...patch }); return clone(settings); },
   getMcpStatus: async (): Promise<T.McpStatusPayload> => ({
     ready: true, port: 49152, binary_path: MCP_BIN, runtime_file: `${DATA_DIR}/agent-runtime.json`, tools_count: 29,
     config_json: JSON.stringify({ mcpServers: { antidebrowser: { command: MCP_BIN, args: ["serve"] } } }, null, 2),

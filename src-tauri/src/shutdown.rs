@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -7,19 +6,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::state::AppState;
 
-/// Counts active or starting Chromium profiles across in-memory `runtime_views` and persisted `launches`.
+/// Counts active or starting Chromium profiles across running handles, starting profiles, and persisted launches.
 pub async fn active_profile_count(state: &AppState) -> usize {
-    let mut ids: HashSet<String> = state
-        .launcher
-        .runtime_views()
-        .await
-        .into_iter()
-        .map(|v| v.profile_id)
-        .collect();
-    if let Ok(launches) = state.store.list_launches() {
-        ids.extend(launches.into_iter().map(|l| l.profile_id));
-    }
-    ids.len()
+    state.launcher.active_profile_count().await
 }
 
 /// Formats the Russian exit confirmation prompt with proper pluralization.

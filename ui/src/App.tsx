@@ -251,9 +251,13 @@ export function App() {
     const task = settingsQueueRef.current.then(async () => {
       let latest: T.AppSettings | null = null;
       try {
-        latest = await api.getSettings();
-        const merged = applyPatch(latest);
-        const saved = await api.saveSettings(merged);
+        let saved: T.AppSettings;
+        if (typeof patch === "function") {
+          latest = await api.getSettings();
+          saved = await api.saveSettings(patch(latest));
+        } else {
+          saved = await api.patchSettings(patch);
+        }
         bumpSyncEpoch();
         setSettings(saved);
         return true;
@@ -281,8 +285,7 @@ export function App() {
     bumpSyncEpoch();
     pendingSettingsSavesRef.current += 1;
     const task = settingsQueueRef.current.then(async () => {
-      const latest = await api.getSettings();
-      const saved = await api.saveSettings({ ...latest, default_agent_profile_id: id });
+      const saved = await api.patchSettings({ default_agent_profile_id: id });
       bumpSyncEpoch();
       setSettings(saved);
     });

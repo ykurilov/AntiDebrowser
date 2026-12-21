@@ -10,10 +10,10 @@ use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, L
 use antidebrowser_core::local_api::runtime_descriptor_path;
 use antidebrowser_core::locale;
 use antidebrowser_core::models::{
-    AppSettings, CloneMode, CredentialCreateInput, CredentialSummary, CredentialUpdateInput,
-    ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord, ObservedFingerprint,
-    PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView, ProfileUpdateInput,
-    ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
+    AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialSummary,
+    CredentialUpdateInput, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
+    ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView,
+    ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
@@ -54,6 +54,7 @@ impl From<StoreError> for CommandError {
         Self(match err {
             StoreError::ProfileBusy(id) => format!("Сначала остановите профиль '{id}': он сейчас запущен или завершает работу"),
             StoreError::ProfileTrashed(id) => format!("Профиль '{id}' находится в корзине. Сначала восстановите его"),
+            StoreError::NotTrashed(_) => "Профиль уже восстановлен из корзины".into(),
             StoreError::GroupHasChildren(n) => format!("Нельзя удалить группу '{n}', пока в ней есть подгруппы"),
             StoreError::NotFound(w) => format!("Запись не найдена: {w}"),
             StoreError::AlreadyExists(id) => format!("Профиль с ID '{id}' уже существует"),
@@ -229,15 +230,8 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     let lock = state.launcher.get_profile_lock(profile_id);
     let _guard = lock.lock().await;
     state.launcher.wait_for_cache_clear(profile_id).await;
-    let profile = state
-        .store
-        .get_profile(profile_id)?
-        .ok_or_else(|| CommandError::from(StoreError::NotFound(profile_id.to_owned())))?;
-    if profile.trashed_at <= 0 {
-        return Err(CommandError::msg("Профиль уже восстановлен из корзины"));
-    }
     let busy = state.launcher.is_profile_busy(profile_id).await;
-    state.store.purge_profile(profile_id, &state.profiles_root(), busy)?;
+    state.store.purge_trashed_profile(profile_id, &state.profiles_root(), busy)?;
     Ok(())
 }
 
@@ -347,6 +341,11 @@ pub(crate) async fn delete_extension_impl(state: &AppState, id: &str) -> Result<
                     ));
                 }
             }
+            if state.launcher.is_extension_loaded_in_any_running(id).await {
+                return Err(CommandError::msg(
+                    "Сначала перезапустите профили, в которых ещё загружено это расширение",
+                ));
+            }
             break;
         }
 
@@ -392,6 +391,14 @@ pub(crate) fn save_settings_impl(state: &AppState, mut settings: AppSettings) ->
     }
     state.store.save_settings(&settings)?;
     Ok(state.store.get_settings(&default_dir)?)
+}
+
+pub(crate) fn patch_settings_impl(state: &AppState, mut patch: AppSettingsPatch) -> Result<AppSettings, CommandError> {
+    let default_dir = state.data_dir_str();
+    if patch.data_dir.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        patch.data_dir = Some(default_dir.clone());
+    }
+    Ok(state.store.patch_settings(&default_dir, &patch)?)
 }
 
 pub(crate) fn resolve_mcp_binary_path_from(current_exe: Option<&Path>) -> String {
@@ -622,6 +629,11 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, CommandEr
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, CommandError> {
     save_settings_impl(&state, settings)
+}
+
+#[tauri::command]
+pub fn patch_settings(state: State<'_, AppState>, patch: AppSettingsPatch) -> Result<AppSettings, CommandError> {
+    patch_settings_impl(&state, patch)
 }
 
 #[tauri::command]
