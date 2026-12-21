@@ -148,6 +148,13 @@ pub struct FingerprintAttestationPayload {
     pub profile: Profile,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyCheckCommandResponse {
+    #[serde(flatten)]
+    pub result: ProxyCheckResult,
+    pub persisted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct McpStatusPayload {
     pub ready: bool,
@@ -190,6 +197,19 @@ pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayl
     Ok(BootstrapPayload { profiles, runtime_views, groups, extensions, runtimes, active_runtime, settings, core: health_check() })
 }
 
+pub(crate) async fn update_profile_impl(
+    state: &AppState,
+    profile_id: &str,
+    patch: ProfileUpdateInput,
+) -> Result<Profile, CommandError> {
+    let _guard = if patch.extensions.is_some() {
+        Some(state.launcher.get_profile_lock(profile_id).lock_owned().await)
+    } else {
+        None
+    };
+    Ok(state.store.update_profile(profile_id, patch)?)
+}
+
 pub(crate) async fn trash_profile_impl(state: &AppState, profile_id: &str) -> Result<Profile, CommandError> {
     let lock = state.launcher.get_profile_lock(profile_id);
     let _guard = lock.lock().await;
@@ -199,10 +219,23 @@ pub(crate) async fn trash_profile_impl(state: &AppState, profile_id: &str) -> Re
     Ok(state.store.trash_profile(profile_id)?)
 }
 
+pub(crate) async fn restore_profile_impl(state: &AppState, profile_id: &str) -> Result<Profile, CommandError> {
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = lock.lock().await;
+    Ok(state.store.restore_profile(profile_id)?)
+}
+
 pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Result<(), CommandError> {
     let lock = state.launcher.get_profile_lock(profile_id);
     let _guard = lock.lock().await;
     state.launcher.wait_for_cache_clear(profile_id).await;
+    let profile = state
+        .store
+        .get_profile(profile_id)?
+        .ok_or_else(|| CommandError::from(StoreError::NotFound(profile_id.to_owned())))?;
+    if profile.trashed_at <= 0 {
+        return Err(CommandError::msg("Профиль уже восстановлен из корзины"));
+    }
     let busy = state.launcher.is_profile_busy(profile_id).await;
     state.store.purge_profile(profile_id, &state.profiles_root(), busy)?;
     Ok(())
@@ -382,7 +415,7 @@ pub(crate) fn get_mcp_status_impl(state: &AppState) -> McpStatusPayload {
     let port = state.local_api_port();
     let binary_path = current_mcp_bin();
     let config_json = serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": { "antidebrowser": { "command": &binary_path, "args": [] } }
+        "mcpServers": { "antidebrowser": { "command": &binary_path, "args": ["serve"] } }
     })).unwrap_or_default();
     McpStatusPayload {
         ready: port.is_some(),
@@ -420,7 +453,7 @@ pub fn create_profile(state: State<'_, AppState>, input: ProfileCreateInput) -> 
 
 #[tauri::command]
 pub async fn update_profile(app: AppHandle, state: State<'_, AppState>, profile_id: String, patch: ProfileUpdateInput) -> Result<Profile, CommandError> {
-    let updated = state.store.update_profile(&profile_id, patch)?;
+    let updated = update_profile_impl(&state, &profile_id, patch).await?;
     emit_keep_open(&app, &state, &profile_id, updated.keep_open).await;
     Ok(updated)
 }
@@ -431,8 +464,8 @@ pub async fn trash_profile(state: State<'_, AppState>, profile_id: String) -> Re
 }
 
 #[tauri::command]
-pub fn restore_profile(state: State<'_, AppState>, profile_id: String) -> Result<Profile, CommandError> {
-    Ok(state.store.restore_profile(&profile_id)?)
+pub async fn restore_profile(state: State<'_, AppState>, profile_id: String) -> Result<Profile, CommandError> {
+    restore_profile_impl(&state, &profile_id).await
 }
 
 #[tauri::command]
@@ -491,7 +524,11 @@ pub fn parse_proxy_input(raw: String, default_scheme: Option<ProxyScheme>) -> Re
 }
 
 #[tauri::command]
-pub async fn check_proxy_spec(state: State<'_, AppState>, proxy: ProxySpec, profile_id: Option<String>) -> Result<ProxyCheckResult, CommandError> {
+pub async fn check_proxy_spec(
+    state: State<'_, AppState>,
+    proxy: ProxySpec,
+    profile_id: Option<String>,
+) -> Result<ProxyCheckCommandResponse, CommandError> {
     let mut result = proxy::check_proxy(&proxy, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
     if let Some(ref mut geo) = result.geo {
         geo.locale = Some(
@@ -500,10 +537,12 @@ pub async fn check_proxy_spec(state: State<'_, AppState>, proxy: ProxySpec, prof
                 .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
         );
     }
-    if let Some(pid) = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = persist_proxy_check_if_unchanged(&state, pid, &proxy, &result)?;
-    }
-    Ok(result)
+    let persisted = if let Some(pid) = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        persist_proxy_check_if_unchanged(&state, pid, &proxy, &result)?
+    } else {
+        false
+    };
+    Ok(ProxyCheckCommandResponse { result, persisted })
 }
 
 #[tauri::command]

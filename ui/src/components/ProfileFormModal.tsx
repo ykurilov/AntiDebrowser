@@ -70,6 +70,12 @@ const EMPTY_CRED = {
   username: "", password: "", notes: "", showPassword: false, saving: false, error: null as string | null,
 };
 
+type PendingCredAction =
+  | { type: "close" }
+  | { type: "new" }
+  | { type: "edit"; cred: T.CredentialSummary }
+  | { type: "delete"; cred: T.CredentialSummary };
+
 const STATUS_TEXT: Record<T.ProfileRuntimeView["state"], string> = {
   running: "Запущен", starting: "Запускается…", stopping: "Останавливается…", error: "Ошибка", stopped: "Остановлен",
 };
@@ -131,11 +137,15 @@ export function ProfileFormModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pendingDefaultRetry, setPendingDefaultRetry] = useState(false);
   const [confirmOpenExtensions, setConfirmOpenExtensions] = useState(false);
+  const [confirmCloseModal, setConfirmCloseModal] = useState(false);
+  const [pendingCredAction, setPendingCredAction] = useState<PendingCredAction | null>(null);
   const parseSeqRef = useRef(0);
   const checkSeqRef = useRef(0);
   const parsedKeyRef = useRef<string | null>(editingProfile?.proxy ? proxyInputKey(initialProxyRaw.current, editingProfile.proxy.scheme) : null);
   const checkedKeyRef = useRef<string | null>(null);
   const fpSeqRef = useRef(0);
+  const fingerprintRef = useRef(fingerprint);
+  fingerprintRef.current = fingerprint;
   const mountedRef = useRef(true);
   const createdProfileIdRef = useRef<string | null>(null);
   const instanceKey = editingProfile?.id ?? "create-new";
@@ -206,16 +216,27 @@ export function ProfileFormModal({
     return () => window.clearTimeout(t);
   }, [armedCredId]);
 
+  useEffect(() => {
+    setShowParsedPwd(false);
+  }, [instanceKey, proxyRaw, defaultScheme]);
+
   const loadFingerprint = async (os: T.PlatformOs, tz?: string | null, loc?: string | null) => {
     const seq = ++fpSeqRef.current;
     setLoadingFp(true);
     try {
       const fp = await api.generateFingerprintPreview(os, tz, loc);
-      if (seq === fpSeqRef.current) setFingerprint(fp);
+      if (seq === fpSeqRef.current && mountedRef.current) {
+        setFingerprint(fp);
+        setPlatformOs(fp.platform_os);
+        setSubmitError((cur) => (cur?.includes("Отпечаток не соответствует") ? null : cur));
+      }
     } catch (err) {
-      if (seq === fpSeqRef.current) onNotify?.("error", "Не удалось сгенерировать отпечаток", formatError(err));
+      if (seq === fpSeqRef.current && mountedRef.current) {
+        if (fingerprintRef.current) setPlatformOs(fingerprintRef.current.platform_os);
+        onNotify?.("error", "Не удалось сгенерировать отпечаток", formatError(err));
+      }
     } finally {
-      if (seq === fpSeqRef.current) setLoadingFp(false);
+      if (seq === fpSeqRef.current && mountedRef.current) setLoadingFp(false);
     }
   };
 
@@ -296,11 +317,12 @@ export function ProfileFormModal({
     try {
       const spec = await resolveProxy();
       if (!spec || seq !== checkSeqRef.current) return;
-      const isSaved = proxiesEqual(spec, editingProfile?.proxy ?? null);
-      const res = await api.checkProxySpec(spec, isSaved ? (editingProfile?.id ?? null) : null);
+      const baseProxy = editBaselineRef.current?.proxy ?? editingProfile?.proxy ?? null;
+      const isSaved = Boolean(editingProfile && proxiesEqual(spec, baseProxy));
+      const { persisted, ...res } = await api.checkProxySpec(spec, isSaved ? editingProfile!.id : null);
       if (seq !== checkSeqRef.current || !mountedRef.current) return;
       checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
-      if (isSaved && editingProfile) {
+      if (isSaved && editingProfile && persisted) {
         onProfileReplaced?.({
           ...editingProfile,
           last_proxy_check: res,
@@ -373,26 +395,67 @@ export function ProfileFormModal({
         onNotify?.("success", "Доступ сохранён", c.label);
       }
       setCredForm(EMPTY_CRED);
+      setPendingCredAction(null);
       setSubmitError(null);
     } catch (err) {
       if (mountedRef.current) setCredForm((f) => ({ ...f, saving: false, error: formatError(err) }));
     }
   };
 
-  const handleDeleteCredential = async (cred: T.CredentialSummary) => {
-    if (armedCredId !== cred.id) return setArmedCredId(cred.id);
+  const performDeleteCredential = async (cred: T.CredentialSummary) => {
     setArmedCredId(null); setDeletingCredId(cred.id);
     try {
       await api.deleteProfileCredential(cred.id);
       if (!mountedRef.current) return;
       setCredentials((p) => p.filter((c) => c.id !== cred.id));
-      if (credForm.editingId === cred.id) setCredForm(EMPTY_CRED);
+      if (credForm.editingId === cred.id) {
+        setCredForm(EMPTY_CRED);
+        setPendingCredAction(null);
+      }
       onNotify?.("info", "Доступ удалён", cred.label);
     } catch (err) {
       if (mountedRef.current) onNotify?.("error", "Не удалось удалить доступ", formatError(err));
     } finally {
       if (mountedRef.current) setDeletingCredId(null);
     }
+  };
+
+  const handleDeleteCredential = async (cred: T.CredentialSummary) => {
+    if (credForm.saving || submitting || pendingDefaultRetry) return;
+    if (hasUnsavedCredDraft && credForm.editingId === cred.id) {
+      setPendingCredAction({ type: "delete", cred });
+      return;
+    }
+    if (armedCredId !== cred.id) return setArmedCredId(cred.id);
+    await performDeleteCredential(cred);
+  };
+
+  const executeCredAction = (action: PendingCredAction) => {
+    setPendingCredAction(null);
+    setSubmitError(null);
+    if (action.type === "close") {
+      setCredForm(EMPTY_CRED);
+    } else if (action.type === "new") {
+      setCredForm({ ...EMPTY_CRED, open: true });
+    } else if (action.type === "edit") {
+      setCredForm({
+        ...EMPTY_CRED, open: true, editingId: action.cred.id,
+        label: action.cred.label, origin: action.cred.origin_pattern, username: action.cred.username, notes: action.cred.notes,
+      });
+    } else if (action.type === "delete") {
+      setCredForm(EMPTY_CRED);
+      void performDeleteCredential(action.cred);
+    }
+  };
+
+  const requestCredAction = (action: PendingCredAction) => {
+    if (credForm.saving || submitting || pendingDefaultRetry) return;
+    if (action.type === "edit" && credForm.open && credForm.editingId === action.cred.id) return;
+    if (hasUnsavedCredDraft) {
+      setPendingCredAction(action);
+      return;
+    }
+    executeCredAction(action);
   };
 
   const hasUnsavedCredDraft = (() => {
@@ -418,22 +481,34 @@ export function ProfileFormModal({
   })();
 
   const isBusy = submitting || credForm.saving;
-
-  useEffect(() => {
-    if (!isBusy) return;
-    const blockEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-      }
-    };
-    window.addEventListener("keydown", blockEscape, true);
-    return () => window.removeEventListener("keydown", blockEscape, true);
-  }, [isBusy]);
+  const fieldsLocked = submitting || pendingDefaultRetry;
+  const fpPlatformMismatch = !isEdit && Boolean(fingerprint && fingerprint.platform_os !== platformOs);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting || loadingFp) return;
+
+    const submitInstanceKey = instanceKeyRef.current;
+    const isSameInstance = () => mountedRef.current && instanceKeyRef.current === submitInstanceKey;
+
+    if (!editingProfile && pendingDefaultRetry && createdProfileIdRef.current) {
+      setSubmitting(true); setSubmitError(null);
+      try {
+        await onSetDefaultAgentProfile?.(createdProfileIdRef.current);
+        if (isSameInstance()) {
+          setPendingDefaultRetry(false);
+          onClose();
+        }
+      } catch (err) {
+        if (isSameInstance()) {
+          setSubmitError(`Профиль создан, но не удалось назначить его профилем по умолчанию: ${formatError(err)}`);
+        }
+      } finally {
+        if (isSameInstance()) setSubmitting(false);
+      }
+      return;
+    }
+
     if (credForm.saving) {
       setSubmitError("Дождитесь завершения сохранения доступа на вкладке «Пароли»");
       setActiveTab("credentials");
@@ -444,13 +519,16 @@ export function ProfileFormModal({
       setActiveTab("credentials");
       return;
     }
+    if (fpPlatformMismatch) {
+      setSubmitError("Отпечаток не соответствует выбранной ОС. Сгенерируйте новый отпечаток.");
+      setActiveTab("fingerprint");
+      return;
+    }
     const cleanName = name.trim();
     if (!cleanName) { setSubmitError("Укажите название профиля"); setActiveTab("general"); return; }
 
-    const submitInstanceKey = instanceKeyRef.current;
-    const isSameInstance = () => mountedRef.current && instanceKeyRef.current === submitInstanceKey;
-
     setConfirmOpenExtensions(false);
+    setConfirmCloseModal(false);
     setSubmitting(true); setSubmitError(null);
     try {
       const proxyToSave = await resolveProxy();
@@ -478,7 +556,7 @@ export function ProfileFormModal({
           if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
         } else {
           proxyChanged = !proxiesEqual(proxyToSave, base.proxy);
-          if (proxyChanged || checkedResult) {
+          if (proxyChanged) {
             patch.proxy = proxyToSave;
             if (checkedResult) Object.assign(patch, proxyCheckPersistence(checkedResult));
             else patch.clear_proxy_error = true;
@@ -498,8 +576,12 @@ export function ProfileFormModal({
 
         const personaChanged = proxyChanged || fpChanged || patch.webrtc_policy !== undefined || patch.extensions !== undefined;
         if (hasPatchFields) {
-          await onUpdate(editingProfile.id, patch, { personaChanged, checkedProxyResult: checkedResult ?? undefined });
+          await onUpdate(editingProfile.id, patch, {
+            personaChanged,
+            checkedProxyResult: proxyChanged ? (checkedResult ?? undefined) : undefined,
+          });
           if (isSameInstance()) {
+            setProxyCheckedInModal(false);
             editBaselineRef.current = {
               ...base,
               name: cleanName,
@@ -602,18 +684,62 @@ export function ProfileFormModal({
   });
   const initSnapRef = useRef<string | null>(null);
   if (initSnapRef.current === null) initSnapRef.current = formSnapshot;
-  const isDirty = formSnapshot !== initSnapRef.current || hasUnsavedCredDraft || credForm.saving;
+  const isDirty = !pendingDefaultRetry && (formSnapshot !== initSnapRef.current || hasUnsavedCredDraft || credForm.saving);
 
   useEffect(() => {
     if (!isDirty && confirmOpenExtensions) setConfirmOpenExtensions(false);
-  }, [isDirty, confirmOpenExtensions]);
+    if (!isDirty && confirmCloseModal) setConfirmCloseModal(false);
+  }, [isDirty, confirmOpenExtensions, confirmCloseModal]);
 
-  const handleSafeClose = () => {
-    if (!isBusy) onClose();
+  useEffect(() => {
+    if ((!credForm.open || !hasUnsavedCredDraft) && pendingCredAction) setPendingCredAction(null);
+  }, [credForm.open, hasUnsavedCredDraft, pendingCredAction]);
+
+  const handleSafeClose = (fromEscape = false) => {
+    if (isBusy) return;
+    if (fromEscape && credForm.open) {
+      if (hasUnsavedCredDraft) {
+        setActiveTab("credentials");
+        setPendingCredAction({ type: "close" });
+      } else {
+        setCredForm(EMPTY_CRED);
+        setPendingCredAction(null);
+        setSubmitError(null);
+      }
+      return;
+    }
+    if (isDirty) {
+      setConfirmCloseModal(true);
+      return;
+    }
+    onClose();
   };
 
+  const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  escapeHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (isBusy) return;
+    if (confirmCloseModal) {
+      setConfirmCloseModal(false);
+      return;
+    }
+    if (pendingCredAction) {
+      setPendingCredAction(null);
+      return;
+    }
+    handleSafeClose(true);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => escapeHandlerRef.current(e);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
   const handleOpenExtensionsClick = () => {
-    if (isBusy || !onOpenExtensionsWorkspace) return;
+    if (isBusy || fieldsLocked || !onOpenExtensionsWorkspace) return;
     if (isDirty) {
       setConfirmOpenExtensions(true);
       return;
@@ -644,7 +770,7 @@ export function ProfileFormModal({
       closeLabel="Закрыть окно"
       sheetClassName="h-[min(640px,84vh)] max-h-[84vh]"
       bodyClassName="px-5 py-4 space-y-4"
-      onClose={handleSafeClose}
+      onClose={() => handleSafeClose(false)}
       closeDisabled={isBusy}
       onBackdropClick={() => !isBusy && !isDirty && onClose()}
       onSubmit={(e) => void handleSubmit(e)}
@@ -655,10 +781,11 @@ export function ProfileFormModal({
               key={t.id}
               type="button"
               role="tab"
+              disabled={fieldsLocked}
               aria-selected={activeTab === t.id}
               data-active={activeTab === t.id ? "true" : "false"}
-              onClick={() => setActiveTab(t.id)}
-              className="lg-segmented-item h-full px-2 text-[12px] truncate"
+              onClick={() => !fieldsLocked && setActiveTab(t.id)}
+              className="lg-segmented-item h-full px-2 text-[12px] truncate disabled:opacity-55 disabled:cursor-not-allowed"
             >
               {t.label}
             </button>
@@ -666,22 +793,42 @@ export function ProfileFormModal({
         </div>
       }
       banner={
-        submitError && (
-          <div className="px-5 pt-3 shrink-0">
-            <Callout tone="danger" icon={<AlertTriangle className="w-4 h-4" />} className="font-medium">{submitError}</Callout>
+        (submitError || confirmCloseModal) && (
+          <div className="px-5 pt-3 space-y-2 shrink-0">
+            {submitError && (
+              <Callout tone="danger" icon={<AlertTriangle className="w-4 h-4" />} className="font-medium">{submitError}</Callout>
+            )}
+            {confirmCloseModal && (
+              <Callout tone="warning" icon={<AlertTriangle className="w-4 h-4" />} className="text-[12px]">
+                <div className="space-y-2">
+                  <p className="font-medium">Есть несохранённые изменения. Закрыть окно без сохранения?</p>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => onClose()} className="lg-btn-danger">
+                      Закрыть без сохранения
+                    </button>
+                    <button type="button" onClick={() => setConfirmCloseModal(false)} className="lg-btn">
+                      Продолжить редактирование
+                    </button>
+                  </div>
+                </div>
+              </Callout>
+            )}
           </div>
         )
       }
       footer={
         <>
-          <button type="button" onClick={handleSafeClose} disabled={isBusy} className="lg-btn lg-btn-md">Отмена</button>
-          <button type="submit" disabled={submitting || loadingFp} className="lg-btn-primary lg-btn-md">
+          <button type="button" onClick={() => handleSafeClose(false)} disabled={isBusy} className="lg-btn lg-btn-md">
+            {pendingDefaultRetry ? "Закрыть" : "Отмена"}
+          </button>
+          <button type="submit" disabled={submitting || loadingFp || fpPlatformMismatch} className="lg-btn-primary lg-btn-md">
             {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isEdit ? <Check className="w-3.5 h-3.5 stroke-[2.4]" /> : <Plus className="w-3.5 h-3.5 stroke-[2.4]" />}
-            {isEdit ? "Сохранить" : pendingDefaultRetry ? "Повторить" : "Создать профиль"}
+            {isEdit ? "Сохранить" : pendingDefaultRetry ? "Повторить назначение по умолчанию" : "Создать профиль"}
           </button>
         </>
       }
     >
+      <fieldset disabled={fieldsLocked} className={`space-y-4 min-w-0 border-0 p-0 m-0 ${fieldsLocked ? "opacity-75 pointer-events-none" : ""}`}>
       {/* TAB 1: ОСНОВНОЕ */}
       {activeTab === "general" && (
         <>
@@ -816,6 +963,7 @@ export function ProfileFormModal({
                     </div>
                     <AppleSwitch
                       checked={selectedExts.includes(ext.id)}
+                      disabled={fieldsLocked}
                       ariaLabel={`Расширение ${ext.name}`}
                       onChange={() => setSelectedExts((p) => (p.includes(ext.id) ? p.filter((i) => i !== ext.id) : [...p, ext.id]))}
                     />
@@ -844,11 +992,14 @@ export function ProfileFormModal({
               <ProxyInput
                 value={proxyRaw}
                 onChange={(next) => { setProxyRaw(next); invalidateProxyCheck(); }}
-                savedProxy={editingProfile?.proxy ?? null}
+                savedProxy={editBaselineRef.current?.proxy ?? null}
+                defaultScheme={defaultScheme}
+                resetKey={instanceKey}
+                disabled={fieldsLocked}
                 placeholder="host:port:user:pass или socks5://user:pass@host:port"
                 className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
               />
-              <button type="button" disabled={!proxyRaw.trim() || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
+              <button type="button" disabled={fieldsLocked || !proxyRaw.trim() || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
                 {checkingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />}Проверить
               </button>
             </div>
@@ -1002,7 +1153,7 @@ export function ProfileFormModal({
             <div className="lg-section-group p-3.5 space-y-2.5">
               <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Шум и MV3-защита</div>
               {FP_TOGGLES.map(({ key, label }) => (
-                <SwitchRow key={key} label={label} checked={fingerprint[key]} onChange={(v) => setFingerprint((p) => (p ? { ...p, [key]: v } : p))} />
+                <SwitchRow key={key} label={label} disabled={fieldsLocked} checked={fingerprint[key]} onChange={(v) => setFingerprint((p) => (p ? { ...p, [key]: v } : p))} />
               ))}
             </div>
           )}
@@ -1028,7 +1179,7 @@ export function ProfileFormModal({
               <span className="text-[11px] font-medium tabular-nums text-[var(--text-tertiary)]">({credentials.length})</span>
             </div>
             {!credForm.open && (
-              <button type="button" onClick={() => setCredForm({ ...EMPTY_CRED, open: true })} className="lg-btn-tinted">
+              <button type="button" disabled={credForm.saving || fieldsLocked} onClick={() => requestCredAction({ type: "new" })} className="lg-btn-tinted">
                 <Plus className="w-3 h-3 stroke-[2.4]" />Добавить доступ
               </button>
             )}
@@ -1041,9 +1192,32 @@ export function ProfileFormModal({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{credForm.editingId ? "Редактировать доступ" : "Новый доступ"}</span>
-                <button type="button" onClick={() => { setCredForm(EMPTY_CRED); setSubmitError(null); }} disabled={credForm.saving} aria-label="Закрыть форму доступа" className="lg-btn-icon"><X className="w-3 h-3" /></button>
+                <button type="button" onClick={() => requestCredAction({ type: "close" })} disabled={credForm.saving} aria-label="Закрыть форму доступа" className="lg-btn-icon"><X className="w-3 h-3" /></button>
               </div>
               {credForm.error && <Callout tone="danger" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px] font-medium">{credForm.error}</Callout>}
+              {pendingCredAction && (
+                <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                  <div className="space-y-2">
+                    <p>
+                      {pendingCredAction.type === "edit"
+                        ? `В форме доступа есть несохранённые изменения. Сбросить черновик и открыть «${pendingCredAction.cred.label}»?`
+                        : pendingCredAction.type === "delete"
+                          ? `В форме доступа есть несохранённые изменения. Сбросить черновик и удалить «${pendingCredAction.cred.label}»?`
+                          : pendingCredAction.type === "new"
+                            ? "В форме доступа есть несохранённые изменения. Сбросить черновик и создать новый доступ?"
+                            : "В форме доступа есть несохранённые изменения. Закрыть форму без сохранения?"}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button type="button" onClick={() => executeCredAction(pendingCredAction)} className="lg-btn-danger">
+                        {pendingCredAction.type === "delete" ? "Удалить и сбросить" : "Сбросить черновик"}
+                      </button>
+                      <button type="button" onClick={() => setPendingCredAction(null)} className="lg-btn">
+                        Остаться
+                      </button>
+                    </div>
+                  </div>
+                </Callout>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {([
                   { key: "label", label: "Название *", placeholder: "Например: Suno", mono: false },
@@ -1054,6 +1228,7 @@ export function ProfileFormModal({
                     <label className="text-[11px] font-semibold text-[var(--text-secondary)]">{f.label}</label>
                     <input
                       type="text"
+                      disabled={credForm.saving}
                       value={credForm[f.key]}
                       onChange={(e) => setCredForm((p) => ({ ...p, [f.key]: e.target.value, error: null }))}
                       placeholder={f.placeholder}
@@ -1066,6 +1241,7 @@ export function ProfileFormModal({
                   <div className="relative">
                     <input
                       type={credForm.showPassword ? "text" : "password"}
+                      disabled={credForm.saving}
                       value={credForm.password}
                       onChange={(e) => setCredForm((p) => ({ ...p, password: e.target.value, error: null }))}
                       placeholder={credForm.editingId ? "Оставьте пустым, чтобы не менять" : "Введите пароль"}
@@ -1073,6 +1249,7 @@ export function ProfileFormModal({
                     />
                     <button
                       type="button"
+                      disabled={credForm.saving}
                       onClick={() => setCredForm((p) => ({ ...p, showPassword: !p.showPassword }))}
                       className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
                       title={credForm.showPassword ? "Скрыть пароль" : "Показать пароль"}
@@ -1087,6 +1264,7 @@ export function ProfileFormModal({
                 <label className="text-[11px] font-semibold text-[var(--text-secondary)]">Заметка (опционально)</label>
                 <input
                   type="text"
+                  disabled={credForm.saving}
                   value={credForm.notes}
                   onChange={(e) => setCredForm((p) => ({ ...p, notes: e.target.value }))}
                   placeholder="Подсказка для себя или агента (например: основной рабочий аккаунт)"
@@ -1094,7 +1272,7 @@ export function ProfileFormModal({
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-0.5">
-                <button type="button" onClick={() => { setCredForm(EMPTY_CRED); setSubmitError(null); }} disabled={credForm.saving} className="lg-btn">Отмена</button>
+                <button type="button" onClick={() => requestCredAction({ type: "close" })} disabled={credForm.saving} className="lg-btn">Отмена</button>
                 <button type="button" onClick={() => void handleSaveCredential()} disabled={credForm.saving} className="lg-btn-primary">
                   {credForm.saving ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3 stroke-[2.4]" />}
                   {credForm.editingId ? "Сохранить доступ" : "Добавить"}
@@ -1133,22 +1311,17 @@ export function ProfileFormModal({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        disabled={isDeleting}
+                        disabled={isDeleting || credForm.saving || fieldsLocked}
                         title="Редактировать доступ"
                         aria-label={`Редактировать доступ ${cred.label}`}
-                        onClick={() =>
-                          setCredForm({
-                            ...EMPTY_CRED, open: true, editingId: cred.id,
-                            label: cred.label, origin: cred.origin_pattern, username: cred.username, notes: cred.notes,
-                          })
-                        }
+                        onClick={() => requestCredAction({ type: "edit", cred })}
                         className="lg-btn-icon"
                       >
                         <Pencil className="w-3 h-3" />
                       </button>
                       <button
                         type="button"
-                        disabled={isDeleting}
+                        disabled={isDeleting || credForm.saving || fieldsLocked}
                         onClick={() => void handleDeleteCredential(cred)}
                         onBlur={() => isArmed && setArmedCredId(null)}
                         title={isArmed ? "Нажмите ещё раз для удаления" : "Удалить доступ"}
@@ -1177,6 +1350,7 @@ export function ProfileFormModal({
               label="Постоянный профиль (Keep Open)"
               hint="Автоматически запускается вместе с AntiDebrowser и не закрывается при отключении внешних агентов."
               checked={keepOpen}
+              disabled={fieldsLocked}
               onChange={setKeepOpen}
             />
             <SwitchRow
@@ -1185,7 +1359,7 @@ export function ProfileFormModal({
               label="Профиль по умолчанию для агентов"
               hint={blockAgentAccess ? "Недоступно, пока запрещён доступ агентам" : "Агент сможет открывать этот профиль без указания ID."}
               checked={isDefaultAgent && !blockAgentAccess}
-              disabled={blockAgentAccess}
+              disabled={fieldsLocked || blockAgentAccess}
               onChange={setIsDefaultAgent}
             />
             <SwitchRow
@@ -1194,6 +1368,7 @@ export function ProfileFormModal({
               label="Запретить доступ агентам (MCP)"
               hint="Скрыть профиль от ИИ-агентов и запретить подключение через MCP."
               checked={blockAgentAccess}
+              disabled={fieldsLocked}
               onChange={(next) => { setBlockAgentAccess(next); if (next) setIsDefaultAgent(false); }}
             />
           </div>
@@ -1205,7 +1380,7 @@ export function ProfileFormModal({
             </div>
             <div className="space-y-2.5">
               {CLEANUP_ITEMS.map(({ key, label, hint }) => (
-                <SwitchRow key={key} label={label} hint={hint} checked={closeCleanup[key]} onChange={(v) => setCloseCleanup((p) => ({ ...p, [key]: v }))} />
+                <SwitchRow key={key} label={label} hint={hint} disabled={fieldsLocked} checked={closeCleanup[key]} onChange={(v) => setCloseCleanup((p) => ({ ...p, [key]: v }))} />
               ))}
             </div>
           </div>
@@ -1241,6 +1416,7 @@ export function ProfileFormModal({
           )}
         </>
       )}
+      </fieldset>
     </ModalShell>
   );
 }

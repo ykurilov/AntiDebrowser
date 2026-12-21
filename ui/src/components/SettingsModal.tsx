@@ -47,7 +47,20 @@ const PACING_MODES: Array<{ id: T.PacingMode; label: string; description: string
 ];
 
 const FALLBACK_MCP_BIN = "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
-const FALLBACK_MCP_JSON = `{\n  "mcpServers": {\n    "antidebrowser": {\n      "command": "${FALLBACK_MCP_BIN}",\n      "args": []\n    }\n  }\n}`;
+const FALLBACK_MCP_JSON = JSON.stringify(
+  { mcpServers: { antidebrowser: { command: FALLBACK_MCP_BIN, args: ["serve"] } } },
+  null,
+  2,
+);
+
+const normalizeFsPath = (p: string) =>
+  p.trim().replace(/\/+$/, "").replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, "$1");
+
+const matchesPickedCustomPath = (executablePath: string, picked: string): boolean => {
+  const normExec = normalizeFsPath(executablePath);
+  const normPicked = normalizeFsPath(picked);
+  return Boolean(normPicked) && (normExec === normPicked || normExec.startsWith(`${normPicked}/`));
+};
 
 export function SettingsModal({
   initialTab = "runtime", settings, runtimes, downloadProgress,
@@ -115,15 +128,26 @@ export function SettingsModal({
   const handlePickCustomBinary = async () => {
     const picked = await api.pickFile({ title: "Выберите бинарник Chromium или .app" });
     if (!picked) return;
-    const previousCustomPath = (await api.getSettings()).custom_chromium_path;
-    await onSaveSettings({ custom_chromium_path: picked });
-    await onRefreshRuntimes();
-    if (!(await api.listRuntimes()).some((r) => r.id === "custom")) {
-      await onSaveSettings({ custom_chromium_path: previousCustomPath });
+    try {
+      const previousCustomPath = (await api.getSettings()).custom_chromium_path;
+      const saved = await onSaveSettings({ custom_chromium_path: picked });
+      if (!saved) return;
       await onRefreshRuntimes();
-      return onNotify("error", "Кастомный Chromium не подключён", "Выбранный путь не похож на исполняемый файл или .app Chromium");
+      const [latestSettings, list] = await Promise.all([api.getSettings(), api.listRuntimes()]);
+      const customRt = list.find((r) => r.id === "custom");
+      const matchesPicked =
+        Boolean(customRt) &&
+        latestSettings.custom_chromium_path === picked &&
+        matchesPickedCustomPath(customRt!.executable_path, picked);
+      if (!matchesPicked) {
+        await onSaveSettings({ custom_chromium_path: previousCustomPath });
+        await onRefreshRuntimes();
+        return onNotify("error", "Кастомный Chromium не подключён", "Выбранный путь не похож на исполняемый файл или .app Chromium");
+      }
+      onNotify("success", "Кастомный Chromium подключён", customRt!.executable_path);
+    } catch (err) {
+      onNotify("error", "Не удалось подключить кастомный Chromium", formatError(err));
     }
-    onNotify("success", "Кастомный Chromium подключён", picked);
   };
 
   const copyText = async (key: "dir" | "bin" | "json", text: string, title: string, desc?: string) => {

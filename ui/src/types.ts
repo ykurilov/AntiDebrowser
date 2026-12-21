@@ -43,6 +43,10 @@ export interface ProxyCheckResult {
   attempts: ProxyCheckAttempt[]; checked_at: number;
 }
 
+export interface ProxyCheckCommandResponse extends ProxyCheckResult {
+  persisted: boolean;
+}
+
 export interface UaChBrand { brand: string; version: string; }
 export interface GeolocationConfig { latitude: number; longitude: number; accuracy: number; manual: boolean; }
 
