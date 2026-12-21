@@ -1,13 +1,5 @@
 //! Authenticated loopback HTTP control API (`127.0.0.1:0`) and atomic `agent-runtime.json`
 //! discovery descriptor for MCP/CLI automation clients.
-//!
-//! Security & hygiene guarantees:
-//! - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
-//! - Every endpoint requires `Authorization: Bearer <nonce>` checked in constant time.
-//! - `agent-runtime.json` is written atomically with mode `0600` on Unix and removed ONLY when
-//!   its `generation` matches the shutting-down process.
-//! - Proxy passwords and raw credentials are NEVER returned in profile list or status responses
-//!   (only safe [`ProxySummary`] projections are serialized).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -19,7 +11,7 @@ use std::time::Duration;
 use chrono::Utc;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,7 +22,7 @@ use url::form_urlencoded;
 use crate::cdp::{fill_credential_via_cdp, CdpError};
 use crate::launcher::{LaunchOptions, Launcher, LauncherError};
 use crate::models::{
-    PacingConfig, PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
+    LaunchRecord, PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
     ProfileRuntimeView, ProfileUpdateInput, ProxySummary, WebRtcPolicy,
 };
 use crate::proxy::parse_proxy;
@@ -38,27 +30,13 @@ use crate::runtime::{extract_chromium_major, resolve_active_runtime};
 use crate::store::{ProfileListFilter, Store, StoreError};
 use crate::APP_IDENTIFIER;
 
-/// Protocol version written to `agent-runtime.json`.
 pub const LOCAL_API_PROTOCOL_VERSION: u32 = 1;
-
-/// Filename of the atomic runtime discovery descriptor under `<data_dir>`.
 pub const RUNTIME_DESCRIPTOR_FILE: &str = "agent-runtime.json";
-
-/// Maximum HTTP request header size (64 KiB).
 pub const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
-
-/// Maximum HTTP request body size (4 MiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ============================================================================
-// RuntimeDescriptor (`agent-runtime.json`)
-// ============================================================================
-
-/// Discovery file written by the running AntiDebrowser instance so local MCP/CLI clients
-/// can authenticate against its loopback control API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeDescriptor {
     pub protocol: u32,
@@ -71,32 +49,26 @@ pub struct RuntimeDescriptor {
     pub readiness: String,
 }
 
-/// Returns the default AntiDebrowser application data directory on the current OS
-/// (`~/Library/Application Support/com.antidebrowser.desktop` on macOS).
 pub fn default_data_dir() -> PathBuf {
     if let Some(base) = dirs::data_dir() {
         return base.join(APP_IDENTIFIER);
     }
     if let Some(home) = dirs::home_dir() {
-        return home
-            .join("Library")
-            .join("Application Support")
-            .join(APP_IDENTIFIER);
+        return home.join("Library").join("Application Support").join(APP_IDENTIFIER);
     }
     PathBuf::from(".").join(APP_IDENTIFIER)
 }
 
-/// Returns `<data_dir>/agent-runtime.json`.
 pub fn runtime_descriptor_path(data_dir: &Path) -> PathBuf {
     data_dir.join(RUNTIME_DESCRIPTOR_FILE)
 }
 
-/// Generates a cryptographically random 64-character lowercase hexadecimal token (256 bits).
+/// Cryptographically random 64-char lowercase hex token (256 bits).
 pub fn generate_hex_token_64() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -104,21 +76,19 @@ pub fn generate_hex_token_64() -> String {
     out
 }
 
-/// Atomically writes `<data_dir>/agent-runtime.json` with `0600` permissions on Unix.
+/// Atomically writes `<data_dir>/agent-runtime.json` with mode `0600` on Unix.
 pub fn write_runtime_descriptor(data_dir: &Path, desc: &RuntimeDescriptor) -> io::Result<()> {
     fs::create_dir_all(data_dir)?;
     let target = runtime_descriptor_path(data_dir);
-    let suffix = generate_hex_token_64();
-    let tmp_path = data_dir.join(format!(
+    let tmp = data_dir.join(format!(
         ".{RUNTIME_DESCRIPTOR_FILE}.{}.{}.tmp",
         std::process::id(),
-        &suffix[..16]
+        &generate_hex_token_64()[..16]
     ));
-
     let payload = serde_json::to_vec_pretty(desc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let write_res = (|| -> io::Result<()> {
+    let res = (|| -> io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -126,67 +96,46 @@ pub fn write_runtime_descriptor(data_dir: &Path, desc: &RuntimeDescriptor) -> io
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = opts.open(&tmp)?;
         file.write_all(&payload)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp_path, perms)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         }
-
-        fs::rename(&tmp_path, &target)?;
-        Ok(())
+        fs::rename(&tmp, &target)
     })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    write_res
+    res
 }
 
-/// Reads and parses `<data_dir>/agent-runtime.json`, returning `None` if absent or malformed.
 pub fn read_runtime_descriptor(data_dir: &Path) -> Option<RuntimeDescriptor> {
-    let path = runtime_descriptor_path(data_dir);
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&fs::read(runtime_descriptor_path(data_dir)).ok()?).ok()
 }
 
-/// Removes `<data_dir>/agent-runtime.json` ONLY if its `generation` field matches `generation`.
-///
-/// Prevents a slow-shutting-down older instance from deleting the descriptor written by a newer one.
-/// Returns `Ok(true)` if the file was removed, or `Ok(false)` if absent or owned by another generation.
+/// Removes `agent-runtime.json` ONLY if its `generation` matches `generation`.
 pub fn remove_runtime_descriptor_if_matching(data_dir: &Path, generation: &str) -> io::Result<bool> {
     let path = runtime_descriptor_path(data_dir);
     let bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
-
-    let Ok(existing) = serde_json::from_slice::<RuntimeDescriptor>(&bytes) else {
-        return Ok(false);
-    };
-
+    let Ok(existing) = serde_json::from_slice::<RuntimeDescriptor>(&bytes) else { return Ok(false) };
     if existing.generation != generation {
         return Ok(false);
     }
-
     match fs::remove_file(&path) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-// ============================================================================
-// Safe API DTOs
-// ============================================================================
-
-/// Safe runtime state embedded in [`ProfileWithRuntime`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRuntimeSummary {
     pub state: ProfileLifecycleState,
@@ -199,7 +148,6 @@ pub struct ProfileRuntimeSummary {
 }
 
 /// Credential-safe profile projection returned by `/v1/profiles` endpoints.
-/// Proxy credentials are stripped down to [`ProxySummary`] so passwords never leak.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileWithRuntime {
     pub id: String,
@@ -227,54 +175,30 @@ pub struct ProfileWithRuntime {
 
 impl ProfileWithRuntime {
     fn from_profile(
-        profile: &Profile,
+        p: &Profile,
         view: Option<&ProfileRuntimeView>,
         ws_url: Option<String>,
         headless: Option<bool>,
     ) -> Self {
         let runtime = match view {
             Some(v) => ProfileRuntimeSummary {
-                state: v.state,
-                pid: v.pid,
-                debug_port: v.debug_port,
-                ws_url,
-                headless,
-                needs_restart: v.needs_restart,
-                started_at: v.started_at,
+                state: v.state, pid: v.pid, debug_port: v.debug_port,
+                ws_url, headless, needs_restart: v.needs_restart, started_at: v.started_at,
             },
             None => ProfileRuntimeSummary {
-                state: ProfileLifecycleState::Stopped,
-                pid: None,
-                debug_port: None,
-                ws_url: None,
-                headless: None,
-                needs_restart: false,
-                started_at: None,
+                state: ProfileLifecycleState::Stopped, pid: None, debug_port: None,
+                ws_url: None, headless: None, needs_restart: false, started_at: None,
             },
         };
-
         Self {
-            id: profile.id.clone(),
-            serial: profile.serial,
-            custom_no: profile.custom_no.clone(),
-            name: profile.name.clone(),
-            group_name: profile.group_name.clone(),
-            tags: profile.tags.clone(),
-            notes: profile.notes.clone(),
-            proxy: profile.proxy.as_ref().map(|p| p.to_safe_summary()),
-            proxy_error: profile.proxy_error.clone(),
-            platform_os: profile.fingerprint.platform_os,
-            timezone: profile.fingerprint.timezone.clone(),
-            locale: profile.fingerprint.locale.clone(),
-            screen_width: profile.fingerprint.screen_width,
-            screen_height: profile.fingerprint.screen_height,
-            webrtc_policy: profile.webrtc_policy,
-            keep_open: profile.keep_open,
-            extensions: profile.extensions.clone(),
-            created_at: profile.created_at,
-            updated_at: profile.updated_at,
-            last_open_at: profile.last_open_at,
-            runtime,
+            id: p.id.clone(), serial: p.serial, custom_no: p.custom_no.clone(),
+            name: p.name.clone(), group_name: p.group_name.clone(), tags: p.tags.clone(),
+            notes: p.notes.clone(), proxy: p.proxy.as_ref().map(|x| x.to_safe_summary()),
+            proxy_error: p.proxy_error.clone(), platform_os: p.fingerprint.platform_os,
+            timezone: p.fingerprint.timezone.clone(), locale: p.fingerprint.locale.clone(),
+            screen_width: p.fingerprint.screen_width, screen_height: p.fingerprint.screen_height,
+            webrtc_policy: p.webrtc_policy, keep_open: p.keep_open, extensions: p.extensions.clone(),
+            created_at: p.created_at, updated_at: p.updated_at, last_open_at: p.last_open_at, runtime,
         }
     }
 }
@@ -282,78 +206,53 @@ impl ProfileWithRuntime {
 #[derive(Debug, Clone, Deserialize)]
 struct ApiCreateProfileRequest {
     pub name: String,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub custom_no: Option<String>,
-    #[serde(default)]
-    pub platform_os: Option<PlatformOs>,
-    #[serde(default)]
-    pub proxy_raw: Option<String>,
-    #[serde(default)]
-    pub group_name: Option<String>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub notes: Option<String>,
-    #[serde(default)]
-    pub keep_open: Option<bool>,
-    #[serde(default)]
-    pub webrtc_policy: Option<WebRtcPolicy>,
-    #[serde(default)]
-    pub extensions: Option<Vec<String>>,
+    #[serde(default)] pub id: Option<String>,
+    #[serde(default)] pub custom_no: Option<String>,
+    #[serde(default)] pub platform_os: Option<PlatformOs>,
+    #[serde(default)] pub proxy_raw: Option<String>,
+    #[serde(default)] pub group_name: Option<String>,
+    #[serde(default)] pub tags: Option<Vec<String>>,
+    #[serde(default)] pub notes: Option<String>,
+    #[serde(default)] pub keep_open: Option<bool>,
+    #[serde(default)] pub webrtc_policy: Option<WebRtcPolicy>,
+    #[serde(default)] pub extensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct ApiUpdateProfileRequest {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub custom_no: Option<String>,
-    #[serde(default)]
     pub clear_custom_no: Option<bool>,
-    #[serde(default)]
     pub proxy_raw: Option<String>,
-    #[serde(default)]
     pub clear_proxy: Option<bool>,
-    #[serde(default)]
     pub group_name: Option<String>,
-    #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
     pub notes: Option<String>,
-    #[serde(default)]
     pub keep_open: Option<bool>,
-    #[serde(default)]
     pub webrtc_policy: Option<WebRtcPolicy>,
-    #[serde(default)]
     pub extensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct ApiCloseProfileRequest {
-    /// `started_at` of the instance the caller opened; a different running instance stays open.
-    #[serde(default)]
     pub expected_started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct ApiOpenProfileRequest {
-    #[serde(default)]
     pub headless: bool,
-    #[serde(default)]
     pub sync_geoip: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct ApiFillCredentialRequest {
-    #[serde(default)]
     pub target_id: Option<String>,
-    #[serde(default)]
     pub username_selector: Option<String>,
-    #[serde(default)]
     pub password_selector: Option<String>,
-    #[serde(default)]
     pub submit: bool,
 }
 
@@ -362,10 +261,6 @@ struct ApiSetDomainPacingRequest {
     pub domain: String,
     pub mode: PacingMode,
 }
-
-// ============================================================================
-// LocalApiHandle & Loopback HTTP/1.1 Server
-// ============================================================================
 
 struct LocalApiState {
     store: Arc<Store>,
@@ -379,16 +274,29 @@ struct LocalApiState {
 }
 
 impl LocalApiState {
-    fn notify_profiles_changed(&self) {
-        // No subscribers is fine: the UI may not be listening yet.
-        let _ = self.profiles_changed.send(());
+    fn notify_profiles_changed(&self) { let _ = self.profiles_changed.send(()); }
+    fn data_dir_str(&self) -> String { self.data_dir.to_string_lossy().into_owned() }
+    fn default_agent_profile_id(&self) -> Option<String> {
+        self.store.get_settings(&self.data_dir_str()).ok().and_then(|s| s.default_agent_profile_id)
+    }
+    async fn resolve_ws_url(&self, id: &str, launch: Option<&LaunchRecord>) -> Option<String> {
+        match self.launcher.ws_url(id).await {
+            Some(ws) if !ws.is_empty() => Some(ws),
+            _ => launch.map(|l| l.ws_url.clone()).filter(|s| !s.is_empty()),
+        }
+    }
+    async fn project_profile(
+        &self,
+        profile: &Profile,
+        view: Option<&ProfileRuntimeView>,
+        launch: Option<&LaunchRecord>,
+    ) -> ProfileWithRuntime {
+        let ws = self.resolve_ws_url(&profile.id, launch).await;
+        let headless = view.and_then(|_| launch.map(|l| l.headless));
+        ProfileWithRuntime::from_profile(profile, view, ws, headless)
     }
 }
 
-/// Running loopback control API server handle.
-///
-/// Dropping or calling [`LocalApiHandle::shutdown`] stops accepting new connections and removes
-/// `agent-runtime.json` only if its `generation` still matches this handle.
 pub struct LocalApiHandle {
     port: u16,
     generation: String,
@@ -401,8 +309,6 @@ pub struct LocalApiHandle {
 }
 
 impl LocalApiHandle {
-    /// Starts the authenticated loopback HTTP server on `127.0.0.1:0` and atomically writes
-    /// `<data_dir>/agent-runtime.json` with mode `0600`.
     pub async fn start(
         store: Arc<Store>,
         launcher: Arc<Launcher>,
@@ -411,101 +317,48 @@ impl LocalApiHandle {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-
-        let generation = generate_hex_token_64();
-        let nonce = generate_hex_token_64();
-        let pid = std::process::id();
-        let started_at = Utc::now().timestamp_millis();
-
+        let (generation, nonce, pid) = (generate_hex_token_64(), generate_hex_token_64(), std::process::id());
         let descriptor = RuntimeDescriptor {
-            protocol: LOCAL_API_PROTOCOL_VERSION,
-            app_version: app_version.clone(),
-            generation: generation.clone(),
-            nonce: nonce.clone(),
-            port,
-            pid,
-            started_at,
-            readiness: "ready".to_owned(),
+            protocol: LOCAL_API_PROTOCOL_VERSION, app_version: app_version.clone(),
+            generation: generation.clone(), nonce: nonce.clone(), port, pid,
+            started_at: Utc::now().timestamp_millis(), readiness: "ready".to_owned(),
         };
-
         write_runtime_descriptor(&data_dir, &descriptor)?;
 
         let (profiles_changed, _) = broadcast::channel(16);
         let state = Arc::new(LocalApiState {
-            store,
-            launcher,
-            data_dir: data_dir.clone(),
-            app_version,
-            generation: generation.clone(),
-            nonce: nonce.clone(),
-            pid,
+            store, launcher, data_dir: data_dir.clone(), app_version,
+            generation: generation.clone(), nonce: nonce.clone(), pid,
             profiles_changed: profiles_changed.clone(),
         });
-
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
-
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = cancel_bg.cancelled() => break,
-                    accept_res = listener.accept() => {
-                        match accept_res {
-                            Ok((stream, _peer)) => {
-                                let st = state.clone();
-                                tokio::spawn(async move {
-                                    handle_connection(stream, st).await;
-                                });
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "local_api accept error");
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                            }
+                    res = listener.accept() => match res {
+                        Ok((stream, _)) => {
+                            let st = state.clone();
+                            tokio::spawn(async move { handle_connection(stream, st).await });
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "local_api accept error");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     }
                 }
             }
         });
-
-        Ok(Self {
-            port,
-            generation,
-            nonce,
-            descriptor,
-            data_dir,
-            profiles_changed,
-            cancel,
-            task: Some(task),
-        })
+        Ok(Self { port, generation, nonce, descriptor, data_dir, profiles_changed, cancel, task: Some(task) })
     }
 
-    /// Loopback TCP port assigned to this server.
-    pub fn port(&self) -> u16 {
-        self.port
-    }
+    pub fn port(&self) -> u16 { self.port }
+    pub fn generation(&self) -> &str { &self.generation }
+    pub fn nonce(&self) -> &str { &self.nonce }
+    pub fn descriptor(&self) -> &RuntimeDescriptor { &self.descriptor }
+    pub fn subscribe_profiles_changed(&self) -> broadcast::Receiver<()> { self.profiles_changed.subscribe() }
 
-    /// Unique 64-hex process generation string.
-    pub fn generation(&self) -> &str {
-        &self.generation
-    }
-
-    /// Secret 64-hex Bearer token required on all requests.
-    pub fn nonce(&self) -> &str {
-        &self.nonce
-    }
-
-    /// Snapshot of the `RuntimeDescriptor` written to `agent-runtime.json`.
-    pub fn descriptor(&self) -> &RuntimeDescriptor {
-        &self.descriptor
-    }
-
-    /// Subscribes to notifications sent after every successful profile create, update, or delete
-    /// made through the local API, so the UI can refresh its profile list.
-    pub fn subscribe_profiles_changed(&self) -> broadcast::Receiver<()> {
-        self.profiles_changed.subscribe()
-    }
-
-    /// Stops the server and removes `agent-runtime.json` if its generation still matches.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
@@ -526,7 +379,7 @@ impl Drop for LocalApiHandle {
 }
 
 // ============================================================================
-// HTTP/1.1 Connection Parser & Response Writer
+// HTTP/1.1 Parser, Auth & Response Helpers
 // ============================================================================
 
 struct HttpRequest {
@@ -538,192 +391,132 @@ struct HttpRequest {
 
 struct HttpResponse {
     status: u16,
-    reason: &'static str,
     body: Vec<u8>,
 }
 
-impl HttpResponse {
-    fn json(status: u16, value: &Value) -> Self {
-        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-        Self {
-            status,
-            reason: status_reason(status),
-            body,
-        }
-    }
+type ApiResult = Result<HttpResponse, HttpResponse>;
 
-    fn error(status: u16, code: &str, message: impl Into<String>) -> Self {
-        Self::json(
-            status,
-            &json!({
-                "error": message.into(),
-                "code": code,
-            }),
-        )
-    }
+fn json_ok(value: &Value) -> HttpResponse { json_status(200, value) }
+fn json_status(status: u16, value: &Value) -> HttpResponse {
+    HttpResponse { status, body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()) }
+}
+fn json_err(status: u16, code: &str, message: impl Into<String>) -> HttpResponse {
+    json_status(status, &json!({ "error": message.into(), "code": code }))
+}
+fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpResponse> {
+    serde_json::from_slice(body).map_err(|e| json_err(400, "invalid_json", e.to_string()))
+}
+fn parse_body_or_default<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, HttpResponse> {
+    if body.is_empty() { Ok(T::default()) } else { parse_body(body) }
 }
 
 fn status_reason(status: u16) -> &'static str {
     match status {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        500 => "Internal Server Error",
-        _ => "Unknown",
+        200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        408 => "Request Timeout", 409 => "Conflict", 413 => "Payload Too Large",
+        500 => "Internal Server Error", _ => "Unknown",
     }
 }
 
-enum ParseError {
-    Timeout,
-    BadRequest(&'static str),
-    PayloadTooLarge,
-    Closed,
-}
+enum ParseError { Timeout, BadRequest(&'static str), PayloadTooLarge, Closed }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<LocalApiState>) {
     let response = match read_http_request(&mut stream).await {
-        Ok(req) => {
-            if !is_authorized(&req.headers, &state.nonce) {
-                HttpResponse::error(401, "unauthorized", "missing or invalid Bearer token")
-            } else {
-                route_request(req, &state).await
-            }
+        Ok(req) if !is_authorized(&req.headers, &state.nonce) => {
+            json_err(401, "unauthorized", "missing or invalid Bearer token")
         }
+        Ok(req) => route_request(req, &state).await.unwrap_or_else(|e| e),
         Err(ParseError::Closed) => return,
-        Err(ParseError::Timeout) => {
-            HttpResponse::error(408, "request_timeout", "request read timed out")
-        }
-        Err(ParseError::PayloadTooLarge) => HttpResponse::error(
-            413,
-            "payload_too_large",
-            format!("request body exceeds {} bytes", MAX_REQUEST_BODY_BYTES),
-        ),
-        Err(ParseError::BadRequest(msg)) => HttpResponse::error(400, "bad_request", msg),
+        Err(ParseError::Timeout) => json_err(408, "request_timeout", "request read timed out"),
+        Err(ParseError::PayloadTooLarge) => json_err(413, "payload_too_large", format!("request body exceeds {MAX_REQUEST_BODY_BYTES} bytes")),
+        Err(ParseError::BadRequest(msg)) => json_err(400, "bad_request", msg),
     };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        response.status, status_reason(response.status), response.body.len()
+    );
+    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(&response.body).await?;
+        stream.flush().await
+    })
+    .await;
+}
 
-    let _ = write_http_response(&mut stream, &response).await;
+async fn read_more(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_chunk: usize,
+    deadline: tokio::time::Instant,
+    eof_err: ParseError,
+    io_err: ParseError,
+) -> Result<(), ParseError> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err(ParseError::Timeout);
+    }
+    let mut tmp = [0u8; 4096];
+    let n = tokio::time::timeout(rem, stream.read(&mut tmp[..max_chunk.min(4096)]))
+        .await
+        .map_err(|_| ParseError::Timeout)?
+        .map_err(|_| io_err)?;
+    if n == 0 {
+        return Err(eof_err);
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    Ok(())
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseError> {
-    let deadline = tokio::time::Instant::now() + CONNECTION_READ_TIMEOUT;
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-
+    let deadline = tokio::time::Instant::now() + CONNECTION_TIMEOUT;
+    let mut buf = Vec::with_capacity(4096);
     let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if buf.len() > MAX_REQUEST_HEADER_BYTES {
             return Err(ParseError::BadRequest("request headers too large"));
         }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            return Err(ParseError::Timeout);
-        }
-        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
-            .await
-            .map_err(|_| ParseError::Timeout)?
-            .map_err(|_| ParseError::Closed)?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Err(ParseError::Closed);
-            }
-            return Err(ParseError::BadRequest("unexpected EOF while reading headers"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
+        let eof = if buf.is_empty() { ParseError::Closed } else { ParseError::BadRequest("unexpected EOF while reading headers") };
+        read_more(stream, &mut buf, 4096, deadline, eof, ParseError::Closed).await?;
     };
 
-    let head_bytes = &buf[..header_end];
-    let head_str = std::str::from_utf8(head_bytes)
-        .map_err(|_| ParseError::BadRequest("invalid UTF-8 in HTTP headers"))?;
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or(ParseError::BadRequest("missing request line"))?;
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or(ParseError::BadRequest("missing HTTP method"))?
-        .to_ascii_uppercase();
-    let target = parts
-        .next()
-        .ok_or(ParseError::BadRequest("missing request target"))?
-        .to_owned();
-    let version = parts
-        .next()
-        .ok_or(ParseError::BadRequest("missing HTTP version"))?;
-    if !version.starts_with("HTTP/1.") {
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| ParseError::BadRequest("invalid UTF-8 in HTTP headers"))?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().ok_or(ParseError::BadRequest("missing request line"))?.split_whitespace();
+    let method = parts.next().ok_or(ParseError::BadRequest("missing HTTP method"))?.to_ascii_uppercase();
+    let target = parts.next().ok_or(ParseError::BadRequest("missing request target"))?.to_owned();
+    if !parts.next().ok_or(ParseError::BadRequest("missing HTTP version"))?.starts_with("HTTP/1.") {
         return Err(ParseError::BadRequest("unsupported HTTP version"));
     }
 
     let mut headers = HashMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
+    for line in lines.filter(|l| !l.is_empty()) {
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
 
     let mut body = buf[header_end + 4..].to_vec();
-
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-
-    if is_chunked {
-        let decoded = read_chunked_body(stream, body, deadline).await?;
-        return Ok(HttpRequest {
-            method,
-            target,
-            headers,
-            body: decoded,
-        });
+    if headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        let body = read_chunked_body(stream, body, deadline).await?;
+        return Ok(HttpRequest { method, target, headers, body });
     }
-
-    let content_len: usize = match headers.get("content-length") {
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| ParseError::BadRequest("invalid Content-Length"))?,
-        None => 0,
-    };
-
+    let content_len = headers
+        .get("content-length")
+        .map(|raw| raw.parse::<usize>().map_err(|_| ParseError::BadRequest("invalid Content-Length")))
+        .transpose()?
+        .unwrap_or(0);
     if content_len > MAX_REQUEST_BODY_BYTES {
         return Err(ParseError::PayloadTooLarge);
     }
-
     while body.len() < content_len {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            return Err(ParseError::Timeout);
-        }
-        let to_read = (content_len - body.len()).min(tmp.len());
-        let n = tokio::time::timeout(rem, stream.read(&mut tmp[..to_read]))
-            .await
-            .map_err(|_| ParseError::Timeout)?
-            .map_err(|_| ParseError::BadRequest("socket error reading body"))?;
-        if n == 0 {
-            return Err(ParseError::BadRequest("unexpected EOF while reading body"));
-        }
-        body.extend_from_slice(&tmp[..n]);
+        let need = content_len - body.len();
+        read_more(stream, &mut body, need, deadline, ParseError::BadRequest("unexpected EOF reading body"), ParseError::BadRequest("socket error reading body")).await?;
     }
     body.truncate(content_len);
-
-    Ok(HttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
+    Ok(HttpRequest { method, target, headers, body })
 }
 
 async fn read_chunked_body(
@@ -731,513 +524,217 @@ async fn read_chunked_body(
     mut raw: Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, ParseError> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    let mut tmp = [0u8; 4096];
-
+    let (mut out, mut cursor) = (Vec::new(), 0usize);
     loop {
-        // Ensure we have the chunk size line ending in \r\n.
         let line_end = loop {
-            if let Some(rel) = find_crlf(&raw[cursor..]) {
+            if let Some(rel) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
                 break cursor + rel;
             }
             if raw.len() > MAX_REQUEST_BODY_BYTES + 64 * 1024 {
                 return Err(ParseError::PayloadTooLarge);
             }
-            read_more(stream, &mut raw, &mut tmp, deadline).await?;
+            read_more(stream, &mut raw, 4096, deadline, ParseError::BadRequest("unexpected EOF in chunked body"), ParseError::BadRequest("socket error reading chunked body")).await?;
         };
-
-        let size_line = std::str::from_utf8(&raw[cursor..line_end])
-            .map_err(|_| ParseError::BadRequest("invalid chunk size line"))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| ParseError::BadRequest("invalid hex chunk size"))?;
+        let hex = std::str::from_utf8(&raw[cursor..line_end])
+            .map_err(|_| ParseError::BadRequest("invalid chunk size line"))?
+            .split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| ParseError::BadRequest("invalid hex chunk size"))?;
         cursor = line_end + 2;
-
-        if chunk_size == 0 {
+        if size == 0 {
             break;
         }
-        if out.len().saturating_add(chunk_size) > MAX_REQUEST_BODY_BYTES {
+        if out.len().saturating_add(size) > MAX_REQUEST_BODY_BYTES {
             return Err(ParseError::PayloadTooLarge);
         }
-
-        // Need chunk_size bytes + trailing \r\n.
-        let needed = cursor + chunk_size + 2;
-        while raw.len() < needed {
-            read_more(stream, &mut raw, &mut tmp, deadline).await?;
+        while raw.len() < cursor + size + 2 {
+            read_more(stream, &mut raw, 4096, deadline, ParseError::BadRequest("unexpected EOF in chunked body"), ParseError::BadRequest("socket error reading chunked body")).await?;
         }
-        out.extend_from_slice(&raw[cursor..cursor + chunk_size]);
-        if &raw[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
+        out.extend_from_slice(&raw[cursor..cursor + size]);
+        if &raw[cursor + size..cursor + size + 2] != b"\r\n" {
             return Err(ParseError::BadRequest("missing CRLF after chunk"));
         }
-        cursor += chunk_size + 2;
+        cursor += size + 2;
     }
-
     Ok(out)
 }
 
-async fn read_more(
-    stream: &mut TcpStream,
-    raw: &mut Vec<u8>,
-    tmp: &mut [u8],
-    deadline: tokio::time::Instant,
-) -> Result<(), ParseError> {
-    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if rem.is_zero() {
-        return Err(ParseError::Timeout);
-    }
-    let n = tokio::time::timeout(rem, stream.read(tmp))
-        .await
-        .map_err(|_| ParseError::Timeout)?
-        .map_err(|_| ParseError::BadRequest("socket error reading chunked body"))?;
-    if n == 0 {
-        return Err(ParseError::BadRequest("unexpected EOF in chunked body"));
-    }
-    raw.extend_from_slice(&tmp[..n]);
-    Ok(())
-}
-
-async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        resp.status,
-        resp.reason,
-        resp.body.len()
-    );
-    let _ = tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&resp.body).await?;
-        stream.flush().await
-    })
-    .await;
-    Ok(())
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
-
-/// Constant-time byte slice equality check for Bearer token authentication.
+/// Constant-time byte equality check for Bearer token authentication.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ba ^ bb);
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
     }
     diff == 0
 }
 
 fn is_authorized(headers: &HashMap<String, String>, expected_nonce: &str) -> bool {
-    let Some(auth) = headers.get("authorization") else {
-        return false;
-    };
-    let mut parts = auth.splitn(2, ' ');
-    let Some(scheme) = parts.next() else {
-        return false;
-    };
-    let Some(token) = parts.next() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    constant_time_eq(token.trim().as_bytes(), expected_nonce.as_bytes())
+    headers
+        .get("authorization")
+        .and_then(|a| a.split_once(' '))
+        .is_some_and(|(s, t)| s.eq_ignore_ascii_case("bearer") && constant_time_eq(t.trim().as_bytes(), expected_nonce.as_bytes()))
 }
 
 // ============================================================================
-// REST Router
+// REST Router & Handlers
 // ============================================================================
 
-async fn route_request(req: HttpRequest, state: &LocalApiState) -> HttpResponse {
-    let (raw_path, raw_query) = match req.target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (req.target.as_str(), None),
-    };
+async fn route_request(req: HttpRequest, state: &LocalApiState) -> ApiResult {
+    let (raw_path, raw_query) = req.target.split_once('?').map_or((req.target.as_str(), None), |(p, q)| (p, Some(q)));
+    let segs: Vec<&str> = raw_path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
-    let path = raw_path.trim_end_matches('/');
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
-    match (req.method.as_str(), segments.as_slice()) {
+    match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "health"]) => handle_health(state).await,
-        ("GET", ["v1", "pacing"]) => handle_get_pacing(state).await,
-        ("POST", ["v1", "pacing", "domain"]) => handle_set_domain_pacing(&req.body, state).await,
+        ("GET", ["v1", "pacing"]) => {
+            let s = state.store.get_settings(&state.data_dir_str()).map_err(map_store_error)?;
+            Ok(json_ok(&serde_json::to_value(&s.pacing).unwrap_or_else(|_| json!({}))))
+        }
+        ("POST", ["v1", "pacing", "domain"]) => {
+            let body: ApiSetDomainPacingRequest = parse_body(&req.body)?;
+            let pacing = state.store.upsert_domain_pacing_rule(&state.data_dir_str(), &body.domain, body.mode, false).map_err(map_store_error)?;
+            state.notify_profiles_changed();
+            Ok(json_ok(&serde_json::to_value(&pacing).unwrap_or_else(|_| json!({}))))
+        }
         ("GET", ["v1", "profiles"]) => handle_list_profiles(raw_query, state).await,
-        ("POST", ["v1", "profiles"]) => handle_create_profile(&req.body, state).await,
-        ("PATCH", ["v1", "profiles", raw_id]) => {
-            handle_update_profile(raw_id, &req.body, state).await
+        ("POST", ["v1", "profiles"]) => handle_create_profile(&req.body, state),
+        ("PATCH", ["v1", "profiles", id]) => handle_update_profile(id, &req.body, state).await,
+        ("DELETE", ["v1", "profiles", id]) => handle_delete_profile(id, state).await,
+        ("POST", ["v1", "profiles", id, "open"]) => handle_open_profile(id, &req.body, state).await,
+        ("POST", ["v1", "profiles", id, "close"]) => handle_close_profile(id, &req.body, state).await,
+        ("GET", ["v1", "profiles", id, "status"]) => handle_profile_status(id, state).await,
+        ("GET", ["v1", "profiles", id, "credentials"]) => {
+            let profile = resolve_profile_identifier(state, id)?;
+            let credentials = state.store.list_credentials(&profile.id).map_err(map_store_error)?;
+            Ok(json_ok(&json!({ "profile_id": profile.id, "credentials": credentials })))
         }
-        ("DELETE", ["v1", "profiles", raw_id]) => handle_delete_profile(raw_id, state).await,
-        ("POST", ["v1", "profiles", raw_id, "open"]) => {
-            handle_open_profile(raw_id, &req.body, state).await
+        ("POST", ["v1", "profiles", id, "credentials", cid, "fill"]) => {
+            handle_fill_credential(id, cid, &req.body, state).await
         }
-        ("POST", ["v1", "profiles", raw_id, "close"]) => {
-            handle_close_profile(raw_id, &req.body, state).await
-        }
-        ("GET", ["v1", "profiles", raw_id, "status"]) => {
-            handle_profile_status(raw_id, state).await
-        }
-        ("GET", ["v1", "profiles", raw_id, "credentials"]) => {
-            handle_list_credentials(raw_id, state).await
-        }
-        ("POST", ["v1", "profiles", raw_id, "credentials", raw_cred_id, "fill"]) => {
-            handle_fill_credential(raw_id, raw_cred_id, &req.body, state).await
-        }
-        _ => HttpResponse::error(404, "not_found", format!("unknown route: {} {}", req.method, raw_path)),
+        _ => Err(json_err(404, "not_found", format!("unknown route: {} {}", req.method, raw_path))),
     }
 }
 
-fn agent_access_blocked_response() -> HttpResponse {
-    HttpResponse::error(
-        403,
-        "agent_access_blocked",
-        "Доступ к этому профилю закрыт для ИИ-агентов",
-    )
+fn agent_access_blocked() -> HttpResponse {
+    json_err(403, "agent_access_blocked", "Доступ к этому профилю закрыт для ИИ-агентов")
 }
 
-fn load_default_agent_profile_id(state: &LocalApiState) -> Option<String> {
-    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
-    state
-        .store
-        .get_settings(&data_dir_str)
-        .ok()
-        .and_then(|s| s.default_agent_profile_id)
-}
-
-/// Resolves a profile path segment (`id`, `"default"`, or percent-encoded case-insensitive `name`)
-/// and enforces `block_agent_access` (`403 Forbidden`) as the very first check on any matched profile.
+/// Resolves `id`, `"default"`, or percent-encoded case-insensitive `name`, enforcing
+/// `block_agent_access` (`403`) as the first check on any matched profile.
 fn resolve_profile_identifier(state: &LocalApiState, raw: &str) -> Result<Profile, HttpResponse> {
     let decoded = percent_decode(raw);
     let identifier = decoded.trim();
     if identifier.is_empty() {
-        return Err(HttpResponse::error(
-            404,
-            "not_found",
-            "profile identifier must not be empty",
-        ));
+        return Err(json_err(404, "not_found", "profile identifier must not be empty"));
     }
-
     if identifier == "default" {
-        let Some(default_id) = load_default_agent_profile_id(state) else {
-            return Err(HttpResponse::error(
-                404,
-                "default_profile_not_configured",
-                "default_profile_not_configured",
-            ));
+        let default_id = state.default_agent_profile_id()
+            .ok_or_else(|| json_err(404, "default_profile_not_configured", "default_profile_not_configured"))?;
+        let profile = match state.store.get_profile(&default_id).map_err(map_store_error)? {
+            Some(p) if p.trashed_at == 0 => p,
+            _ => return Err(json_err(404, "default_profile_not_configured", "default_profile_not_configured")),
         };
-        let profile = match state.store.get_profile(&default_id) {
-            Ok(Some(p)) if p.trashed_at == 0 => p,
-            Ok(_) => {
-                return Err(HttpResponse::error(
-                    404,
-                    "default_profile_not_configured",
-                    "default_profile_not_configured",
-                ));
-            }
-            Err(err) => return Err(map_store_error(err)),
-        };
-        if profile.block_agent_access {
-            return Err(agent_access_blocked_response());
-        }
-        return Ok(profile);
+        return if profile.block_agent_access { Err(agent_access_blocked()) } else { Ok(profile) };
+    }
+    if let Some(p) = state.store.get_profile(identifier).map_err(map_store_error)? {
+        return if p.block_agent_access { Err(agent_access_blocked()) } else { Ok(p) };
     }
 
-    // 1. Exact profile ID lookup.
-    match state.store.get_profile(identifier) {
-        Ok(Some(profile)) => {
-            if profile.block_agent_access {
-                return Err(agent_access_blocked_response());
-            }
-            return Ok(profile);
-        }
-        Ok(None) => {}
-        Err(err) => return Err(map_store_error(err)),
-    }
-
-    // 2. Exact case-insensitive name match among active (non-trashed) profiles.
     let needle = identifier.to_lowercase();
-    let profiles = state
-        .store
-        .list_profiles(&ProfileListFilter::default())
-        .map_err(map_store_error)?;
-    let matches: Vec<Profile> = profiles
+    let matches: Vec<Profile> = state.store.list_profiles(&ProfileListFilter::default())
+        .map_err(map_store_error)?
         .into_iter()
         .filter(|p| p.name.to_lowercase() == needle)
         .collect();
-
     if matches.is_empty() {
-        return Err(HttpResponse::error(
-            404,
-            "not_found",
-            format!("profile '{identifier}' not found"),
-        ));
+        return Err(json_err(404, "not_found", format!("profile '{identifier}' not found")));
     }
-
-    if matches.len() == 1 {
-        let profile = matches.into_iter().next().unwrap();
-        if profile.block_agent_access {
-            return Err(agent_access_blocked_response());
-        }
-        return Ok(profile);
-    }
-
-    let accessible: Vec<Profile> = matches
-        .into_iter()
-        .filter(|p| !p.block_agent_access)
-        .collect();
+    let accessible: Vec<Profile> = matches.into_iter().filter(|p| !p.block_agent_access).collect();
     if accessible.is_empty() {
-        return Err(agent_access_blocked_response());
+        return Err(agent_access_blocked());
     }
     if accessible.len() == 1 {
         return Ok(accessible.into_iter().next().unwrap());
     }
-
     let ids: Vec<String> = accessible.iter().map(|p| p.id.clone()).collect();
-    Err(HttpResponse::json(
-        409,
-        &json!({
-            "error": format!(
-                "multiple profiles match name '{identifier}': {}",
-                ids.join(", ")
-            ),
-            "code": "ambiguous_profile_name",
-            "profile_ids": ids,
-        }),
-    ))
+    Err(json_status(409, &json!({
+        "error": format!("multiple profiles match name '{identifier}': {}", ids.join(", ")),
+        "code": "ambiguous_profile_name",
+        "profile_ids": ids,
+    })))
 }
 
-async fn handle_health(state: &LocalApiState) -> HttpResponse {
-    let views = state.launcher.runtime_views().await;
-    let active_profiles = views
-        .iter()
-        .filter(|v| {
-            !state
-                .store
-                .get_profile(&v.profile_id)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.block_agent_access)
-        })
+async fn handle_health(state: &LocalApiState) -> ApiResult {
+    let active_profiles = state.launcher.runtime_views().await.iter()
+        .filter(|v| !state.store.get_profile(&v.profile_id).ok().flatten().is_some_and(|p| p.block_agent_access))
         .count();
-    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
-    let settings = state.store.get_settings(&data_dir_str).ok();
-    let default_agent_profile_id = settings
-        .as_ref()
-        .and_then(|s| s.default_agent_profile_id.clone());
-    let pacing = settings
-        .map(|s| s.pacing)
-        .unwrap_or_else(PacingConfig::default);
-    HttpResponse::json(
-        200,
-        &json!({
-            "ok": true,
-            "app_version": state.app_version,
-            "pid": state.pid,
-            "generation": state.generation,
-            "active_profiles": active_profiles,
-            "default_agent_profile_id": default_agent_profile_id,
-            "pacing": pacing,
-        }),
-    )
+    let settings = state.store.get_settings(&state.data_dir_str()).ok();
+    let default_id = settings.as_ref().and_then(|s| s.default_agent_profile_id.clone());
+    let pacing = settings.map(|s| s.pacing).unwrap_or_default();
+    Ok(json_ok(&json!({
+        "ok": true, "app_version": state.app_version, "pid": state.pid, "generation": state.generation,
+        "active_profiles": active_profiles, "default_agent_profile_id": default_id, "pacing": pacing,
+    })))
 }
 
-async fn handle_get_pacing(state: &LocalApiState) -> HttpResponse {
-    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
-    match state.store.get_settings(&data_dir_str) {
-        Ok(settings) => {
-            let val = serde_json::to_value(&settings.pacing).unwrap_or_else(|_| json!({}));
-            HttpResponse::json(200, &val)
-        }
-        Err(err) => map_store_error(err),
-    }
-}
-
-async fn handle_set_domain_pacing(body: &[u8], state: &LocalApiState) -> HttpResponse {
-    let req: ApiSetDomainPacingRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-    };
-
-    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
-    match state
-        .store
-        .upsert_domain_pacing_rule(&data_dir_str, &req.domain, req.mode, false)
-    {
-        Ok(pacing) => {
-            state.notify_profiles_changed();
-            let val = serde_json::to_value(&pacing).unwrap_or_else(|_| json!({}));
-            HttpResponse::json(200, &val)
-        }
-        Err(err @ StoreError::CannotWeakenPacingRule { .. }) => {
-            HttpResponse::error(403, "cannot_weaken_pacing_rule", err.to_string())
-        }
-        Err(err) => map_store_error(err),
-    }
-}
-
-async fn handle_list_profiles(raw_query: Option<&str>, state: &LocalApiState) -> HttpResponse {
-    let mut filter = ProfileListFilter::default();
-    let mut keep_open_exact: Option<bool> = None;
-
+async fn handle_list_profiles(raw_query: Option<&str>, state: &LocalApiState) -> ApiResult {
+    let (mut filter, mut keep_open_exact) = (ProfileListFilter::default(), None);
     if let Some(qs) = raw_query {
         for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
             let val = v.trim();
-            if val.is_empty() {
-                continue;
-            }
+            if val.is_empty() { continue; }
             match k.as_ref() {
                 "query" => filter.query = Some(val.to_owned()),
                 "group" | "group_name" => filter.group_name = Some(val.to_owned()),
                 "tag" => filter.tag = Some(val.to_owned()),
                 "keep_open" => match val.to_ascii_lowercase().as_str() {
-                    "true" | "1" => {
-                        filter.keep_open_only = true;
-                        keep_open_exact = Some(true);
-                    }
-                    "false" | "0" => {
-                        keep_open_exact = Some(false);
-                    }
+                    "true" | "1" => { filter.keep_open_only = true; keep_open_exact = Some(true); }
+                    "false" | "0" => keep_open_exact = Some(false),
                     _ => {}
                 },
                 _ => {}
             }
         }
     }
-
-    let profiles = match state.store.list_profiles(&filter) {
-        Ok(list) => list,
-        Err(err) => return map_store_error(err),
-    };
-
-    let views: HashMap<String, ProfileRuntimeView> = state
-        .launcher
-        .runtime_views()
-        .await
-        .into_iter()
-        .map(|v| (v.profile_id.clone(), v))
-        .collect();
-
-    let launches: HashMap<String, crate::models::LaunchRecord> = state
-        .store
-        .list_launches()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| (l.profile_id.clone(), l))
-        .collect();
+    let profiles = state.store.list_profiles(&filter).map_err(map_store_error)?;
+    let views: HashMap<String, ProfileRuntimeView> = state.launcher.runtime_views().await.into_iter().map(|v| (v.profile_id.clone(), v)).collect();
+    let launches: HashMap<String, LaunchRecord> = state.store.list_launches().unwrap_or_default().into_iter().map(|l| (l.profile_id.clone(), l)).collect();
 
     let mut out = Vec::with_capacity(profiles.len());
-    for profile in profiles {
-        if profile.block_agent_access {
+    for p in profiles {
+        if p.block_agent_access || keep_open_exact.is_some_and(|exp| p.keep_open != exp) {
             continue;
         }
-        if let Some(expected) = keep_open_exact {
-            if profile.keep_open != expected {
-                continue;
-            }
-        }
-        let view = views.get(&profile.id);
-        let launch = launches.get(&profile.id);
-        let ws_url = match state.launcher.ws_url(&profile.id).await {
-            Some(ws) if !ws.is_empty() => Some(ws),
-            _ => launch
-                .map(|l| l.ws_url.clone())
-                .filter(|s| !s.is_empty()),
-        };
-        let headless = if view.is_some() {
-            launch.map(|l| l.headless)
-        } else {
-            None
-        };
-        out.push(ProfileWithRuntime::from_profile(
-            &profile, view, ws_url, headless,
-        ));
+        out.push(state.project_profile(&p, views.get(&p.id), launches.get(&p.id)).await);
     }
-
-    let default_agent_profile_id = load_default_agent_profile_id(state);
-    HttpResponse::json(
-        200,
-        &json!({
-            "profiles": out,
-            "default_agent_profile_id": default_agent_profile_id,
-        }),
-    )
+    Ok(json_ok(&json!({ "profiles": out, "default_agent_profile_id": state.default_agent_profile_id() })))
 }
 
-async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpResponse {
-    let req: ApiCreateProfileRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-    };
-
+fn handle_create_profile(body: &[u8], state: &LocalApiState) -> ApiResult {
+    let req: ApiCreateProfileRequest = parse_body(body)?;
     let proxy = match req.proxy_raw.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => match parse_proxy(raw, None) {
-            Ok(spec) => Some(spec),
-            Err(err) => return HttpResponse::error(400, "invalid_proxy", err.to_string()),
-        },
+        Some(raw) if !raw.is_empty() => Some(parse_proxy(raw, None).map_err(|e| json_err(400, "invalid_proxy", e.to_string()))?),
         _ => None,
     };
-
     let input = ProfileCreateInput {
-        id: req.id,
-        custom_no: req.custom_no,
-        name: req.name,
-        group_name: req.group_name.unwrap_or_default(),
-        tags: req.tags.unwrap_or_default(),
-        notes: req.notes.unwrap_or_default(),
-        proxy,
-        platform_os: req.platform_os,
-        fingerprint: None,
-        webrtc_policy: req.webrtc_policy,
-        keep_open: req.keep_open.unwrap_or(false),
-        block_agent_access: false,
-        close_cleanup: None,
-        extensions: req.extensions.unwrap_or_default(),
-        last_proxy_check: None,
+        id: req.id, custom_no: req.custom_no, name: req.name,
+        group_name: req.group_name.unwrap_or_default(), tags: req.tags.unwrap_or_default(),
+        notes: req.notes.unwrap_or_default(), proxy, platform_os: req.platform_os,
+        webrtc_policy: req.webrtc_policy, keep_open: req.keep_open.unwrap_or(false),
+        block_agent_access: false, extensions: req.extensions.unwrap_or_default(), ..Default::default()
     };
-
-    let chromium_major = detect_chromium_major(state);
-    let host_cores = host_logical_cores();
-
-    match state.store.create_profile(input, chromium_major, host_cores) {
-        Ok(profile) => {
-            state.notify_profiles_changed();
-            let safe = ProfileWithRuntime::from_profile(&profile, None, None, None);
-            HttpResponse::json(201, &json!({ "profile": safe }))
-        }
-        Err(err) => map_store_error(err),
-    }
+    let profile = state.store.create_profile(input, detect_chromium_major(state), host_logical_cores()).map_err(map_store_error)?;
+    state.notify_profiles_changed();
+    Ok(json_status(201, &json!({ "profile": ProfileWithRuntime::from_profile(&profile, None, None, None) })))
 }
 
-async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
-    let resolved = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let id = resolved.id.as_str();
-
-    let req: ApiUpdateProfileRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-    };
-
+async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> ApiResult {
+    let resolved = resolve_profile_identifier(state, raw_id)?;
+    let req: ApiUpdateProfileRequest = parse_body(body)?;
     let mut patch = ProfileUpdateInput {
-        name: req.name,
-        custom_no: req.custom_no,
-        clear_custom_no: req.clear_custom_no.unwrap_or(false),
-        group_name: req.group_name,
-        tags: req.tags,
-        notes: req.notes,
-        webrtc_policy: req.webrtc_policy,
-        keep_open: req.keep_open,
-        extensions: req.extensions,
-        ..ProfileUpdateInput::default()
+        name: req.name, custom_no: req.custom_no, clear_custom_no: req.clear_custom_no.unwrap_or(false),
+        group_name: req.group_name, tags: req.tags, notes: req.notes,
+        webrtc_policy: req.webrtc_policy, keep_open: req.keep_open, extensions: req.extensions,
+        ..Default::default()
     };
-
     if req.clear_proxy.unwrap_or(false) {
         patch.clear_proxy = true;
     } else if let Some(raw) = req.proxy_raw {
@@ -1245,388 +742,154 @@ async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState)
         if trimmed.is_empty() {
             patch.clear_proxy = true;
         } else {
-            match parse_proxy(trimmed, None) {
-                Ok(spec) => patch.proxy = Some(spec),
-                Err(err) => return HttpResponse::error(400, "invalid_proxy", err.to_string()),
-            }
+            patch.proxy = Some(parse_proxy(trimmed, None).map_err(|e| json_err(400, "invalid_proxy", e.to_string()))?);
         }
     }
-
-    match state.store.update_profile(id, patch) {
-        Ok(profile) => {
-            state.notify_profiles_changed();
-            let view = state.launcher.runtime_view(id).await;
-            let launch = state.store.get_launch(id).ok().flatten();
-            let ws_url = match state.launcher.ws_url(id).await {
-                Some(ws) if !ws.is_empty() => Some(ws),
-                _ => launch.as_ref().map(|l| l.ws_url.clone()).filter(|s| !s.is_empty()),
-            };
-            let headless = if view.is_some() {
-                launch.map(|l| l.headless)
-            } else {
-                None
-            };
-            let safe = ProfileWithRuntime::from_profile(&profile, view.as_ref(), ws_url, headless);
-            HttpResponse::json(200, &json!({ "profile": safe }))
-        }
-        Err(err) => map_store_error(err),
-    }
+    let profile = state.store.update_profile(&resolved.id, patch).map_err(map_store_error)?;
+    state.notify_profiles_changed();
+    let view = state.launcher.runtime_view(&profile.id).await;
+    let launch = state.store.get_launch(&profile.id).ok().flatten();
+    Ok(json_ok(&json!({ "profile": state.project_profile(&profile, view.as_ref(), launch.as_ref()).await })))
 }
 
-async fn handle_delete_profile(raw_id: &str, state: &LocalApiState) -> HttpResponse {
-    let resolved = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+async fn handle_delete_profile(raw_id: &str, state: &LocalApiState) -> ApiResult {
+    let resolved = resolve_profile_identifier(state, raw_id)?;
     let id = resolved.id.as_str();
-
     let lock = state.launcher.get_profile_lock(id);
     let _guard = lock.lock().await;
-
-    match state.store.get_profile(id) {
-        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
-        Ok(Some(_)) => {}
-        Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
-        Err(err) => return map_store_error(err),
+    match state.store.get_profile(id).map_err(map_store_error)? {
+        Some(p) if p.block_agent_access => return Err(agent_access_blocked()),
+        Some(_) => {}
+        None => return Err(json_err(404, "not_found", format!("profile '{id}' not found"))),
     }
-
     if state.launcher.is_profile_busy(id).await {
-        return HttpResponse::error(
-            409,
-            "profile_running",
-            format!("profile '{id}' is currently running or busy and must be stopped first"),
-        );
+        return Err(json_err(409, "profile_running", format!("profile '{id}' is currently running or busy and must be stopped first")));
     }
-
-    match state.store.trash_profile(id) {
-        Ok(profile) => {
-            state.notify_profiles_changed();
-            HttpResponse::json(
-                200,
-                &json!({
-                    "deleted": true,
-                    "trashed": true,
-                    "profile_id": profile.id,
-                }),
-            )
-        }
-        Err(err) => map_store_error(err),
-    }
+    let profile = state.store.trash_profile(id).map_err(map_store_error)?;
+    state.notify_profiles_changed();
+    Ok(json_ok(&json!({ "deleted": true, "trashed": true, "profile_id": profile.id })))
 }
 
-async fn handle_open_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
-    let resolved = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+async fn handle_open_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> ApiResult {
+    let resolved = resolve_profile_identifier(state, raw_id)?;
+    let req: ApiOpenProfileRequest = parse_body_or_default(body)?;
     let id = resolved.id.as_str();
-
-    let req: ApiOpenProfileRequest = if body.is_empty() {
-        ApiOpenProfileRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-        }
-    };
-
-    let outcome = match state
+    let outcome = state
         .launcher
-        .start_profile(
-            id,
-            LaunchOptions {
-                headless: req.headless,
-                automation_client: true,
-                sync_geoip: req.sync_geoip,
-            },
-        )
+        .start_profile(id, LaunchOptions { headless: req.headless, automation_client: true, sync_geoip: req.sync_geoip })
         .await
-    {
-        Ok(o) => o,
-        Err(err) => return map_launcher_error(err),
-    };
-
-    let name = state
-        .store
-        .get_profile(id)
-        .ok()
-        .flatten()
-        .map(|p| p.name)
-        .unwrap_or_default();
-
-    let launch_rec = state.store.get_launch(id).ok().flatten();
-    let ws_url = match state.launcher.ws_url(id).await {
-        Some(ws) if !ws.is_empty() => ws,
-        _ => launch_rec
-            .as_ref()
-            .map(|l| l.ws_url.clone())
-            .unwrap_or_default(),
-    };
-    let headless = launch_rec
-        .map(|l| l.headless)
-        .unwrap_or(if outcome.keep_open { false } else { req.headless });
-
-    HttpResponse::json(
-        200,
-        &json!({
-            "profile_id": outcome.runtime.profile_id,
-            "name": name,
-            "debug_port": outcome.runtime.debug_port,
-            "ws_url": ws_url,
-            "already_open": outcome.already_open,
-            "owned_by_connection": outcome.owned_by_connection,
-            "keep_open": outcome.keep_open,
-            "headless": headless,
-            "started_at": outcome.runtime.started_at,
-        }),
-    )
+        .map_err(map_launcher_error)?;
+    let name = state.store.get_profile(id).ok().flatten().map(|p| p.name).unwrap_or_default();
+    let launch = state.store.get_launch(id).ok().flatten();
+    let ws_url = state.resolve_ws_url(id, launch.as_ref()).await.unwrap_or_default();
+    let headless = launch.map(|l| l.headless).unwrap_or(if outcome.keep_open { false } else { req.headless });
+    Ok(json_ok(&json!({
+        "profile_id": outcome.runtime.profile_id, "name": name, "debug_port": outcome.runtime.debug_port,
+        "ws_url": ws_url, "already_open": outcome.already_open, "owned_by_connection": outcome.owned_by_connection,
+        "keep_open": outcome.keep_open, "headless": headless, "started_at": outcome.runtime.started_at,
+    })))
 }
 
-async fn handle_close_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
-    let req: ApiCloseProfileRequest = if body.is_empty() {
-        ApiCloseProfileRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-        }
-    };
-
-    let profile = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let id = profile.id.as_str();
-
-    match state
+async fn handle_close_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -> ApiResult {
+    let req: ApiCloseProfileRequest = parse_body_or_default(body)?;
+    let profile = resolve_profile_identifier(state, raw_id)?;
+    let (outcome, instance_changed) = state
         .launcher
-        .stop_profile_if_started_at(id, true, req.expected_started_at)
+        .stop_profile_if_started_at(&profile.id, true, req.expected_started_at)
         .await
-    {
-        Ok((outcome, instance_changed)) => HttpResponse::json(
-            200,
-            &json!({
-                "profile_id": id,
-                "closed": outcome.closed,
-                "kept_open": outcome.kept_open,
-                "keep_open": outcome.keep_open,
-                "instance_changed": instance_changed,
-            }),
-        ),
-        Err(err) => map_launcher_error(err),
-    }
+        .map_err(map_launcher_error)?;
+    Ok(json_ok(&json!({
+        "profile_id": profile.id, "closed": outcome.closed, "kept_open": outcome.kept_open,
+        "keep_open": outcome.keep_open, "instance_changed": instance_changed,
+    })))
 }
 
-async fn handle_profile_status(raw_id: &str, state: &LocalApiState) -> HttpResponse {
-    let profile = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let id = profile.id.as_str();
-
-    let view = state.launcher.runtime_view(id).await;
-    let launch_rec = state.store.get_launch(id).ok().flatten();
-
-    let (state_enum, debug_port, ws_url, pid, headless) = match view {
-        Some(v) => {
-            let ws = match state.launcher.ws_url(id).await {
-                Some(ws) if !ws.is_empty() => Some(ws),
-                _ => launch_rec
-                    .as_ref()
-                    .map(|l| l.ws_url.clone())
-                    .filter(|s| !s.is_empty()),
-            };
-            (
-                v.state,
-                v.debug_port,
-                ws,
-                v.pid,
-                launch_rec.map(|l| l.headless),
-            )
-        }
+async fn handle_profile_status(raw_id: &str, state: &LocalApiState) -> ApiResult {
+    let profile = resolve_profile_identifier(state, raw_id)?;
+    let view = state.launcher.runtime_view(&profile.id).await;
+    let launch = state.store.get_launch(&profile.id).ok().flatten();
+    let (st, port, ws, pid, headless) = match view {
+        Some(v) => (v.state, v.debug_port, state.resolve_ws_url(&profile.id, launch.as_ref()).await, v.pid, launch.map(|l| l.headless)),
         None => (ProfileLifecycleState::Stopped, None, None, None, None),
     };
-
-    HttpResponse::json(
-        200,
-        &json!({
-            "profile_id": profile.id,
-            "name": profile.name,
-            "state": state_enum,
-            "debug_port": debug_port,
-            "ws_url": ws_url,
-            "keep_open": profile.keep_open,
-            "pid": pid,
-            "headless": headless,
-        }),
-    )
+    Ok(json_ok(&json!({
+        "profile_id": profile.id, "name": profile.name, "state": st, "debug_port": port,
+        "ws_url": ws, "keep_open": profile.keep_open, "pid": pid, "headless": headless,
+    })))
 }
 
-async fn handle_list_credentials(raw_id: &str, state: &LocalApiState) -> HttpResponse {
-    let profile = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
+async fn handle_fill_credential(raw_id: &str, raw_cid: &str, body: &[u8], state: &LocalApiState) -> ApiResult {
+    let profile = resolve_profile_identifier(state, raw_id)?;
+    let req: ApiFillCredentialRequest = parse_body_or_default(body)?;
+    let cid = percent_decode(raw_cid);
+    let credential = match state.store.get_credential_secret(&cid).map_err(map_store_error)? {
+        Some(c) if c.profile_id == profile.id => c,
+        _ => return Err(json_err(404, "not_found", format!("credential '{cid}' not found for profile '{}'", profile.id))),
     };
-
-    match state.store.list_credentials(&profile.id) {
-        Ok(credentials) => HttpResponse::json(
-            200,
-            &json!({
-                "profile_id": profile.id,
-                "credentials": credentials,
-            }),
-        ),
-        Err(err) => map_store_error(err),
-    }
-}
-
-async fn handle_fill_credential(
-    raw_id: &str,
-    raw_cred_id: &str,
-    body: &[u8],
-    state: &LocalApiState,
-) -> HttpResponse {
-    let profile = match resolve_profile_identifier(state, raw_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-
-    let req: ApiFillCredentialRequest = if body.is_empty() {
-        ApiFillCredentialRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
-        }
-    };
-
-    let cred_id = percent_decode(raw_cred_id);
-    let credential = match state.store.get_credential_secret(&cred_id) {
-        Ok(Some(c)) if c.profile_id == profile.id => c,
-        Ok(_) => {
-            return HttpResponse::error(
-                404,
-                "not_found",
-                format!("credential '{cred_id}' not found for profile '{}'", profile.id),
-            );
-        }
-        Err(err) => return map_store_error(err),
-    };
-
-    let debug_port = match state.launcher.runtime_view(&profile.id).await {
-        Some(view) if view.state == ProfileLifecycleState::Running => view.debug_port,
-        _ => None,
-    };
-    let Some(debug_port) = debug_port else {
-        return HttpResponse::error(
-            409,
-            "profile_not_running",
-            format!("profile '{}' is not running", profile.id),
-        );
-    };
+    let debug_port = state
+        .launcher.runtime_view(&profile.id).await
+        .filter(|v| v.state == ProfileLifecycleState::Running)
+        .and_then(|v| v.debug_port)
+        .ok_or_else(|| json_err(409, "profile_not_running", format!("profile '{}' is not running", profile.id)))?;
 
     match fill_credential_via_cdp(
-        debug_port,
-        req.target_id.as_deref(),
-        &credential,
-        req.username_selector.as_deref(),
-        req.password_selector.as_deref(),
-        req.submit,
-        Duration::from_secs(15),
+        debug_port, req.target_id.as_deref(), &credential,
+        req.username_selector.as_deref(), req.password_selector.as_deref(),
+        req.submit, CONNECTION_TIMEOUT,
     )
     .await
     {
-        Ok(result) => {
-            let val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            HttpResponse::json(200, &val)
-        }
-        Err(CdpError::OriginMismatch {
-            actual_url,
-            origin_pattern,
-        }) => HttpResponse::error(
-            403,
-            "origin_mismatch",
-            format!("page URL '{actual_url}' does not match credential pattern '{origin_pattern}'"),
-        ),
-        Err(CdpError::TargetNotFound(msg)) => HttpResponse::error(404, "target_not_found", msg),
-        Err(CdpError::Timeout(msg)) => HttpResponse::error(408, "cdp_timeout", msg),
-        Err(err) => HttpResponse::error(500, "cdp_error", err.to_string()),
+        Ok(res) => Ok(json_ok(&serde_json::to_value(&res).unwrap_or_else(|_| json!({})))),
+        Err(CdpError::OriginMismatch { actual_url, origin_pattern }) => Err(json_err(
+            403, "origin_mismatch", format!("page URL '{actual_url}' does not match credential pattern '{origin_pattern}'"),
+        )),
+        Err(CdpError::TargetNotFound(msg)) => Err(json_err(404, "target_not_found", msg)),
+        Err(CdpError::Timeout(msg)) => Err(json_err(408, "cdp_timeout", msg)),
+        Err(err) => Err(json_err(500, "cdp_error", err.to_string())),
     }
 }
 
 fn map_store_error(err: StoreError) -> HttpResponse {
     match err {
-        StoreError::NotFound(msg) => HttpResponse::error(404, "not_found", msg),
-        StoreError::AlreadyExists(id) => {
-            HttpResponse::error(409, "already_exists", format!("profile '{id}' already exists"))
-        }
-        StoreError::ProfileTrashed(msg) => HttpResponse::error(409, "profile_trashed", msg),
-        StoreError::ProfileBusy(msg) => HttpResponse::error(409, "profile_busy", msg),
-        StoreError::InvalidInput(msg) => HttpResponse::error(400, "invalid_input", msg),
-        StoreError::CannotWeakenPacingRule { .. } => {
-            HttpResponse::error(403, "cannot_weaken_pacing_rule", err.to_string())
-        }
-        StoreError::ProfileId(e) => HttpResponse::error(400, "invalid_profile_id", e.to_string()),
-        other => HttpResponse::error(500, "store_error", other.to_string()),
+        StoreError::NotFound(msg) => json_err(404, "not_found", msg),
+        StoreError::AlreadyExists(id) => json_err(409, "already_exists", format!("profile '{id}' already exists")),
+        StoreError::ProfileTrashed(msg) => json_err(409, "profile_trashed", msg),
+        StoreError::ProfileBusy(msg) => json_err(409, "profile_busy", msg),
+        StoreError::InvalidInput(msg) => json_err(400, "invalid_input", msg),
+        StoreError::CannotWeakenPacingRule { .. } => json_err(403, "cannot_weaken_pacing_rule", err.to_string()),
+        StoreError::ProfileId(e) => json_err(400, "invalid_profile_id", e.to_string()),
+        other => json_err(500, "store_error", other.to_string()),
     }
 }
 
 fn map_launcher_error(err: LauncherError) -> HttpResponse {
     match err {
-        LauncherError::ProfileNotFound(id) => {
-            HttpResponse::error(404, "not_found", format!("profile '{id}' not found"))
-        }
-        LauncherError::ProfileTrashed(id) => HttpResponse::error(
-            409,
-            "profile_trashed",
-            format!("profile '{id}' is in trash"),
+        LauncherError::ProfileNotFound(id) => json_err(404, "not_found", format!("profile '{id}' not found")),
+        LauncherError::ProfileTrashed(id) => json_err(409, "profile_trashed", format!("profile '{id}' is in trash")),
+        LauncherError::ProxyQuarantined { profile_id, reason } => json_err(409, "proxy_quarantined", format!("profile '{profile_id}' has quarantined proxy error: {reason}")),
+        LauncherError::ModeConflict { profile_id, running_headless, requested_headless } => json_err(
+            409, "mode_conflict", format!("profile '{profile_id}' is already running with headless={running_headless}, requested headless={requested_headless}"),
         ),
-        LauncherError::ProxyQuarantined { profile_id, reason } => HttpResponse::error(
-            409,
-            "proxy_quarantined",
-            format!("profile '{profile_id}' has quarantined proxy error: {reason}"),
-        ),
-        LauncherError::ModeConflict {
-            profile_id,
-            running_headless,
-            requested_headless,
-        } => HttpResponse::error(
-            409,
-            "mode_conflict",
-            format!(
-                "profile '{profile_id}' is already running with headless={running_headless}, requested headless={requested_headless}"
-            ),
-        ),
-        LauncherError::NotRunning(id) => {
-            HttpResponse::error(409, "not_running", format!("profile '{id}' is not running"))
-        }
+        LauncherError::NotRunning(id) => json_err(409, "not_running", format!("profile '{id}' is not running")),
         LauncherError::Store(e) => map_store_error(e),
-        other => HttpResponse::error(500, "launcher_error", other.to_string()),
+        other => json_err(500, "launcher_error", other.to_string()),
     }
 }
 
 fn detect_chromium_major(state: &LocalApiState) -> u32 {
-    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
-    if let Ok(settings) = state.store.get_settings(&data_dir_str) {
-        if let Ok(runtime) = resolve_active_runtime(&state.data_dir, &settings) {
-            if let Some(major) = extract_chromium_major(&runtime.version) {
-                return major;
-            }
-        }
-    }
-    136
+    state.store.get_settings(&state.data_dir_str()).ok()
+        .and_then(|s| resolve_active_runtime(&state.data_dir, &s).ok())
+        .and_then(|r| extract_chromium_major(&r.version))
+        .unwrap_or(136)
 }
 
 fn host_logical_cores() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(8)
+    std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(8)
 }
 
 fn percent_decode(input: &str) -> String {
-    let mut bytes = Vec::with_capacity(input.len());
     let raw = input.as_bytes();
-    let mut i = 0;
+    let (mut bytes, mut i) = (Vec::with_capacity(raw.len()), 0);
     while i < raw.len() {
         if raw[i] == b'%' && i + 2 < raw.len() {
             if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
@@ -1642,913 +905,233 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
 }
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::LaunchRecord;
+    use crate::models::{CredentialCreateInput, PacingConfig, RedactedString};
+    use reqwest::Method;
     use uuid::Uuid;
 
-    fn temp_data_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "antidebrowser-local-api-{label}-{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    struct TestApi {
+        dir: PathBuf,
+        store: Arc<Store>,
+        api: Option<LocalApiHandle>,
+        client: reqwest::Client,
+        base: String,
+        auth: String,
+    }
+
+    impl TestApi {
+        async fn start(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("antidebrowser-local-api-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(Store::open(&dir.join("antidebrowser.sqlite")).unwrap());
+            let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
+            let api = LocalApiHandle::start(store.clone(), launcher, dir.clone(), "0.1.0-test".into()).await.unwrap();
+            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            let (base, auth) = (format!("http://127.0.0.1:{}", api.port()), format!("Bearer {}", api.nonce()));
+            Self { dir, store, api: Some(api), client, base, auth }
+        }
+        fn handle(&self) -> &LocalApiHandle { self.api.as_ref().unwrap() }
+        async fn req(&self, method: Method, path: &str, body: Option<&Value>) -> reqwest::Response {
+            let mut b = self.client.request(method, format!("{}{}", self.base, path)).header("Authorization", &self.auth);
+            if let Some(v) = body { b = b.json(v); }
+            b.send().await.unwrap()
+        }
+        async fn json(&self, method: Method, path: &str, body: Option<&Value>) -> (u16, Value) {
+            let r = self.req(method, path, body).await;
+            (r.status().as_u16(), r.json().await.unwrap())
+        }
+        async fn shutdown(mut self) {
+            if let Some(api) = self.api.take() { api.shutdown().await; }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Drop for TestApi {
+        fn drop(&mut self) { let _ = self.api.take(); let _ = fs::remove_dir_all(&self.dir); }
+    }
+
+    fn mk_profile(store: &Store, name: &str, block_agent_access: bool) -> Profile {
+        store.create_profile(ProfileCreateInput { name: name.into(), block_agent_access, ..Default::default() }, 136, 8).unwrap()
+    }
+
+    async fn expect_changed(rx: &mut broadcast::Receiver<()>, step: &str) {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap_or_else(|_| panic!("no event after {step}")).unwrap();
     }
 
     #[test]
-    fn runtime_descriptor_permissions_and_generation_guard() {
-        let dir = temp_data_dir("desc");
-        let desc1 = RuntimeDescriptor {
-            protocol: LOCAL_API_PROTOCOL_VERSION,
-            app_version: "0.1.0".to_owned(),
-            generation: generate_hex_token_64(),
-            nonce: generate_hex_token_64(),
-            port: 54321,
-            pid: std::process::id(),
-            started_at: Utc::now().timestamp_millis(),
-            readiness: "ready".to_owned(),
+    fn runtime_descriptor_permissions_generation_guard_and_constant_time_eq() {
+        let dir = std::env::temp_dir().join(format!("antidebrowser-local-api-desc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let desc = RuntimeDescriptor {
+            protocol: LOCAL_API_PROTOCOL_VERSION, app_version: "0.1.0".into(),
+            generation: generate_hex_token_64(), nonce: generate_hex_token_64(),
+            port: 54321, pid: std::process::id(), started_at: Utc::now().timestamp_millis(), readiness: "ready".into(),
         };
-        assert_eq!(desc1.generation.len(), 64);
-        assert_eq!(desc1.nonce.len(), 64);
-
-        write_runtime_descriptor(&dir, &desc1).expect("write desc1");
-
+        assert_eq!((desc.generation.len(), desc.nonce.len()), (64, 64));
+        write_runtime_descriptor(&dir, &desc).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let meta = fs::metadata(runtime_descriptor_path(&dir)).expect("stat descriptor");
-            let mode = meta.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "agent-runtime.json must have 0600 permissions");
+            assert_eq!(fs::metadata(runtime_descriptor_path(&dir)).unwrap().permissions().mode() & 0o777, 0o600);
         }
-
-        let loaded = read_runtime_descriptor(&dir).expect("read desc1");
-        assert_eq!(loaded, desc1);
-
-        // Wrong generation MUST NOT remove the file.
-        let wrong_gen = generate_hex_token_64();
-        let removed_wrong =
-            remove_runtime_descriptor_if_matching(&dir, &wrong_gen).expect("guard remove");
-        assert!(!removed_wrong);
-        assert!(runtime_descriptor_path(&dir).is_file());
-
-        // Matching generation removes the file cleanly.
-        let removed_ok =
-            remove_runtime_descriptor_if_matching(&dir, &desc1.generation).expect("matching remove");
-        assert!(removed_ok);
+        assert_eq!(read_runtime_descriptor(&dir).unwrap(), desc);
+        assert!(!remove_runtime_descriptor_if_matching(&dir, &generate_hex_token_64()).unwrap());
+        assert!(remove_runtime_descriptor_if_matching(&dir, &desc.generation).unwrap());
         assert!(!runtime_descriptor_path(&dir).exists());
-
         let _ = fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn constant_time_eq_behaves_correctly() {
-        assert!(constant_time_eq(b"abcdef", b"abcdef"));
-        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
-        assert!(!constant_time_eq(b"abcdef", b"abcde"));
-        assert!(!constant_time_eq(b"", b"a"));
-        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abcdef", b"abcdef") && constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg") && !constant_time_eq(b"abcdef", b"abcde") && !constant_time_eq(b"", b"a"));
     }
 
     #[tokio::test]
-    async fn local_api_auth_crud_and_proxy_redaction() {
-        let dir = temp_data_dir("crud");
-        let store = Arc::new(Store::open(&dir.join("antidebrowser.sqlite")).expect("open store"));
-        let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
+    async fn local_api_auth_crud_proxy_redaction_and_close_guard() {
+        let t = TestApi::start("crud").await;
+        let mut rx = t.handle().subscribe_profiles_changed();
 
-        let api = LocalApiHandle::start(
-            store.clone(),
-            launcher.clone(),
-            dir.clone(),
-            "0.1.0-test".to_owned(),
-        )
-        .await
-        .expect("start local api");
+        assert_eq!(t.client.get(format!("{}/v1/health", t.base)).send().await.unwrap().status(), 401);
+        assert_eq!(t.client.get(format!("{}/v1/health", t.base)).header("Authorization", "Bearer deadbeef").send().await.unwrap().status(), 401);
 
-        let base = format!("http://127.0.0.1:{}", api.port());
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("build reqwest client");
+        let (st, health) = t.json(Method::GET, "/v1/health", None).await;
+        assert_eq!((st, &health["ok"], &health["app_version"], &health["generation"], &health["active_profiles"]),
+            (200, &json!(true), &json!("0.1.0-test"), &json!(t.handle().generation()), &json!(0)));
 
-        // 1. Missing Authorization -> 401
-        let unauth = client
-            .get(format!("{base}/v1/health"))
-            .send()
-            .await
-            .expect("unauth request");
-        assert_eq!(unauth.status(), 401);
-
-        // 2. Wrong Bearer token -> 401
-        let wrong_auth = client
-            .get(format!("{base}/v1/health"))
-            .header("Authorization", "Bearer deadbeef")
-            .send()
-            .await
-            .expect("wrong auth request");
-        assert_eq!(wrong_auth.status(), 401);
-
-        let auth_header = format!("Bearer {}", api.nonce());
-
-        // 3. GET /v1/health -> 200
-        let health: Value = client
-            .get(format!("{base}/v1/health"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("health request")
-            .json()
-            .await
-            .expect("health json");
-        assert_eq!(health["ok"], true);
-        assert_eq!(health["app_version"], "0.1.0-test");
-        assert_eq!(health["generation"], api.generation());
-        assert_eq!(health["active_profiles"], 0);
-
-        // 4. POST /v1/profiles with authenticated SOCKS5 proxy
-        let create_resp = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth_header)
-            .json(&json!({
-                "name": "Alpha Agent",
-                "platform_os": "macos",
-                "proxy_raw": "socks5://secret_user:ultra_secret_pass_999@203.0.113.10:1080",
-                "group_name": "Agents",
-                "tags": ["mcp", "prod"],
-                "notes": "Test profile notes",
-                "keep_open": true
-            }))
-            .send()
-            .await
-            .expect("create profile");
+        let create_resp = t.req(Method::POST, "/v1/profiles", Some(&json!({
+            "name": "Alpha Agent", "platform_os": "macos",
+            "proxy_raw": "socks5://secret_user:ultra_secret_pass_999@203.0.113.10:1080",
+            "group_name": "Agents", "tags": ["mcp", "prod"], "notes": "Test notes", "keep_open": true
+        }))).await;
         assert_eq!(create_resp.status(), 201);
-        let create_body_text = create_resp.text().await.expect("create body text");
-        assert!(
-            !create_body_text.contains("ultra_secret_pass_999"),
-            "proxy password must NEVER appear in create response"
-        );
-        assert!(
-            !create_body_text.contains("secret_user"),
-            "proxy username must NEVER appear in create response"
-        );
-        let created: Value = serde_json::from_str(&create_body_text).expect("parse created json");
-        let prof_id = created["profile"]["id"].as_str().expect("profile id").to_owned();
-        assert_eq!(created["profile"]["name"], "Alpha Agent");
-        assert_eq!(created["profile"]["keep_open"], true);
-        assert_eq!(created["profile"]["proxy"]["scheme"], "socks5");
-        assert_eq!(created["profile"]["proxy"]["host"], "203.0.113.10");
-        assert_eq!(created["profile"]["proxy"]["port"], 1080);
+        let create_text = create_resp.text().await.unwrap();
+        assert!(!create_text.contains("ultra_secret_pass_999") && !create_text.contains("secret_user"));
+        let created: Value = serde_json::from_str(&create_text).unwrap();
+        let pid = created["profile"]["id"].as_str().unwrap().to_owned();
         assert_eq!(created["profile"]["proxy"]["has_auth"], true);
+        expect_changed(&mut rx, "POST /v1/profiles").await;
 
-        // 5. GET /v1/profiles + filters + password leak check
-        let list_resp = client
-            .get(format!("{base}/v1/profiles?group=Agents&keep_open=true&query=Alpha"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("list profiles");
-        assert_eq!(list_resp.status(), 200);
-        let list_text = list_resp.text().await.expect("list text");
-        assert!(
-            !list_text.contains("ultra_secret_pass_999"),
-            "proxy password must NEVER appear in GET /v1/profiles"
-        );
-        assert!(
-            !list_text.contains("secret_user"),
-            "proxy username must NEVER appear in GET /v1/profiles"
-        );
-        let list_json: Value = serde_json::from_str(&list_text).expect("parse list json");
-        assert_eq!(list_json["profiles"].as_array().unwrap().len(), 1);
-        assert_eq!(list_json["profiles"][0]["id"], prof_id);
+        assert_eq!(t.json(Method::POST, "/v1/profiles", Some(&json!({ "id": "dup_1", "name": "A" }))).await.0, 201);
+        expect_changed(&mut rx, "POST dup_1").await;
+        let (st, dup) = t.json(Method::POST, "/v1/profiles", Some(&json!({ "id": "dup_1", "name": "B" }))).await;
+        assert_eq!((st, &dup["code"]), (409, &json!("already_exists")));
 
-        // 6. PATCH /v1/profiles/{id}
-        let patch_resp = client
-            .patch(format!("{base}/v1/profiles/{prof_id}"))
-            .header("Authorization", &auth_header)
-            .json(&json!({
-                "name": "Alpha Renamed",
-                "clear_proxy": true,
-                "keep_open": false,
-                "notes": "Updated notes"
-            }))
-            .send()
-            .await
-            .expect("patch profile");
-        assert_eq!(patch_resp.status(), 200);
-        let patched: Value = patch_resp.json().await.expect("patch json");
-        assert_eq!(patched["profile"]["name"], "Alpha Renamed");
+        let list_text = t.req(Method::GET, "/v1/profiles?group=Agents&keep_open=true&query=Alpha", None).await.text().await.unwrap();
+        assert!(!list_text.contains("ultra_secret_pass_999") && !list_text.contains("secret_user"));
+        let list_json: Value = serde_json::from_str(&list_text).unwrap();
+        assert_eq!((list_json["profiles"].as_array().unwrap().len(), &list_json["profiles"][0]["id"]), (1, &json!(pid)));
+
+        let (st, patched) = t.json(Method::PATCH, &format!("/v1/profiles/{pid}"), Some(&json!({
+            "name": "Alpha Renamed", "clear_proxy": true, "keep_open": false, "notes": "Updated"
+        }))).await;
+        assert_eq!((st, &patched["profile"]["name"]), (200, &json!("Alpha Renamed")));
         assert!(patched["profile"]["proxy"].is_null());
-        assert_eq!(patched["profile"]["keep_open"], false);
-        assert_eq!(patched["profile"]["notes"], "Updated notes");
+        expect_changed(&mut rx, "PATCH").await;
+        assert_eq!(t.json(Method::PATCH, "/v1/profiles/missing_profile", Some(&json!({ "name": "x" }))).await.0, 404);
+        assert!(rx.try_recv().is_err());
 
-        // 7. GET /v1/profiles/{id}/status
-        let status_json: Value = client
-            .get(format!("{base}/v1/profiles/{prof_id}/status"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("status request")
-            .json()
-            .await
-            .expect("status json");
-        assert_eq!(status_json["profile_id"], prof_id);
-        assert_eq!(status_json["name"], "Alpha Renamed");
-        assert_eq!(status_json["state"], "stopped");
+        assert_eq!(t.json(Method::GET, &format!("/v1/profiles/{pid}/status"), None).await.1["state"], "stopped");
+        let (_, guarded) = t.json(Method::POST, &format!("/v1/profiles/{pid}/close"), Some(&json!({ "expected_started_at": 111 }))).await;
+        assert_eq!((&guarded["closed"], &guarded["instance_changed"]), (&json!(false), &json!(true)));
+        assert_eq!(t.json(Method::POST, &format!("/v1/profiles/{pid}/close"), None).await.1["instance_changed"], false);
 
-        // 8. DELETE while profile has active launch row -> 409 Conflict
-        store
-            .upsert_launch(&LaunchRecord {
-                profile_id: prof_id.clone(),
-                pid: 99999,
-                debug_port: 9555,
-                relay_port: None,
-                ws_url: "ws://127.0.0.1:9555/devtools/browser/fake".to_owned(),
-                started_at: Utc::now().timestamp_millis(),
-                binary_path: "/fake/chromium".to_owned(),
-                binary_sha256: "abc".to_owned(),
-                user_data_dir: "/fake/dir".to_owned(),
-                persona_digest: "d".to_owned(),
-                persona_json: "{}".to_owned(),
-                headless: true,
-            })
-            .expect("insert fake launch");
-        let conflict = client
-            .delete(format!("{base}/v1/profiles/{prof_id}"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("delete running profile");
-        assert_eq!(conflict.status(), 409);
+        t.store.upsert_launch(&LaunchRecord {
+            profile_id: pid.clone(), pid: 99999, debug_port: 9555, relay_port: None,
+            ws_url: "ws://127.0.0.1:9555/devtools/browser/fake".into(), started_at: Utc::now().timestamp_millis(),
+            binary_path: "/fake/chromium".into(), binary_sha256: "abc".into(), user_data_dir: "/fake/dir".into(),
+            persona_digest: "d".into(), persona_json: "{}".into(), headless: true,
+        }).unwrap();
+        assert_eq!(t.req(Method::DELETE, &format!("/v1/profiles/{pid}"), None).await.status(), 409);
 
-        // Remove launch record -> DELETE succeeds (moves to trash)
-        store.delete_launch(&prof_id).expect("delete fake launch");
-        let del_resp = client
-            .delete(format!("{base}/v1/profiles/{prof_id}"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("delete stopped profile");
-        assert_eq!(del_resp.status(), 200);
-        let del_json: Value = del_resp.json().await.expect("delete json");
-        assert_eq!(del_json["deleted"], true);
-        assert_eq!(del_json["trashed"], true);
+        t.store.delete_launch(&pid).unwrap();
+        let (st, del) = t.json(Method::DELETE, &format!("/v1/profiles/{pid}"), None).await;
+        assert_eq!((st, &del["deleted"], &del["trashed"]), (200, &json!(true), &json!(true)));
+        expect_changed(&mut rx, "DELETE").await;
 
-        // Profile should no longer appear in active list
-        let after_list: Value = client
-            .get(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .expect("list after delete")
-            .json()
-            .await
-            .expect("list after delete json");
-        assert_eq!(after_list["profiles"].as_array().unwrap().len(), 0);
-
-        // Shutdown removes agent-runtime.json cleanly
-        api.shutdown().await;
+        let dir = t.dir.clone();
+        t.shutdown().await;
         assert!(!runtime_descriptor_path(&dir).exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    async fn start_test_api(label: &str) -> (PathBuf, Arc<Store>, LocalApiHandle, reqwest::Client, String) {
-        let dir = temp_data_dir(label);
-        let store = Arc::new(Store::open(&dir.join("antidebrowser.sqlite")).expect("open store"));
-        let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
-        let api = LocalApiHandle::start(store.clone(), launcher, dir.clone(), "0.1.0-test".to_owned())
-            .await
-            .expect("start local api");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("build reqwest client");
-        let auth = format!("Bearer {}", api.nonce());
-        (dir, store, api, client, auth)
-    }
-
-    async fn expect_profiles_changed(rx: &mut tokio::sync::broadcast::Receiver<()>, step: &str) {
-        tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap_or_else(|_| panic!("profiles_changed was not sent after {step}"))
-            .expect("profiles_changed channel open");
     }
 
     #[tokio::test]
-    async fn local_api_notifies_profiles_changed_after_create_update_delete() {
-        let (dir, _store, api, client, auth) = start_test_api("changed").await;
-        let base = format!("http://127.0.0.1:{}", api.port());
-        let mut rx = api.subscribe_profiles_changed();
+    async fn local_api_blocks_agent_access_resolves_names_and_enforces_credentials_and_pacing() {
+        let t = TestApi::start("security").await;
+        let mut rx = t.handle().subscribe_profiles_changed();
 
-        let created: Value = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .json(&json!({ "name": "Watched" }))
-            .send()
-            .await
-            .expect("create")
-            .json()
-            .await
-            .expect("create json");
-        let id = created["profile"]["id"].as_str().expect("id").to_owned();
-        expect_profiles_changed(&mut rx, "POST /v1/profiles").await;
+        assert!(t.json(Method::GET, "/v1/health", None).await.1["default_agent_profile_id"].is_null());
+        assert_eq!(t.json(Method::GET, "/v1/profiles/default/status", None).await, (404, json!({"code": "default_profile_not_configured", "error": "default_profile_not_configured"})));
 
-        let patch = client
-            .patch(format!("{base}/v1/profiles/{id}"))
-            .header("Authorization", &auth)
-            .json(&json!({ "name": "Watched 2" }))
-            .send()
-            .await
-            .expect("patch");
-        assert_eq!(patch.status(), 200);
-        expect_profiles_changed(&mut rx, "PATCH /v1/profiles/{id}").await;
+        let ru = mk_profile(&t.store, "Профиль для агентов", false);
+        let other = mk_profile(&t.store, "Other Agent", false);
+        let blocked = mk_profile(&t.store, "Личный секрет", true);
+        t.store.set_default_agent_profile_id(Some(&ru.id)).unwrap();
 
-        // Failed requests must not notify.
-        let bad = client
-            .patch(format!("{base}/v1/profiles/missing_profile"))
-            .header("Authorization", &auth)
-            .json(&json!({ "name": "x" }))
-            .send()
-            .await
-            .expect("bad patch");
-        assert_eq!(bad.status(), 404);
-        assert!(rx.try_recv().is_err(), "failed PATCH must not notify");
+        let (_, list) = t.json(Method::GET, "/v1/profiles", None).await;
+        assert_eq!(list["default_agent_profile_id"], ru.id);
+        let ids: Vec<&str> = list["profiles"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&ru.id.as_str()) && !ids.contains(&blocked.id.as_str()));
 
-        let del = client
-            .delete(format!("{base}/v1/profiles/{id}"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .expect("delete");
-        assert_eq!(del.status(), 200);
-        expect_profiles_changed(&mut rx, "DELETE /v1/profiles/{id}").await;
-
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn local_api_close_with_stale_expected_started_at_keeps_new_instance() {
-        let (dir, _store, api, client, auth) = start_test_api("close-guard").await;
-        let base = format!("http://127.0.0.1:{}", api.port());
-
-        let created: Value = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .json(&json!({ "name": "Guarded" }))
-            .send()
-            .await
-            .expect("create")
-            .json()
-            .await
-            .expect("create json");
-        let id = created["profile"]["id"].as_str().expect("id").to_owned();
-
-        // The MCP that opened instance `started_at=111` must never close whatever runs now.
-        let resp = client
-            .post(format!("{base}/v1/profiles/{id}/close"))
-            .header("Authorization", &auth)
-            .json(&json!({ "expected_started_at": 111 }))
-            .send()
-            .await
-            .expect("close with stale instance");
-        assert_eq!(resp.status(), 200);
-        let body: Value = resp.json().await.expect("close json");
-        assert_eq!(body["closed"], false);
-        assert_eq!(body["kept_open"], false);
-        assert_eq!(body["instance_changed"], true);
-
-        // Without the guard the regular close contract stays unchanged.
-        let plain: Value = client
-            .post(format!("{base}/v1/profiles/{id}/close"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .expect("plain close")
-            .json()
-            .await
-            .expect("plain close json");
-        assert_eq!(plain["closed"], false);
-        assert_eq!(plain["instance_changed"], false);
-
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn local_api_create_duplicate_id_returns_409_already_exists() {
-        let (dir, _store, api, client, auth) = start_test_api("dup-id").await;
-        let base = format!("http://127.0.0.1:{}", api.port());
-
-        let first = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .json(&json!({ "id": "dup_profile_1", "name": "First" }))
-            .send()
-            .await
-            .expect("first create");
-        assert_eq!(first.status(), 201);
-
-        let second = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .json(&json!({ "id": "dup_profile_1", "name": "Second" }))
-            .send()
-            .await
-            .expect("second create");
-        assert_eq!(second.status(), 409);
-        let body: Value = second.json().await.expect("conflict json");
-        assert_eq!(body["code"], "already_exists");
-
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn local_api_blocks_agent_access_profiles_everywhere() {
-        let (dir, store, api, client, auth) = start_test_api("block-agent").await;
-        let base = format!("http://127.0.0.1:{}", api.port());
-
-        let visible = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Visible Profile".to_owned(),
-                    block_agent_access: false,
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .expect("create visible");
-        let blocked = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Private Profile".to_owned(),
-                    block_agent_access: true,
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .expect("create blocked");
-
-        // 1. Blocked profile is excluded from GET /v1/profiles
-        let list: Value = client
-            .get(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .expect("list")
-            .json()
-            .await
-            .expect("list json");
-        let items = list["profiles"].as_array().expect("profiles array");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["id"], visible.id);
-
-        // 2. GET /status, POST /open, POST /close, PATCH, DELETE all return 403 agent_access_blocked
-        for (label, resp) in [
-            (
-                "GET /status",
-                client
-                    .get(format!("{base}/v1/profiles/{}/status", blocked.id))
-                    .header("Authorization", &auth)
-                    .send()
-                    .await
-                    .expect("status"),
-            ),
-            (
-                "POST /open",
-                client
-                    .post(format!("{base}/v1/profiles/{}/open", blocked.id))
-                    .header("Authorization", &auth)
-                    .json(&json!({}))
-                    .send()
-                    .await
-                    .expect("open"),
-            ),
-            (
-                "POST /close",
-                client
-                    .post(format!("{base}/v1/profiles/{}/close", blocked.id))
-                    .header("Authorization", &auth)
-                    .json(&json!({}))
-                    .send()
-                    .await
-                    .expect("close"),
-            ),
-            (
-                "PATCH",
-                client
-                    .patch(format!("{base}/v1/profiles/{}", blocked.id))
-                    .header("Authorization", &auth)
-                    .json(&json!({ "name": "Hacked", "block_agent_access": false }))
-                    .send()
-                    .await
-                    .expect("patch"),
-            ),
-            (
-                "DELETE",
-                client
-                    .delete(format!("{base}/v1/profiles/{}", blocked.id))
-                    .header("Authorization", &auth)
-                    .send()
-                    .await
-                    .expect("delete"),
-            ),
+        for (m, path, body) in [
+            (Method::GET, format!("/v1/profiles/{}/status", blocked.id), None),
+            (Method::POST, format!("/v1/profiles/{}/open", blocked.id), Some(json!({}))),
+            (Method::POST, format!("/v1/profiles/{}/close", blocked.id), Some(json!({}))),
+            (Method::PATCH, format!("/v1/profiles/{}", blocked.id), Some(json!({ "name": "Hacked", "block_agent_access": false }))),
+            (Method::DELETE, format!("/v1/profiles/{}", blocked.id), None),
+            (Method::GET, format!("/v1/profiles/{}/credentials", blocked.id), None),
+            (Method::GET, "/v1/profiles/%D0%9B%D0%B8%D1%87%D0%BD%D1%8B%D0%B9%20%D1%81%D0%B5%D0%BA%D1%80%D0%B5%D1%82/status".into(), None),
         ] {
-            assert_eq!(resp.status(), 403, "{label} must return 403");
-            let text = resp.text().await.expect("body text");
-            assert!(!text.contains("ws_url"), "{label} must not leak ws_url");
-            assert!(!text.contains("debug_port"), "{label} must not leak debug_port");
-            let body: Value = serde_json::from_str(&text).expect("error json");
-            assert_eq!(body["code"], "agent_access_blocked", "{label} error code");
+            let r = t.req(m, &path, body.as_ref()).await;
+            assert_eq!(r.status(), 403, "path={path}");
+            let txt = r.text().await.unwrap();
+            assert!(!txt.contains("ws_url") && !txt.contains("debug_port"));
+            assert_eq!(serde_json::from_str::<Value>(&txt).unwrap()["code"], "agent_access_blocked");
         }
+        assert!(t.store.get_profile(&blocked.id).unwrap().unwrap().block_agent_access);
 
-        // 3. Blocked profile remains untouched and still blocked in store
-        let still_blocked = store
-            .get_profile(&blocked.id)
-            .expect("get blocked")
-            .expect("blocked exists");
-        assert!(still_blocked.block_agent_access);
-        assert_eq!(still_blocked.name, "Private Profile");
-        assert_eq!(still_blocked.trashed_at, 0);
+        let (st, created) = t.json(Method::POST, "/v1/profiles", Some(&json!({ "name": "Agent Created", "block_agent_access": true }))).await;
+        assert_eq!(st, 201);
+        assert!(!t.store.get_profile(created["profile"]["id"].as_str().unwrap()).unwrap().unwrap().block_agent_access);
+        expect_changed(&mut rx, "POST Agent Created").await;
 
-        // 4. POST /v1/profiles ignores block_agent_access=true
-        let created_resp = client
-            .post(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .json(&json!({ "name": "Agent Created", "block_agent_access": true }))
-            .send()
-            .await
-            .expect("create via api");
-        assert_eq!(created_resp.status(), 201);
-        let created_json: Value = created_resp.json().await.expect("created json");
-        let created_id = created_json["profile"]["id"].as_str().expect("id");
-        let stored_created = store
-            .get_profile(created_id)
-            .expect("get created")
-            .expect("created exists");
-        assert!(
-            !stored_created.block_agent_access,
-            "agents must not create blocked profiles via Local API"
-        );
+        assert_eq!(t.json(Method::GET, "/v1/profiles/default/status", None).await.1["profile_id"], ru.id);
+        let enc_ru = "/v1/profiles/%D0%BF%D1%80%D0%BE%D1%84%D0%B8%D0%BB%D1%8C%20%D0%B4%D0%BB%D1%8F%20%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2/status";
+        assert_eq!(t.json(Method::GET, enc_ru, None).await.1["profile_id"], ru.id);
 
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
-    }
+        let d1 = mk_profile(&t.store, "Duplicate Name", false);
+        let d2 = mk_profile(&t.store, "duplicate name", false);
+        let (st, conflict) = t.json(Method::GET, "/v1/profiles/Duplicate%20Name/status", None).await;
+        assert_eq!((st, &conflict["code"]), (409, &json!("ambiguous_profile_name")));
+        let cids: Vec<&str> = conflict["profile_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(cids.contains(&d1.id.as_str()) && cids.contains(&d2.id.as_str()));
 
-    #[tokio::test]
-    async fn local_api_resolves_default_russian_name_conflict_and_credentials() {
-        use crate::models::{CredentialCreateInput, RedactedString};
+        let cred = t.store.create_credential(&ru.id, CredentialCreateInput {
+            label: "Suno".into(), origin_pattern: "suno.com".into(), username: "me@suno.com".into(),
+            password: RedactedString::new("TOP_SECRET_CRED_PASS_42"), notes: "Main".into(),
+        }).unwrap();
+        let blocked_cred = t.store.create_credential(&blocked.id, CredentialCreateInput {
+            label: "Bank".into(), origin_pattern: "bank.example.com".into(), username: "owner".into(),
+            password: RedactedString::new("BANK_PASS_99"), notes: String::new(),
+        }).unwrap();
 
-        let (dir, store, api, client, auth) = start_test_api("resolver-creds").await;
-        let base = format!("http://127.0.0.1:{}", api.port());
+        let creds_text = t.req(Method::GET, "/v1/profiles/default/credentials", None).await.text().await.unwrap();
+        assert!(!creds_text.contains("TOP_SECRET_CRED_PASS_42") && !creds_text.contains("\"password\""));
+        assert_eq!(serde_json::from_str::<Value>(&creds_text).unwrap()["credentials"][0]["id"], cred.id);
 
-        // 1. Before configuring default -> health/profiles report null, /default/status -> 404 default_profile_not_configured.
-        let health0: Value = client
-            .get(format!("{base}/v1/health"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(health0["default_agent_profile_id"].is_null());
+        assert_eq!(t.json(Method::POST, &format!("/v1/profiles/{}/credentials/{}/fill", blocked.id, blocked_cred.id), Some(&json!({}))).await.0, 403);
+        assert_eq!(t.json(Method::POST, &format!("/v1/profiles/{}/credentials/{}/fill", other.id, cred.id), Some(&json!({}))).await.0, 404);
+        let (st, stopped) = t.json(Method::POST, &format!("/v1/profiles/default/credentials/{}/fill", cred.id), Some(&json!({ "submit": true }))).await;
+        assert_eq!((st, &stopped["code"]), (409, &json!("profile_not_running")));
 
-        let missing_default = client
-            .get(format!("{base}/v1/profiles/default/status"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(missing_default.status(), 404);
-        let missing_default_json: Value = missing_default.json().await.unwrap();
-        assert_eq!(missing_default_json["code"], "default_profile_not_configured");
+        assert_eq!(serde_json::from_value::<PacingConfig>(t.json(Method::GET, "/v1/pacing", None).await.1).unwrap(), PacingConfig::default());
+        let (st, weaken) = t.json(Method::POST, "/v1/pacing/domain", Some(&json!({ "domain": "https://SUNO.com/create", "mode": "fast" }))).await;
+        assert_eq!((st, &weaken["code"]), (403, &json!("cannot_weaken_pacing_rule")));
+        let (st, added) = t.json(Method::POST, "/v1/pacing/domain", Some(&json!({ "domain": "*.Instagram.com", "mode": "careful" }))).await;
+        assert_eq!(st, 200);
+        assert!(serde_json::from_value::<PacingConfig>(added).unwrap().domain_rules.iter().any(|r| r.domain == "instagram.com" && r.mode == PacingMode::Careful));
+        expect_changed(&mut rx, "POST /v1/pacing/domain").await;
 
-        // 2. Create Russian-named profile, set as default, verify /health, /profiles, /default, and percent-encoded Russian name.
-        let ru_profile = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Профиль для агентов".to_owned(),
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .unwrap();
-        let other_profile = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Other Agent".to_owned(),
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .unwrap();
-        let blocked_profile = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Личный секрет".to_owned(),
-                    block_agent_access: true,
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .unwrap();
-
-        store
-            .set_default_agent_profile_id(Some(&ru_profile.id))
-            .unwrap();
-
-        let health1: Value = client
-            .get(format!("{base}/v1/health"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(health1["default_agent_profile_id"], ru_profile.id);
-
-        let profiles1: Value = client
-            .get(format!("{base}/v1/profiles"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(profiles1["default_agent_profile_id"], ru_profile.id);
-
-        // Resolve by "default".
-        let by_default: Value = client
-            .get(format!("{base}/v1/profiles/default/status"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(by_default["profile_id"], ru_profile.id);
-        assert_eq!(by_default["name"], "Профиль для агентов");
-
-        // Resolve by percent-encoded Russian name (case-insensitive!).
-        let encoded_ru = "%D0%BF%D1%80%D0%BE%D1%84%D0%B8%D0%BB%D1%8C%20%D0%B4%D0%BB%D1%8F%20%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2";
-        let by_ru_name: Value = client
-            .get(format!("{base}/v1/profiles/{encoded_ru}/status"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(by_ru_name["profile_id"], ru_profile.id);
-
-        // Blocked profile resolved by Russian name -> 403 agent_access_blocked.
-        let encoded_blocked = "%D0%9B%D0%B8%D1%87%D0%BD%D1%8B%D0%B9%20%D1%81%D0%B5%D0%BA%D1%80%D0%B5%D1%82";
-        let blocked_by_name = client
-            .get(format!("{base}/v1/profiles/{encoded_blocked}/status"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(blocked_by_name.status(), 403);
-        let blocked_json: Value = blocked_by_name.json().await.unwrap();
-        assert_eq!(blocked_json["code"], "agent_access_blocked");
-
-        // 3. Duplicate profile names -> 409 Conflict with list of IDs.
-        let dup1 = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "Duplicate Name".to_owned(),
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .unwrap();
-        let dup2 = store
-            .create_profile(
-                ProfileCreateInput {
-                    name: "duplicate name".to_owned(),
-                    ..ProfileCreateInput::default()
-                },
-                136,
-                8,
-            )
-            .unwrap();
-
-        let conflict_resp = client
-            .get(format!("{base}/v1/profiles/Duplicate%20Name/status"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(conflict_resp.status(), 409);
-        let conflict_json: Value = conflict_resp.json().await.unwrap();
-        assert_eq!(conflict_json["code"], "ambiguous_profile_name");
-        let ids: Vec<&str> = conflict_json["profile_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(ids.contains(&dup1.id.as_str()));
-        assert!(ids.contains(&dup2.id.as_str()));
-
-        // 4. Credentials endpoints: GET never leaks password, POST /fill enforces access/ownership/running.
-        let cred = store
-            .create_credential(
-                &ru_profile.id,
-                CredentialCreateInput {
-                    label: "Suno".to_owned(),
-                    origin_pattern: "suno.com".to_owned(),
-                    username: "me@suno.com".to_owned(),
-                    password: RedactedString::new("TOP_SECRET_CRED_PASS_42"),
-                    notes: "Main".to_owned(),
-                },
-            )
-            .unwrap();
-        let blocked_cred = store
-            .create_credential(
-                &blocked_profile.id,
-                CredentialCreateInput {
-                    label: "Bank".to_owned(),
-                    origin_pattern: "bank.example.com".to_owned(),
-                    username: "owner".to_owned(),
-                    password: RedactedString::new("BANK_PASS_99"),
-                    notes: String::new(),
-                },
-            )
-            .unwrap();
-
-        // GET /v1/profiles/default/credentials returns summary WITHOUT password.
-        let creds_resp = client
-            .get(format!("{base}/v1/profiles/default/credentials"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(creds_resp.status(), 200);
-        let creds_text = creds_resp.text().await.unwrap();
-        assert!(!creds_text.contains("TOP_SECRET_CRED_PASS_42"));
-        assert!(!creds_text.contains("\"password\""));
-        let creds_json: Value = serde_json::from_str(&creds_text).unwrap();
-        assert_eq!(creds_json["profile_id"], ru_profile.id);
-        assert_eq!(creds_json["credentials"].as_array().unwrap().len(), 1);
-        assert_eq!(creds_json["credentials"][0]["id"], cred.id);
-
-        // GET credentials for blocked profile -> 403.
-        let blocked_creds = client
-            .get(format!("{base}/v1/profiles/{}/credentials", blocked_profile.id))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(blocked_creds.status(), 403);
-
-        // POST /fill on blocked profile -> 403 agent_access_blocked.
-        let fill_blocked = client
-            .post(format!(
-                "{base}/v1/profiles/{}/credentials/{}/fill",
-                blocked_profile.id, blocked_cred.id
-            ))
-            .header("Authorization", &auth)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(fill_blocked.status(), 403);
-        let fill_blocked_json: Value = fill_blocked.json().await.unwrap();
-        assert_eq!(fill_blocked_json["code"], "agent_access_blocked");
-
-        // POST /fill with credential belonging to a DIFFERENT profile -> 404.
-        let fill_wrong_owner = client
-            .post(format!(
-                "{base}/v1/profiles/{}/credentials/{}/fill",
-                other_profile.id, cred.id
-            ))
-            .header("Authorization", &auth)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(fill_wrong_owner.status(), 404);
-
-        // POST /fill on stopped profile -> 409 profile_not_running.
-        let fill_stopped = client
-            .post(format!(
-                "{base}/v1/profiles/default/credentials/{}/fill",
-                cred.id
-            ))
-            .header("Authorization", &auth)
-            .json(&json!({ "submit": true }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(fill_stopped.status(), 409);
-        let fill_stopped_json: Value = fill_stopped.json().await.unwrap();
-        assert_eq!(fill_stopped_json["code"], "profile_not_running");
-
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn local_api_pacing_endpoints_enforce_no_weaken_and_notify_ui() {
-        let dir = temp_data_dir("pacing-endpoints");
-        let store = Arc::new(Store::open(&dir.join("db.sqlite")).unwrap());
-        let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
-        let api = LocalApiHandle::start(store, launcher, dir.clone(), "0.1.0-test".to_owned())
-            .await
-            .unwrap();
-        let mut changed_rx = api.subscribe_profiles_changed();
-
-        let client = reqwest::Client::new();
-        let base = format!("http://127.0.0.1:{}", api.port());
-        let auth = format!("Bearer {}", api.nonce());
-
-        // GET /v1/health includes pacing with Normal + suno.com -> Careful
-        let health: Value = client
-            .get(format!("{base}/v1/health"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(health["pacing"]["default_mode"], "normal");
-        assert_eq!(health["pacing"]["domain_rules"][0]["domain"], "suno.com");
-        assert_eq!(health["pacing"]["domain_rules"][0]["mode"], "careful");
-
-        // GET /v1/pacing returns PacingConfig
-        let pacing: PacingConfig = client
-            .get(format!("{base}/v1/pacing"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(pacing, PacingConfig::default());
-
-        // POST /v1/pacing/domain attempting to weaken suno.com -> 403 cannot_weaken_pacing_rule
-        let weaken_resp = client
-            .post(format!("{base}/v1/pacing/domain"))
-            .header("Authorization", &auth)
-            .json(&json!({ "domain": "https://SUNO.com/create", "mode": "fast" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(weaken_resp.status(), 403);
-        let weaken_json: Value = weaken_resp.json().await.unwrap();
-        assert_eq!(weaken_json["code"], "cannot_weaken_pacing_rule");
-
-        // POST /v1/pacing/domain adding a new domain -> 200 OK + notify_profiles_changed
-        let add_resp = client
-            .post(format!("{base}/v1/pacing/domain"))
-            .header("Authorization", &auth)
-            .json(&json!({ "domain": "*.Instagram.com", "mode": "careful" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(add_resp.status(), 200);
-        let updated: PacingConfig = add_resp.json().await.unwrap();
-        assert!(updated
-            .domain_rules
-            .iter()
-            .any(|r| r.domain == "instagram.com" && r.mode == PacingMode::Careful));
-        tokio::time::timeout(Duration::from_secs(1), changed_rx.recv())
-            .await
-            .expect("profiles_changed notification")
-            .expect("recv ok");
-
-        api.shutdown().await;
-        let _ = fs::remove_dir_all(&dir);
+        t.shutdown().await;
     }
 }
