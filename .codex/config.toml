@@ -1,0 +1,5 @@
+[mcp_servers.antidebrowser]
+command = "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp"
+args = []
+startup_timeout_sec = 60
+tool_timeout_sec = 120

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "antidebrowser": {
+      "command": "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp",
+      "args": []
+    }
+  }
+}
