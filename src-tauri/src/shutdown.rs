@@ -7,8 +7,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::state::AppState;
 
-/// Counts currently active or starting Chromium profiles by taking the union of
-/// in-memory `runtime_views` and persisted `launches` records.
+/// Counts active or starting Chromium profiles across in-memory `runtime_views` and persisted `launches`.
 pub async fn active_profile_count(state: &AppState) -> usize {
     let mut ids: HashSet<String> = state
         .launcher
@@ -18,39 +17,26 @@ pub async fn active_profile_count(state: &AppState) -> usize {
         .map(|v| v.profile_id)
         .collect();
     if let Ok(launches) = state.store.list_launches() {
-        for launch in launches {
-            ids.insert(launch.profile_id);
-        }
+        ids.extend(launches.into_iter().map(|l| l.profile_id));
     }
     ids.len()
 }
 
-/// Formats the Russian exit confirmation prompt showing how many Chromium profiles are active.
+/// Formats the Russian exit confirmation prompt with proper pluralization.
 pub fn shutdown_dialog_message(count: usize) -> String {
-    let rem10 = count % 10;
-    let rem100 = count % 100;
-    let header = if rem10 == 1 && rem100 != 11 {
-        format!("Сейчас запущен {count} профиль.")
-    } else if (2..=4).contains(&rem10) && !(12..=14).contains(&rem100) {
-        format!("Сейчас запущено {count} профиля.")
-    } else {
-        format!("Сейчас запущено {count} профилей.")
+    let header = match (count % 10, count % 100) {
+        (1, n) if n != 11 => format!("Сейчас запущен {count} профиль."),
+        (2..=4, n) if !(12..=14).contains(&n) => format!("Сейчас запущено {count} профиля."),
+        _ => format!("Сейчас запущено {count} профилей."),
     };
-
     format!("{header} Закрыть все браузеры и выйти из приложения?")
 }
 
-/// Alias kept for backwards compatibility with existing callers/tests.
 pub fn format_running_profiles_message(count: usize) -> String {
     shutdown_dialog_message(count)
 }
 
-/// Decides whether `RunEvent::ExitRequested` should bypass the interactive confirmation dialog.
-///
-/// Returns `true` if:
-/// - Tauri already received an explicit exit code (`app.exit(code)`), or
-/// - `confirmed_exit` has already been set, or
-/// - no Chromium profiles are currently running.
+/// Returns `true` when `RunEvent::ExitRequested` can proceed without showing a confirmation dialog.
 pub fn should_allow_immediate_exit(
     code: Option<i32>,
     confirmed_exit: bool,
@@ -62,11 +48,9 @@ pub fn should_allow_immediate_exit(
 fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        let message = shutdown_dialog_message(running_count);
         let (tx, rx) = tokio::sync::oneshot::channel();
-
         app.dialog()
-            .message(message)
+            .message(shutdown_dialog_message(running_count))
             .title("Выход из AntiDebrowser")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(
@@ -77,8 +61,7 @@ fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
                 let _ = tx.send(confirmed);
             });
 
-        let confirmed = rx.await.unwrap_or(false);
-        if !confirmed {
+        if !rx.await.unwrap_or(false) {
             state.closing.store(false, Ordering::Release);
             return;
         }
@@ -98,19 +81,12 @@ fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
     });
 }
 
-/// Handles `WindowEvent::CloseRequested` for the main window:
-/// - Always prevents immediate window destruction (`api.prevent_close()`).
-/// - On macOS: simply hides the main window without touching running profiles
-///   (clicking the Dock icon reveals it again via `RunEvent::Reopen`).
-/// - On non-macOS: exits cleanly when 0 profiles are running, or asks confirmation
-///   when > 0 profiles are active.
+/// Handles `WindowEvent::CloseRequested`: hides on macOS; confirms exit on other platforms.
 pub fn handle_close_requested(window: &Window, api: &CloseRequestApi) {
     api.prevent_close();
 
     #[cfg(target_os = "macos")]
-    {
-        let _ = window.hide();
-    }
+    let _ = window.hide();
 
     #[cfg(not(target_os = "macos"))]
     {
@@ -119,85 +95,64 @@ pub fn handle_close_requested(window: &Window, api: &CloseRequestApi) {
             let _ = window.hide();
             return;
         };
-
         if state.closing.swap(true, Ordering::AcqRel) {
-            tracing::debug!("Ignoring duplicate CloseRequested while shutdown flow is active");
             return;
         }
-
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            let running_count = active_profile_count(&state).await;
-
-            if running_count == 0 {
+            let running = active_profile_count(&state).await;
+            if running == 0 {
                 state.cancel_bg.cancel();
                 state.shutdown_local_api().await;
                 state.confirmed_exit.store(true, Ordering::Release);
                 app.exit(0);
-                return;
+            } else {
+                spawn_exit_confirmation_dialog(app.clone(), running);
             }
-
-            spawn_exit_confirmation_dialog(app.clone(), running_count);
         });
     }
 }
 
-/// Handles `RunEvent::ExitRequested` (including macOS `Cmd+Q` and Dock Quit):
-/// - Allows exit immediately when `code.is_some()`, `confirmed_exit` is already set,
-///   or no Chromium profiles are running.
-/// - Otherwise prevents immediate exit, reveals the main window so the native dialog
-///   is visible, and asks the user to confirm closing all active browsers.
+/// Handles `RunEvent::ExitRequested` (`Cmd+Q` / Dock Quit).
 pub fn handle_exit_requested(app: &AppHandle, api: &ExitRequestApi, code: Option<i32>) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-
     if code.is_some() || state.confirmed_exit.load(Ordering::Acquire) {
         return;
     }
 
-    let running_count = tauri::async_runtime::block_on(active_profile_count(&state));
-    if should_allow_immediate_exit(code, false, running_count) {
+    let running = tauri::async_runtime::block_on(active_profile_count(&state));
+    if should_allow_immediate_exit(code, false, running) {
         return;
     }
 
     api.prevent_exit();
-
     if state.closing.swap(true, Ordering::AcqRel) {
-        tracing::debug!("Ignoring duplicate ExitRequested while confirmation dialog is active");
         return;
     }
-
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
-
-    spawn_exit_confirmation_dialog(app.clone(), running_count);
+    spawn_exit_confirmation_dialog(app.clone(), running);
 }
 
-/// Handles `RunEvent::Exit` as a final safety net (e.g. clean 0-profile exit or forced OS quit).
-///
-/// If the confirmed exit flow did not already run, cancels background tasks and synchronously
-/// awaits `launcher.stop_all_graceful()` and `local_api.shutdown()`.
+/// Final safety net on `RunEvent::Exit` to stop running Chromium profiles and the local API.
 pub fn handle_app_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-
     if state.confirmed_exit.swap(true, Ordering::AcqRel) {
         return;
     }
 
     state.cancel_bg.cancel();
     state.closing.store(true, Ordering::Release);
-
     let local_api = state.take_local_api();
     let launcher = Arc::clone(&state.launcher);
-    tracing::info!(
-        "AntiDebrowser exiting; stopping Chromium profiles gracefully and shutting down local MCP API"
-    );
+    tracing::info!("AntiDebrowser exiting; stopping Chromium profiles and local MCP API");
     tauri::async_runtime::block_on(async move {
         launcher.stop_all_graceful().await;
         if let Some(api) = local_api {
