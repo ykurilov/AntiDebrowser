@@ -40,7 +40,14 @@ import {
   proxyFailureBadge,
   webrtcFullLabel,
 } from "../utils/format";
+import {
+  proxiesEqual,
+  proxyCheckPersistence,
+  proxyInputKey,
+  serializeProxyForInput,
+} from "../utils/proxy";
 import { AppleSwitch } from "./AppleSwitch";
+import { ProxyInput } from "./ProxyInput";
 
 export interface ProfileFormModalProps {
   editingProfile?: Profile | null;
@@ -59,27 +66,6 @@ export interface ProfileFormModalProps {
       checkedProxyResult?: ProxyCheckResult | null;
     },
   ) => Promise<void>;
-}
-
-function serializeProxyForInput(proxy: ProxySpec | null): string {
-  if (!proxy) return "";
-  const hp = formatHostPortSafe(proxy);
-  if (proxy.username || proxy.password) {
-    return `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@${hp}`;
-  }
-  return `${proxy.scheme}://${hp}`;
-}
-
-function proxiesEqual(a: ProxySpec | null, b: ProxySpec | null): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.scheme === b.scheme &&
-    a.host === b.host &&
-    a.port === b.port &&
-    a.username === b.username &&
-    a.password === b.password
-  );
 }
 
 function stringArraysEqual(a: string[], b: string[]): boolean {
@@ -138,6 +124,18 @@ export function ProfileFormModal({
     () => editingProfile?.last_proxy_check ?? null,
   );
   const [proxyCheckedInModal, setProxyCheckedInModal] = useState(false);
+  // Sequence numbers let late answers for an outdated input be ignored.
+  const parseSeqRef = useRef(0);
+  const checkSeqRef = useRef(0);
+  // Key (text + default scheme) the current `parsedProxy` was produced from.
+  const parsedProxyKeyRef = useRef<string | null>(
+    editingProfile?.proxy
+      ? proxyInputKey(initialProxyRaw.current, editingProfile.proxy.scheme)
+      : null,
+  );
+  // Key of the proxy input that `proxyResult` was checked for in this modal.
+  const checkedProxyKeyRef = useRef<string | null>(null);
+  const fpSeqRef = useRef(0);
 
   // Fingerprint state
   const [fingerprint, setFingerprint] = useState<FingerprintConfig | null>(() =>
@@ -152,14 +150,16 @@ export function ProfileFormModal({
     tz?: string | null,
     loc?: string | null,
   ) => {
+    const seq = ++fpSeqRef.current;
     setLoadingFp(true);
     try {
       const fp = await api.generateFingerprintPreview(os, tz, loc);
-      setFingerprint(fp);
+      // A newer request (fast OS switch) supersedes this answer.
+      if (seq === fpSeqRef.current) setFingerprint(fp);
     } catch {
       // Keep existing preview if call fails
     } finally {
-      setLoadingFp(false);
+      if (seq === fpSeqRef.current) setLoadingFp(false);
     }
   };
 
@@ -176,10 +176,14 @@ export function ProfileFormModal({
   useEffect(() => {
     const trimmed = proxyRaw.trim();
     if (!trimmed) {
+      parseSeqRef.current += 1;
+      parsedProxyKeyRef.current = null;
       setParsedProxy(null);
       setProxyParseErr(null);
       return;
     }
+
+    const key = proxyInputKey(trimmed, defaultScheme);
 
     // Avoid redundant parse on initial mount in edit mode when raw input matches original proxy
     if (
@@ -187,33 +191,59 @@ export function ProfileFormModal({
       trimmed === initialProxyRaw.current &&
       defaultScheme === editingProfile.proxy.scheme
     ) {
+      parseSeqRef.current += 1;
+      parsedProxyKeyRef.current = key;
       setParsedProxy(editingProfile.proxy);
       setProxyParseErr(null);
       return;
     }
 
-    let cancelled = false;
+    const seq = ++parseSeqRef.current;
     const t = window.setTimeout(() => {
       void api
         .parseProxyInput(trimmed, defaultScheme)
         .then((spec) => {
-          if (!cancelled) {
-            setParsedProxy(spec);
-            setProxyParseErr(null);
-          }
+          if (seq !== parseSeqRef.current) return;
+          parsedProxyKeyRef.current = key;
+          setParsedProxy(spec);
+          setProxyParseErr(null);
         })
         .catch((err) => {
-          if (!cancelled) {
-            setParsedProxy(null);
-            setProxyParseErr(formatError(err));
-          }
+          if (seq !== parseSeqRef.current) return;
+          parsedProxyKeyRef.current = null;
+          setParsedProxy(null);
+          setProxyParseErr(formatError(err));
         });
     }, 150);
     return () => {
-      cancelled = true;
       window.clearTimeout(t);
     };
   }, [proxyRaw, defaultScheme, editingProfile]);
+
+  /** Drops the proxy check of an input that no longer matches the field. */
+  const invalidateProxyCheck = () => {
+    checkSeqRef.current += 1;
+    checkedProxyKeyRef.current = null;
+    setCheckingProxy(false);
+    setProxyResult(null);
+    setProxyCheckedInModal(false);
+  };
+
+  /** Returns the proxy for the current field text, parsing it now if the debounced parse is behind. */
+  const resolveCurrentProxy = async (): Promise<ProxySpec | null> => {
+    const trimmed = proxyRaw.trim();
+    if (!trimmed) return null;
+    const key = proxyInputKey(trimmed, defaultScheme);
+    if (parsedProxy && parsedProxyKeyRef.current === key) return parsedProxy;
+    const seq = ++parseSeqRef.current;
+    const spec = await api.parseProxyInput(trimmed, defaultScheme);
+    if (seq === parseSeqRef.current) {
+      parsedProxyKeyRef.current = key;
+      setParsedProxy(spec);
+      setProxyParseErr(null);
+    }
+    return spec;
+  };
 
   const handleSelectOs = (os: PlatformOs) => {
     if (os === platformOs) return;
@@ -221,36 +251,53 @@ export function ProfileFormModal({
     void loadFingerprint(os, fingerprint?.timezone, fingerprint?.locale);
   };
 
+  const handleProxyRawChange = (next: string) => {
+    setProxyRaw(next);
+    invalidateProxyCheck();
+  };
+
   const handleSelectScheme = (scheme: ProxyScheme) => {
+    if (scheme === defaultScheme) return;
     setDefaultScheme(scheme);
     const trimmed = proxyRaw.trim();
     if (/^(https?|socks5):\/\//i.test(trimmed)) {
       setProxyRaw(trimmed.replace(/^(https?|socks5):\/\//i, `${scheme}://`));
-      setProxyResult(null);
-      setProxyCheckedInModal(false);
     }
+    invalidateProxyCheck();
   };
 
   const handleClearProxy = () => {
     setProxyRaw("");
+    parseSeqRef.current += 1;
+    parsedProxyKeyRef.current = null;
     setParsedProxy(null);
     setProxyParseErr(null);
-    setProxyResult(null);
-    setProxyCheckedInModal(false);
+    invalidateProxyCheck();
   };
 
   const handleCheckProxy = async () => {
-    if (!parsedProxy) return;
+    if (!proxyRaw.trim()) return;
+    const key = proxyInputKey(proxyRaw, defaultScheme);
+    const seq = ++checkSeqRef.current;
     setCheckingProxy(true);
     setProxyParseErr(null);
     try {
-      const res = await api.checkProxySpec(parsedProxy, null);
+      const spec = await resolveCurrentProxy();
+      if (!spec || seq !== checkSeqRef.current) return;
+      const isSavedProxy = proxiesEqual(spec, editingProfile?.proxy ?? null);
+      const res = await api.checkProxySpec(
+        spec,
+        isSavedProxy ? (editingProfile?.id ?? null) : null,
+      );
+      // The field changed while the check was running: this answer is for another proxy.
+      if (seq !== checkSeqRef.current) return;
+      checkedProxyKeyRef.current = key;
       setProxyResult(res);
       setProxyCheckedInModal(true);
     } catch (err) {
-      setProxyParseErr(formatError(err));
+      if (seq === checkSeqRef.current) setProxyParseErr(formatError(err));
     } finally {
-      setCheckingProxy(false);
+      if (seq === checkSeqRef.current) setCheckingProxy(false);
     }
   };
 
@@ -287,19 +334,26 @@ export function ProfileFormModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadingFp) return;
     const cleanName = name.trim();
     if (!cleanName) {
       setSubmitError("Укажите название профиля");
-      return;
-    }
-    if (proxyRaw.trim() && !parsedProxy) {
-      setSubmitError("Исправьте формат прокси или очистите поле");
       return;
     }
 
     setSubmitting(true);
     setSubmitError(null);
     try {
+      // Never trust the debounced parse: the field may have changed a moment ago.
+      const proxyToSave = await resolveCurrentProxy();
+      const checkedResult =
+        proxyToSave &&
+        proxyCheckedInModal &&
+        proxyResult &&
+        checkedProxyKeyRef.current === proxyInputKey(proxyRaw, defaultScheme)
+          ? proxyResult
+          : null;
+
       const tags = tagsText
         .split(/[,\s]+/)
         .map((t) => t.trim().replace(/^#/, ""))
@@ -317,23 +371,19 @@ export function ProfileFormModal({
         };
 
         let proxyChanged = false;
-        if (!proxyRaw.trim()) {
+        if (!proxyToSave) {
           if (editingProfile.proxy !== null) {
             patch.clear_proxy = true;
             patch.clear_proxy_error = true;
             proxyChanged = true;
           }
-        } else if (parsedProxy) {
-          proxyChanged = !proxiesEqual(parsedProxy, editingProfile.proxy);
-          if (proxyChanged || proxyCheckedInModal) {
-            patch.proxy = parsedProxy;
-            if (proxyCheckedInModal && proxyResult) {
-              if (proxyResult.status === "working") {
-                patch.clear_proxy_error = true;
-              } else {
-                patch.proxy_error = proxyResult.diagnostic_message;
-              }
-            } else if (proxyChanged) {
+        } else {
+          proxyChanged = !proxiesEqual(proxyToSave, editingProfile.proxy);
+          if (proxyChanged || checkedResult) {
+            patch.proxy = proxyToSave;
+            if (checkedResult) {
+              Object.assign(patch, proxyCheckPersistence(checkedResult));
+            } else {
               patch.clear_proxy_error = true;
             }
           }
@@ -358,7 +408,7 @@ export function ProfileFormModal({
 
         await onUpdate(editingProfile.id, patch, {
           personaChanged,
-          checkedProxyResult: proxyCheckedInModal ? proxyResult : undefined,
+          checkedProxyResult: checkedResult ?? undefined,
         });
         onClose();
       } else if (onCreate) {
@@ -367,7 +417,8 @@ export function ProfileFormModal({
           group_name: groupName,
           tags,
           notes: notes.trim(),
-          proxy: parsedProxy,
+          proxy: proxyToSave,
+          last_proxy_check: checkedResult,
           platform_os: platformOs,
           fingerprint,
           webrtc_policy: webrtcPolicy,
@@ -394,11 +445,34 @@ export function ProfileFormModal({
 
   const hasProxyValue = Boolean(proxyRaw.trim() || parsedProxy);
 
+  // A dirty form must not vanish on a stray click on the backdrop.
+  const formSnapshot = JSON.stringify({
+    name,
+    groupName,
+    platformOs,
+    webrtcPolicy,
+    keepOpen,
+    selectedExtensions,
+    tagsText,
+    notes,
+    proxyRaw,
+    defaultScheme,
+    // In create mode the preview is generated on mount, so it is not user input.
+    fingerprint: isEdit ? fingerprint : null,
+  });
+  const initialSnapshotRef = useRef<string | null>(null);
+  if (initialSnapshotRef.current === null) {
+    initialSnapshotRef.current = formSnapshot;
+  }
+  const isDirty = formSnapshot !== initialSnapshotRef.current;
+
   return (
     <div
       style={{ backgroundColor: "var(--bg-backdrop)" }}
       className="fixed inset-0 z-40 flex items-center justify-center p-5 backdrop-blur-sm animate-fade-in"
-      onClick={onClose}
+      onClick={() => {
+        if (!isDirty) onClose();
+      }}
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
@@ -599,20 +673,16 @@ export function ProfileFormModal({
             </div>
 
             <div className="flex items-center gap-2">
-              <input
-                type="text"
+              <ProxyInput
                 value={proxyRaw}
-                onChange={(e) => {
-                  setProxyRaw(e.target.value);
-                  setProxyResult(null);
-                  setProxyCheckedInModal(false);
-                }}
+                onChange={handleProxyRawChange}
+                savedProxy={editingProfile?.proxy ?? null}
                 placeholder="host:port:user:pass или socks5://user:pass@host:port"
-                className="hig-input flex-1 min-w-0 rounded-[9px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
+                className="hig-input rounded-[9px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
               />
               <button
                 type="button"
-                disabled={!parsedProxy || checkingProxy}
+                disabled={!proxyRaw.trim() || checkingProxy}
                 onClick={() => void handleCheckProxy()}
                 style={{
                   backgroundColor: "var(--bg-card)",
@@ -748,9 +818,9 @@ export function ProfileFormModal({
                 <option value="default_public_interface_only">
                   {webrtcFullLabel("default_public_interface_only")}
                 </option>
-                <option value="disabled">
-                  {webrtcFullLabel("disabled")}
-                </option>
+                {webrtcPolicy === "disabled" && (
+                  <option value="disabled">{webrtcFullLabel("disabled")}</option>
+                )}
               </select>
             </div>
 
@@ -880,7 +950,7 @@ export function ProfileFormModal({
           </button>
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || loadingFp}
             style={{
               backgroundColor: "var(--accent)",
               boxShadow: "0 1px 3px rgba(0, 122, 255, 0.28)",

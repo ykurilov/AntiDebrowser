@@ -189,6 +189,8 @@ export interface ProfileCreateInput {
   tags?: string[];
   notes?: string;
   proxy?: ProxySpec | null;
+  /** Result of the proxy check done in the UI; stored atomically with the profile. */
+  last_proxy_check?: ProxyCheckResult | null;
   platform_os?: PlatformOs | null;
   fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null;
@@ -205,6 +207,8 @@ export interface ProfileUpdateInput {
   notes?: string | null;
   proxy?: ProxySpec | null;
   clear_proxy?: boolean;
+  /** Result of the proxy check done in the UI; stored atomically with the proxy. */
+  last_proxy_check?: ProxyCheckResult | null;
   proxy_error?: string | null;
   clear_proxy_error?: boolean;
   fingerprint?: FingerprintConfig | null;

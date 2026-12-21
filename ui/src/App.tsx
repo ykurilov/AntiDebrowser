@@ -37,6 +37,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   data_dir: "",
 };
 
+const FOCUS_SYNC_THROTTLE_MS = 2000;
+
 export function App() {
   const [loading, setLoading] = useState(true);
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -69,6 +71,15 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // Always the latest profiles, readable inside queued async work.
+  const profilesRef = useRef<Profile[]>([]);
+  profilesRef.current = profiles;
+  // Logical clock: orders runtime updates against snapshot requests without wall-clock races.
+  const runtimeClockRef = useRef(0);
+  const runtimeTouchedAtRef = useRef<Record<string, number>>({});
+  const bootstrappedRef = useRef(false);
+  const lastBackendSyncAtRef = useRef(0);
+  const extensionQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const isPreviewMode = !isTauriRuntime();
 
   const notify = useCallback(
@@ -110,9 +121,35 @@ export function App() {
     }
   }, [settings.theme]);
 
+  /** Marks a profile's runtime view as changed now, so older snapshots never overwrite it. */
+  const touchRuntime = useCallback((profileId: string): number => {
+    const stamp = ++runtimeClockRef.current;
+    runtimeTouchedAtRef.current[profileId] = stamp;
+    return stamp;
+  }, []);
+
+  /** Applies a fetched list of runtime views without discarding statuses that arrived after the request. */
+  const applyRuntimeSnapshot = useCallback(
+    (views: ProfileRuntimeView[], requestedAt: number) => {
+      setRuntimeById((prev) => {
+        const next: Record<string, ProfileRuntimeView> = {};
+        for (const view of views) next[view.profile_id] = view;
+        for (const [profileId, view] of Object.entries(prev)) {
+          const newerThanRequest =
+            (runtimeTouchedAtRef.current[profileId] ?? 0) > requestedAt;
+          const startFailure = !next[profileId] && view.state === "error";
+          if (newerThanRequest || startFailure) next[profileId] = view;
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
   // Initial bootstrap load
   const loadBootstrap = useCallback(async () => {
     setLoading(true);
+    const requestedAt = ++runtimeClockRef.current;
     try {
       const data = await api.getBootstrap();
       setProfiles(data.profiles);
@@ -120,53 +157,83 @@ export function App() {
       setExtensions(data.extensions);
       setRuntimes(data.runtimes);
       setSettings(data.settings);
-      const map: Record<string, ProfileRuntimeView> = {};
-      for (const view of data.runtime_views) {
-        map[view.profile_id] = view;
-      }
-      setRuntimeById(map);
+      applyRuntimeSnapshot(data.runtime_views, requestedAt);
+      bootstrappedRef.current = true;
     } catch (err) {
       notify("error", "Ошибка загрузки данных", formatError(err));
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [notify, applyRuntimeSnapshot]);
 
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  /** Re-reads profiles, folders and statuses that may have changed outside this window (MCP, lost events). */
+  const syncFromBackend = useCallback(async () => {
+    if (!bootstrappedRef.current) return;
+    lastBackendSyncAtRef.current = Date.now();
+    const requestedAt = ++runtimeClockRef.current;
+    try {
+      const [freshProfiles, freshGroups, views] = await Promise.all([
+        api.listProfiles({ include_trashed: true }),
+        api.listGroups(),
+        api.getRuntimeViews(),
+      ]);
+      setProfiles(freshProfiles);
+      setGroups(freshGroups);
+      applyRuntimeSnapshot(views, requestedAt);
+    } catch {
+      // A failed background refresh is harmless: the next focus or event retries.
+    }
+  }, [applyRuntimeSnapshot]);
+
   // Subscribe to Tauri real-time events
   useEffect(() => {
-    let unlistenStatus: (() => void) | null = null;
-    let unlistenDownload: (() => void) | null = null;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
 
-    void api
-      .onProfileStatus((view) => {
+    // A listener that resolves after unmount must be released immediately, not leaked.
+    const register = (subscription: Promise<() => void>) => {
+      void subscription
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else unlisteners.push(unlisten);
+        })
+        .catch(() => {});
+    };
+
+    register(
+      api.onProfileStatus((view) => {
+        touchRuntime(view.profile_id);
         setRuntimeById((prev) => ({ ...prev, [view.profile_id]: view }));
-      })
-      .then((fn) => {
-        unlistenStatus = fn;
-      })
-      .catch(() => {});
-
-    void api
-      .onRuntimeDownloadProgress((progress) => {
+      }),
+    );
+    register(
+      api.onRuntimeDownloadProgress((progress) => {
         setDownloadProgress(progress);
         if (progress.stage === "ready" || progress.stage === "Готово") {
           window.setTimeout(() => setDownloadProgress(null), 1600);
         }
-      })
-      .then((fn) => {
-        unlistenDownload = fn;
-      })
-      .catch(() => {});
+      }),
+    );
+    register(api.onProfilesChanged(() => void syncFromBackend()));
+
+    const onWindowFocus = () => {
+      if (Date.now() - lastBackendSyncAtRef.current < FOCUS_SYNC_THROTTLE_MS) {
+        return;
+      }
+      void syncFromBackend();
+    };
+    window.addEventListener("focus", onWindowFocus);
 
     return () => {
-      unlistenStatus?.();
-      unlistenDownload?.();
+      disposed = true;
+      window.removeEventListener("focus", onWindowFocus);
+      for (const unlisten of unlisteners) unlisten();
     };
-  }, []);
+  }, [touchRuntime, syncFromBackend]);
 
   // Global keyboard shortcuts: ⌘K (search), ⌘N (new profile), Esc (close sheet/inspector)
   useEffect(() => {
@@ -356,7 +423,12 @@ export function App() {
 
   const handleCreateProfile = useCallback(
     async (input: ProfileCreateInput) => {
-      const created = await api.createProfile(input);
+      const createdByBackend = await api.createProfile(input);
+      // Show the proxy check made in the form even if the backend did not echo it back.
+      const created: Profile =
+        input.last_proxy_check && !createdByBackend.last_proxy_check
+          ? { ...createdByBackend, last_proxy_check: input.last_proxy_check }
+          : createdByBackend;
       setProfiles((prev) => [created, ...prev]);
       setSelectedProfileId(created.id);
       if (activeSection === "trash" || activeSection === "extensions") {
@@ -404,6 +476,10 @@ export function App() {
     ): Promise<Profile | null> => {
       try {
         const updated = await api.updateProfile(profileId, patch);
+        // Update the ref now: queued follow-up edits read it before React re-renders.
+        profilesRef.current = profilesRef.current.map((p) =>
+          p.id === profileId ? updated : p,
+        );
         setProfiles((prev) =>
           prev.map((p) => (p.id === profileId ? updated : p)),
         );
@@ -446,6 +522,7 @@ export function App() {
 
   const handleStartProfile = useCallback(
     async (profileId: string) => {
+      const optimisticStamp = touchRuntime(profileId);
       setRuntimeById((prev) => ({
         ...prev,
         [profileId]: {
@@ -462,7 +539,13 @@ export function App() {
       }));
       try {
         const view = await api.startProfile(profileId, false);
-        setRuntimeById((prev) => ({ ...prev, [profileId]: view }));
+        // A status event that arrived during startup is newer than this reply (for example a quick Stopped).
+        if (
+          (runtimeTouchedAtRef.current[profileId] ?? 0) === optimisticStamp
+        ) {
+          touchRuntime(profileId);
+          setRuntimeById((prev) => ({ ...prev, [profileId]: view }));
+        }
         // Refresh profiles silently so auto-synced GeoIP (flag, IP, timezone, locale) reflects immediately.
         const freshProfiles = await api
           .listProfiles({ include_trashed: true })
@@ -472,6 +555,7 @@ export function App() {
         }
       } catch (err) {
         const msg = formatError(err);
+        touchRuntime(profileId);
         setRuntimeById((prev) => ({
           ...prev,
           [profileId]: {
@@ -489,11 +573,12 @@ export function App() {
         notify("error", "Не удалось запустить профиль", msg);
       }
     },
-    [notify],
+    [notify, touchRuntime],
   );
 
   const handleStopProfile = useCallback(
     async (profileId: string) => {
+      touchRuntime(profileId);
       setRuntimeById((prev) => ({
         ...prev,
         [profileId]: {
@@ -512,6 +597,7 @@ export function App() {
       }));
       try {
         const view = await api.stopProfile(profileId);
+        touchRuntime(profileId);
         setRuntimeById((prev) => ({
           ...prev,
           [profileId]: view ?? {
@@ -528,15 +614,12 @@ export function App() {
         }));
       } catch (err) {
         notify("error", "Ошибка остановки профиля", formatError(err));
+        const requestedAt = ++runtimeClockRef.current;
         const fresh = await api.getRuntimeViews().catch(() => null);
-        if (fresh) {
-          const map: Record<string, ProfileRuntimeView> = {};
-          for (const v of fresh) map[v.profile_id] = v;
-          setRuntimeById(map);
-        }
+        if (fresh) applyRuntimeSnapshot(fresh, requestedAt);
       }
     },
-    [notify],
+    [notify, touchRuntime, applyRuntimeSnapshot],
   );
 
   const handleFocusProfile = useCallback(
@@ -591,6 +674,11 @@ export function App() {
         setProfiles((prev) =>
           prev.map((p) => (p.id === profile.id ? restored : p)),
         );
+        if (restored.group_name) {
+          // The folder may have been removed while the profile sat in the trash.
+          const freshGroups = await api.listGroups().catch(() => null);
+          if (freshGroups) setGroups(freshGroups);
+        }
         notify("success", "Профиль восстановлен", profile.name);
       } catch (err) {
         notify("error", "Не удалось восстановить профиль", formatError(err));
@@ -697,14 +785,27 @@ export function App() {
     [notify],
   );
 
+  // Fast clicks on several extensions of one profile run one after another,
+  // each starting from the profile as the previous click left it.
   const handleToggleProfileExtension = useCallback(
     async (profile: Profile, extensionId: string, enabled: boolean) => {
-      const nextExts = enabled
-        ? profile.extensions.includes(extensionId)
-          ? profile.extensions
-          : [...profile.extensions, extensionId]
-        : profile.extensions.filter((id) => id !== extensionId);
-      await handleUpdateProfile(profile.id, { extensions: nextExts }, true);
+      const queue = extensionQueueRef.current;
+      const previous = queue.get(profile.id) ?? Promise.resolve();
+      const task = previous.then(async () => {
+        const current =
+          profilesRef.current.find((p) => p.id === profile.id) ?? profile;
+        const nextExts = enabled
+          ? current.extensions.includes(extensionId)
+            ? current.extensions
+            : [...current.extensions, extensionId]
+          : current.extensions.filter((id) => id !== extensionId);
+        await handleUpdateProfile(profile.id, { extensions: nextExts }, true);
+      });
+      queue.set(
+        profile.id,
+        task.catch(() => {}),
+      );
+      await task;
     },
     [handleUpdateProfile],
   );
@@ -875,6 +976,7 @@ export function App() {
       {/* Right Panel: Profile Inspector (400px) */}
       {!isExtensionsView && selectedProfile && (
         <ProfileInspector
+          key={selectedProfile.id}
           profile={selectedProfile}
           runtime={runtimeById[selectedProfile.id]}
           groups={groups}

@@ -375,6 +375,14 @@ export const api = {
     });
   },
 
+  /** Fired when profile data may have changed outside this window (MCP agents, dropped status events). */
+  async onProfilesChanged(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("profiles:changed", () => {
+      handler();
+    });
+  },
+
   async onRuntimeDownloadProgress(
     handler: (progress: RuntimeDownloadProgress) => void,
   ): Promise<UnlistenFn> {

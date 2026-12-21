@@ -130,15 +130,19 @@ export function SettingsModal({
     }
   };
 
+  // The download can take minutes, so the settings captured at render time may be stale:
+  // read the current ones right before saving to avoid overwriting changes made meanwhile.
+  const activateRuntime = async (runtimeId: string) => {
+    const latest = await api.getSettings();
+    await onSaveSettings({ ...latest, active_runtime_id: runtimeId });
+  };
+
   const handleDownloadPatched = async () => {
     setDownloadingKind("patched");
     try {
       const installed = await api.downloadPatchedChromiumRuntime();
       await onRefreshRuntimes();
-      await onSaveSettings({
-        ...settings,
-        active_runtime_id: installed.id,
-      });
+      await activateRuntime(installed.id);
       onNotify(
         "success",
         "Patched Chromium 155 установлен",
@@ -160,10 +164,7 @@ export function SettingsModal({
     try {
       const installed = await api.downloadCftRuntime();
       await onRefreshRuntimes();
-      await onSaveSettings({
-        ...settings,
-        active_runtime_id: installed.id,
-      });
+      await activateRuntime(installed.id);
       onNotify(
         "success",
         "Chrome for Testing установлен",
@@ -181,11 +182,21 @@ export function SettingsModal({
       title: "Выберите бинарник Chromium или .app",
     });
     if (!picked) return;
-    await onSaveSettings({
-      ...settings,
-      custom_chromium_path: picked,
-    });
+    const latest = await api.getSettings();
+    await onSaveSettings({ ...latest, custom_chromium_path: picked });
     await onRefreshRuntimes();
+    // The backend silently ignores a path that is not a Chromium binary: check it really became a runtime.
+    const found = await api.listRuntimes();
+    if (!found.some((r) => r.id === "custom")) {
+      await onSaveSettings(latest);
+      await onRefreshRuntimes();
+      onNotify(
+        "error",
+        "Кастомный Chromium не подключён",
+        "Выбранный путь не похож на исполняемый файл или .app Chromium",
+      );
+      return;
+    }
     onNotify("success", "Кастомный Chromium подключён", picked);
   };
 
@@ -842,9 +853,11 @@ export function SettingsModal({
                   <option value="default_public_interface_only">
                     {webrtcFullLabel("default_public_interface_only")}
                   </option>
-                  <option value="disabled">
-                    {webrtcFullLabel("disabled")}
-                  </option>
+                  {settings.default_webrtc_policy === "disabled" && (
+                    <option value="disabled">
+                      {webrtcFullLabel("disabled")}
+                    </option>
+                  )}
                 </select>
               </div>
 

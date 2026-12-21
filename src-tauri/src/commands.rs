@@ -11,7 +11,8 @@ use antidebrowser_core::local_api::runtime_descriptor_path;
 use antidebrowser_core::locale;
 use antidebrowser_core::models::{
     AppSettings, CloneMode, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
-    ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView,
+    ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
+    ProfileRuntimeView,
     ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
@@ -476,7 +477,42 @@ pub(crate) async fn install_extension_from_webstore_impl(
     Ok(record)
 }
 
-pub(crate) fn delete_extension_impl(state: &AppState, id: &str) -> Result<(), CommandError> {
+/// Refuses extension removal while a live profile still loads it from the extension folder.
+pub(crate) fn ensure_extension_not_in_use(
+    profiles: &[Profile],
+    runtime_views: &[ProfileRuntimeView],
+    extension_id: &str,
+) -> Result<(), CommandError> {
+    let used_by_live_profile = runtime_views.iter().any(|view| {
+        matches!(
+            view.state,
+            ProfileLifecycleState::Running
+                | ProfileLifecycleState::Starting
+                | ProfileLifecycleState::Stopping
+        ) && profiles.iter().any(|profile| {
+            profile.id == view.profile_id
+                && profile.extensions.iter().any(|id| id == extension_id)
+        })
+    });
+    if used_by_live_profile {
+        return Err(CommandError::msg(
+            "Сначала остановите запущенные профили с этим расширением",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn delete_extension_impl(
+    state: &AppState,
+    id: &str,
+) -> Result<(), CommandError> {
+    let profiles = state.store.list_profiles(&ProfileListFilter {
+        include_trashed: true,
+        ..ProfileListFilter::default()
+    })?;
+    let runtime_views = state.launcher.runtime_views().await;
+    ensure_extension_not_in_use(&profiles, &runtime_views, id)?;
+
     let existing = state
         .store
         .list_extensions()?
@@ -842,7 +878,9 @@ pub async fn delete_extension(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    delete_extension_impl(&state, &id).map_err(String::from)?;
+    delete_extension_impl(&state, &id)
+        .await
+        .map_err(String::from)?;
     for view in state.launcher.runtime_views().await {
         let _ = app.emit("profile:status", view);
     }

@@ -18,6 +18,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { Profile, ProfileRuntimeView, ViewMode } from "../types";
+import { ConfirmPurgeButton } from "./ConfirmPurgeButton";
 import {
   avatarPaletteFromSeed,
   formatSerial,
@@ -703,18 +704,10 @@ function ProfileActions({
           <RotateCcw className="w-3.5 h-3.5" />
           Восстановить
         </button>
-        <button
-          type="button"
-          onClick={onPurge}
-          style={{
-            backgroundColor: "var(--danger-soft)",
-            color: "var(--danger-text)",
-          }}
+        <ConfirmPurgeButton
+          onConfirm={onPurge}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-semibold hover:brightness-95 active:scale-[0.98] hig-transition cursor-pointer"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-          Удалить навсегда
-        </button>
+        />
       </div>
     );
   }

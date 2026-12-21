@@ -82,7 +82,7 @@ export function webrtcShortLabel(policy: WebRtcPolicy): string {
     case "default_public_interface_only":
       return "Публичный IP";
     case "disabled":
-      return "Отключён";
+      return "Через прокси";
   }
 }
 
@@ -93,7 +93,7 @@ export function webrtcFullLabel(policy: WebRtcPolicy): string {
     case "default_public_interface_only":
       return "Только публичный интерфейс";
     case "disabled":
-      return "Отключён";
+      return "Устаревшее значение (работает как «Только через прокси»)";
   }
 }
 

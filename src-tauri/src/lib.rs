@@ -18,12 +18,16 @@ struct RevealRequested(AtomicBool);
 
 /// Returns `true` only for AntiDebrowser's own local UI origins:
 /// - `tauri://localhost` (bundled production assets on macOS WKWebView)
-/// - `http://localhost:1420` (Vite dev server)
-/// - `http://127.0.0.1` (loopback dev/preview)
+/// - `http://localhost:1420` and `http://127.0.0.1` (Vite dev server / loopback preview),
+///   only in debug builds so a release app never trusts a local web server.
 pub fn is_allowed_app_url(url: &Url) -> bool {
+    is_allowed_app_url_in_mode(url, cfg!(debug_assertions))
+}
+
+fn is_allowed_app_url_in_mode(url: &Url, allow_dev_origins: bool) -> bool {
     match url.scheme() {
         "tauri" => url.host_str() == Some("localhost"),
-        "http" => match url.host_str() {
+        "http" if allow_dev_origins => match url.host_str() {
             Some("localhost") => url.port() == Some(1420),
             Some("127.0.0.1") => true,
             _ => false,
@@ -203,6 +207,8 @@ pub fn run() -> i32 {
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                     tracing::warn!(skipped, "profile:status receiver lagged");
+                                    // Some status events were dropped: ask the UI to resync profiles and statuses.
+                                    let _ = status_app.emit("profiles:changed", ());
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
@@ -366,6 +372,83 @@ mod tests {
             &Url::parse("http://evil.example.com").unwrap()
         ));
         assert!(!is_allowed_app_url(&Url::parse("file:///etc/passwd").unwrap()));
+    }
+
+    #[test]
+    fn dev_server_origins_are_allowed_only_when_dev_flag_is_set() {
+        let dev_server = Url::parse("http://localhost:1420/").unwrap();
+        let loopback = Url::parse("http://127.0.0.1:1420/").unwrap();
+        let bundled = Url::parse("tauri://localhost/index.html").unwrap();
+
+        assert!(is_allowed_app_url_in_mode(&bundled, false));
+        assert!(!is_allowed_app_url_in_mode(&dev_server, false));
+        assert!(!is_allowed_app_url_in_mode(&loopback, false));
+        assert!(is_allowed_app_url_in_mode(&dev_server, true));
+        assert!(is_allowed_app_url_in_mode(&loopback, true));
+    }
+
+    #[test]
+    fn extension_in_use_by_running_profile_blocks_deletion() {
+        let tmp = TempDataDir::new("ext-in-use");
+        let state = tmp.open_state();
+        let with_ext = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "With Extension".to_owned(),
+                extensions: vec!["ext-1".to_owned()],
+                ..ProfileCreateInput::default()
+            },
+        )
+        .expect("create profile with extension");
+        let without_ext = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "Without Extension".to_owned(),
+                ..ProfileCreateInput::default()
+            },
+        )
+        .expect("create profile without extension");
+        let profiles = vec![with_ext.clone(), without_ext.clone()];
+
+        let view = |profile_id: &str, state: ProfileLifecycleState| ProfileRuntimeView {
+            profile_id: profile_id.to_owned(),
+            state,
+            pid: Some(1),
+            debug_port: None,
+            relay_port: None,
+            needs_restart: false,
+            keep_open: false,
+            started_at: None,
+            error: None,
+        };
+
+        // No live profiles -> deletion allowed.
+        assert!(commands::ensure_extension_not_in_use(&profiles, &[], "ext-1").is_ok());
+        // Live profile without that extension -> allowed.
+        assert!(commands::ensure_extension_not_in_use(
+            &profiles,
+            &[view(&without_ext.id, ProfileLifecycleState::Running)],
+            "ext-1"
+        )
+        .is_ok());
+        // Stopped profile with the extension -> allowed.
+        assert!(commands::ensure_extension_not_in_use(
+            &profiles,
+            &[view(&with_ext.id, ProfileLifecycleState::Stopped)],
+            "ext-1"
+        )
+        .is_ok());
+        // Running profile with the extension -> blocked with a clear Russian message.
+        let err = commands::ensure_extension_not_in_use(
+            &profiles,
+            &[view(&with_ext.id, ProfileLifecycleState::Running)],
+            "ext-1",
+        )
+        .expect_err("running profile using extension must block deletion");
+        assert_eq!(
+            err.into_string(),
+            "Сначала остановите запущенные профили с этим расширением"
+        );
     }
 
     #[test]
@@ -594,7 +677,9 @@ mod tests {
         assert!(PathBuf::from(&rec.load_dir).join("manifest.json").is_file());
         assert_eq!(state.store.list_extensions().unwrap().len(), 1);
 
-        commands::delete_extension_impl(&state, &rec.id).expect("delete extension");
+        commands::delete_extension_impl(&state, &rec.id)
+            .await
+            .expect("delete extension");
         assert!(state.store.list_extensions().unwrap().is_empty());
         assert!(!PathBuf::from(&rec.load_dir).exists());
 

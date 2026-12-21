@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -54,7 +54,15 @@ import {
   proxyFailureBadge,
   webrtcFullLabel,
 } from "../utils/format";
+import {
+  proxiesEqual,
+  proxyCheckPersistence,
+  proxyInputKey,
+  serializeProxyForInput,
+} from "../utils/proxy";
 import { AppleSwitch } from "./AppleSwitch";
+import { ConfirmPurgeButton } from "./ConfirmPurgeButton";
+import { ProxyInput } from "./ProxyInput";
 
 interface ProfileInspectorProps {
   profile: Profile;
@@ -86,15 +94,6 @@ interface ProfileInspectorProps {
   ) => void;
 }
 
-function serializeProxyForInput(proxy: ProxySpec | null): string {
-  if (!proxy) return "";
-  const hp = formatHostPortSafe(proxy);
-  if (proxy.username || proxy.password) {
-    return `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@${hp}`;
-  }
-  return `${proxy.scheme}://${hp}`;
-}
-
 export function ProfileInspector({
   profile,
   runtime,
@@ -120,13 +119,16 @@ export function ProfileInspector({
 
   // Overview state
   const [notesDraft, setNotesDraft] = useState(profile.notes);
+  // The draft only wins over the stored notes after the user actually typed in this field.
+  const [notesDirty, setNotesDirty] = useState(false);
   const [savingNotes, setSavingNotes] = useState(false);
   const [tagInput, setTagInput] = useState("");
+  const notesDraftRef = useRef(notesDraft);
+  notesDraftRef.current = notesDraft;
 
   // Proxy state
-  const [proxyRaw, setProxyRaw] = useState(() =>
-    serializeProxyForInput(profile.proxy),
-  );
+  const savedProxyRaw = serializeProxyForInput(profile.proxy);
+  const [proxyRaw, setProxyRaw] = useState(savedProxyRaw);
   const [defaultScheme, setDefaultScheme] = useState<ProxyScheme>(
     profile.proxy?.scheme ?? "socks5",
   );
@@ -135,63 +137,108 @@ export function ProfileInspector({
   const [showPassword, setShowPassword] = useState(false);
   const [checkingProxy, setCheckingProxy] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
-  const [proxyCheck, setProxyCheck] = useState<ProxyCheckResult | null>(
-    profile.last_proxy_check,
+  // Result for an unsaved proxy text; tied to the exact input it was checked for.
+  const [draftCheck, setDraftCheck] = useState<{
+    key: string;
+    result: ProxyCheckResult;
+  } | null>(null);
+  const parseSeqRef = useRef(0);
+  const parsedProxyKeyRef = useRef<string | null>(
+    profile.proxy ? proxyInputKey(savedProxyRaw, profile.proxy.scheme) : null,
   );
+  const checkSeqRef = useRef(0);
+  const profileIdRef = useRef(profile.id);
+  profileIdRef.current = profile.id;
+  const mountedRef = useRef(true);
+  const lastSavedProxyRawRef = useRef(savedProxyRaw);
 
   // Fingerprint state
   const [mismatchWarning, setMismatchWarning] = useState<string | null>(null);
   const [regeneratingFp, setRegeneratingFp] = useState(false);
   const [capturingFp, setCapturingFp] = useState(false);
 
-  // Sync local drafts when selected profile changes
   useEffect(() => {
-    setNotesDraft(profile.notes);
-    setTagInput("");
-    setProxyRaw(serializeProxyForInput(profile.proxy));
-    setDefaultScheme(profile.proxy?.scheme ?? "socks5");
-    setParsedProxy(profile.proxy);
-    setParseError(null);
-    setShowPassword(false);
-    setProxyCheck(profile.last_proxy_check);
-  }, [profile.id]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  // Keep proxy check synced if profile updated externally
+  // Notes edited elsewhere (edit modal, MCP) show up unless the user is typing here.
   useEffect(() => {
-    setProxyCheck(profile.last_proxy_check);
-  }, [profile.last_proxy_check]);
+    if (!notesDirty) setNotesDraft(profile.notes);
+  }, [profile.notes, notesDirty]);
+
+  // Proxy changed elsewhere: follow it unless the user has an unsaved draft.
+  useEffect(() => {
+    const previous = lastSavedProxyRawRef.current;
+    lastSavedProxyRawRef.current = savedProxyRaw;
+    if (previous === savedProxyRaw) return;
+    setProxyRaw((current) => (current === previous ? savedProxyRaw : current));
+    setDraftCheck(null);
+  }, [savedProxyRaw]);
 
   // Real-time parse proxy input
   useEffect(() => {
     const trimmed = proxyRaw.trim();
     if (!trimmed) {
+      parseSeqRef.current += 1;
+      parsedProxyKeyRef.current = null;
       setParsedProxy(null);
       setParseError(null);
       return;
     }
-    let cancelled = false;
+    const key = proxyInputKey(trimmed, defaultScheme);
+    if (
+      profile.proxy &&
+      trimmed === savedProxyRaw &&
+      defaultScheme === profile.proxy.scheme
+    ) {
+      parseSeqRef.current += 1;
+      parsedProxyKeyRef.current = key;
+      setParsedProxy(profile.proxy);
+      setParseError(null);
+      return;
+    }
+    const seq = ++parseSeqRef.current;
     const timer = window.setTimeout(() => {
       void api
         .parseProxyInput(trimmed, defaultScheme)
         .then((spec) => {
-          if (!cancelled) {
-            setParsedProxy(spec);
-            setParseError(null);
-          }
+          if (seq !== parseSeqRef.current) return;
+          parsedProxyKeyRef.current = key;
+          setParsedProxy(spec);
+          setParseError(null);
         })
         .catch((err) => {
-          if (!cancelled) {
-            setParsedProxy(null);
-            setParseError(formatError(err));
-          }
+          if (seq !== parseSeqRef.current) return;
+          parsedProxyKeyRef.current = null;
+          setParsedProxy(null);
+          setParseError(formatError(err));
         });
     }, 140);
 
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [proxyRaw, defaultScheme]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proxyRaw, defaultScheme, savedProxyRaw]);
+
+  /** Proxy for the current field text, parsed right now if the debounced parse is behind. */
+  const resolveCurrentProxy = async (): Promise<ProxySpec | null> => {
+    const trimmed = proxyRaw.trim();
+    if (!trimmed) return null;
+    const key = proxyInputKey(trimmed, defaultScheme);
+    if (parsedProxy && parsedProxyKeyRef.current === key) return parsedProxy;
+    const seq = ++parseSeqRef.current;
+    const spec = await api.parseProxyInput(trimmed, defaultScheme);
+    if (seq === parseSeqRef.current) {
+      parsedProxyKeyRef.current = key;
+      setParsedProxy(spec);
+      setParseError(null);
+    }
+    return spec;
+  };
 
   // Check locale / timezone mismatch
   useEffect(() => {
@@ -217,11 +264,25 @@ export function ProfileInspector({
   const isBusy = state === "starting" || state === "stopping";
   const isTrashed = profile.trashed_at > 0;
   const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
+  const draftKey = proxyInputKey(proxyRaw, defaultScheme);
+  const currentDraftCheck =
+    draftCheck && draftCheck.key === draftKey ? draftCheck.result : null;
+
+  const draftIsSaved = proxiesEqual(parsedProxy, profile.proxy);
+  // A fresh result for the unsaved text wins; otherwise show the stored one while the field matches it.
+  const displayedProxyCheck =
+    currentDraftCheck ?? (draftIsSaved ? profile.last_proxy_check : null);
+  const isUnsavedProxyCheck = currentDraftCheck !== null && !draftIsSaved;
 
   const handleSaveNotes = async () => {
+    const savedDraft = notesDraft;
     setSavingNotes(true);
     try {
-      await onUpdateProfile(profile.id, { notes: notesDraft });
+      const updated = await onUpdateProfile(profile.id, { notes: savedDraft });
+      // Keep the draft protected if the user kept typing while the save was running.
+      if (updated && notesDraftRef.current === savedDraft) {
+        setNotesDirty(false);
+      }
     } finally {
       setSavingNotes(false);
     }
@@ -255,14 +316,26 @@ export function ProfileInspector({
   };
 
   const handleSaveProxy = async () => {
-    if (!parsedProxy) return;
     setSavingProxy(true);
     try {
-      await onUpdateProfile(profile.id, {
-        proxy: parsedProxy,
-        clear_proxy_error: true,
-      });
-      onNotify("success", "Прокси сохранён", formatHostPortSafe(parsedProxy));
+      const spec = await resolveCurrentProxy();
+      if (!spec) return;
+      const patch: ProfileUpdateInput = { proxy: spec };
+      if (currentDraftCheck) {
+        Object.assign(patch, proxyCheckPersistence(currentDraftCheck));
+      } else {
+        patch.clear_proxy_error = true;
+      }
+      const updated = await onUpdateProfile(profile.id, patch, true);
+      if (!updated) return;
+      if (currentDraftCheck) {
+        onProfileReplaced({ ...updated, last_proxy_check: currentDraftCheck });
+      }
+      setDraftCheck(null);
+      setProxyRaw(serializeProxyForInput(updated.proxy));
+      onNotify("success", "Прокси сохранён", formatHostPortSafe(spec));
+    } catch (err) {
+      onNotify("error", "Не удалось сохранить прокси", formatError(err));
     } finally {
       setSavingProxy(false);
     }
@@ -271,46 +344,58 @@ export function ProfileInspector({
   const handleClearProxy = async () => {
     setSavingProxy(true);
     try {
-      await onUpdateProfile(profile.id, {
-        clear_proxy: true,
-        clear_proxy_error: true,
-      });
+      const updated = await onUpdateProfile(
+        profile.id,
+        { clear_proxy: true, clear_proxy_error: true },
+        true,
+      );
+      if (!updated) return;
       setProxyRaw("");
       setParsedProxy(null);
-      setProxyCheck(null);
+      setDraftCheck(null);
       onNotify("info", "Прокси удалён", "Профиль переведён на прямой IP");
     } finally {
       setSavingProxy(false);
     }
   };
 
+  // Checks the text in the field without saving it into the profile.
   const handleCheckProxy = async () => {
-    const target = parsedProxy ?? profile.proxy;
-    if (!target) {
-      onNotify("warning", "Нет прокси для проверки", "Вставьте адрес прокси выше.");
-      return;
-    }
+    const activeProfileId = profile.id;
+    const seq = ++checkSeqRef.current;
+    const isActive = () =>
+      mountedRef.current &&
+      profileIdRef.current === activeProfileId &&
+      seq === checkSeqRef.current;
     setCheckingProxy(true);
     try {
-      const result = await api.checkProxySpec(target, profile.id);
-      setProxyCheck(result);
-      // Persist proxy & clear/set proxy_error in profile state
-      const updated = await onUpdateProfile(
-        profile.id,
-        {
-          proxy: target,
-          proxy_error:
-            result.status === "working" ? null : result.diagnostic_message,
-          clear_proxy_error: result.status === "working",
-        },
-        true,
-      );
-      if (updated) {
-        onProfileReplaced({
-          ...updated,
-          last_proxy_check: result,
-        });
+      const target = (await resolveCurrentProxy()) ?? profile.proxy;
+      if (!target) {
+        onNotify("warning", "Нет прокси для проверки", "Вставьте адрес прокси выше.");
+        return;
       }
+      const isSameAsSaved = proxiesEqual(target, profile.proxy);
+      const checkedKey = draftKey;
+      // For the saved proxy the backend stores the result next to the profile.
+      const result = await api.checkProxySpec(
+        target,
+        isSameAsSaved ? activeProfileId : null,
+      );
+
+      if (isSameAsSaved) {
+        const { proxy_error, clear_proxy_error } = proxyCheckPersistence(result);
+        const updated = await onUpdateProfile(
+          activeProfileId,
+          { proxy_error, clear_proxy_error },
+          true,
+        );
+        if (updated) {
+          onProfileReplaced({ ...updated, last_proxy_check: result });
+        }
+      }
+      if (!isActive()) return;
+      setDraftCheck(isSameAsSaved ? null : { key: checkedKey, result });
+
       if (result.status === "working") {
         onNotify(
           "success",
@@ -321,17 +406,23 @@ export function ProfileInspector({
         );
       } else {
         const fb = proxyFailureBadge(result.failure_reason);
-        onNotify("error", fb.title, result.diagnostic_message);
+        onNotify(
+          result.status === "failed" ? "error" : "warning",
+          fb.title,
+          result.diagnostic_message,
+        );
       }
     } catch (err) {
-      onNotify("error", "Ошибка проверки прокси", formatError(err));
+      if (isActive()) {
+        onNotify("error", "Ошибка проверки прокси", formatError(err));
+      }
     } finally {
-      setCheckingProxy(false);
+      if (isActive()) setCheckingProxy(false);
     }
   };
 
   const handleApplyGeoToProfile = async () => {
-    const geo = proxyCheck?.geo;
+    const geo = displayedProxyCheck?.geo;
     if (!geo) return;
     const nextLocale = geo.locale || profile.fingerprint.locale;
     const nextTz = geo.timezone || profile.fingerprint.timezone;
@@ -351,7 +442,8 @@ export function ProfileInspector({
             }
           : profile.fingerprint.geolocation,
     };
-    await onUpdateProfile(profile.id, { fingerprint: nextFp });
+    const updated = await onUpdateProfile(profile.id, { fingerprint: nextFp });
+    if (!updated) return;
     onNotify(
       "success",
       "Пояс и язык применены",
@@ -367,7 +459,8 @@ export function ProfileInspector({
         profile.fingerprint.timezone,
         profile.fingerprint.locale,
       );
-      await onUpdateProfile(profile.id, { fingerprint: fresh });
+      const updated = await onUpdateProfile(profile.id, { fingerprint: fresh });
+      if (!updated) return;
       onNotify(
         "success",
         "Сгенерирован новый отпечаток",
@@ -451,11 +544,15 @@ export function ProfileInspector({
       label: webrtcFullLabel("default_public_interface_only"),
       hint: "Подходит для прямого выхода и VPN, скрывает локальные LAN IP.",
     },
-    {
-      value: "disabled",
-      label: webrtcFullLabel("disabled"),
-      hint: "Полная блокировка утечек WebRTC.",
-    },
+    ...(profile.webrtc_policy === "disabled"
+      ? [
+          {
+            value: "disabled" as const,
+            label: webrtcFullLabel("disabled"),
+            hint: "Старое значение: Chromium применяет его так же, как «Только через прокси».",
+          },
+        ]
+      : []),
   ];
 
   const isolationPath = dataDir
@@ -566,18 +663,10 @@ export function ProfileInspector({
                 <RotateCcw className="w-3.5 h-3.5" />
                 Восстановить
               </button>
-              <button
-                type="button"
-                onClick={() => onPurgeProfile(profile)}
-                style={{
-                  backgroundColor: "var(--danger-soft)",
-                  color: "var(--danger-text)",
-                }}
+              <ConfirmPurgeButton
+                onConfirm={() => onPurgeProfile(profile)}
                 className="inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[9px] text-[12.5px] font-semibold hover:brightness-95 active:scale-[0.98] hig-transition cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Удалить
-              </button>
+              />
             </>
           ) : isBusy ? (
             <div
@@ -790,7 +879,7 @@ export function ProfileInspector({
                 <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
                   Заметки
                 </label>
-                {notesDraft !== profile.notes && !isTrashed && (
+                {notesDirty && notesDraft !== profile.notes && !isTrashed && (
                   <button
                     type="button"
                     disabled={savingNotes}
@@ -811,9 +900,12 @@ export function ProfileInspector({
                 rows={3}
                 disabled={isTrashed}
                 value={notesDraft}
-                onChange={(e) => setNotesDraft(e.target.value)}
+                onChange={(e) => {
+                  setNotesDraft(e.target.value);
+                  setNotesDirty(true);
+                }}
                 onBlur={() => {
-                  if (notesDraft !== profile.notes && !isTrashed) {
+                  if (notesDirty && notesDraft !== profile.notes && !isTrashed) {
                     void handleSaveNotes();
                   }
                 }}
@@ -953,11 +1045,11 @@ export function ProfileInspector({
                 </div>
               </div>
 
-              <input
-                type="text"
-                disabled={isTrashed}
+              <ProxyInput
                 value={proxyRaw}
-                onChange={(e) => setProxyRaw(e.target.value)}
+                onChange={setProxyRaw}
+                savedProxy={profile.proxy}
+                disabled={isTrashed}
                 placeholder="host:port:user:pass или socks5://user:pass@host:port"
                 className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px] font-mono-tabular"
               />
@@ -1044,7 +1136,7 @@ export function ProfileInspector({
               <div className="flex items-center gap-2 pt-0.5">
                 <button
                   type="button"
-                  disabled={!parsedProxy || savingProxy || isTrashed}
+                  disabled={!proxyRaw.trim() || savingProxy || isTrashed}
                   onClick={() => void handleSaveProxy()}
                   style={{ backgroundColor: "var(--accent)" }}
                   className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-white hover:brightness-105 disabled:opacity-40 active:scale-[0.98] hig-transition cursor-pointer"
@@ -1058,7 +1150,7 @@ export function ProfileInspector({
                 </button>
                 <button
                   type="button"
-                  disabled={(!parsedProxy && !profile.proxy) || checkingProxy}
+                  disabled={(!proxyRaw.trim() && !profile.proxy) || checkingProxy}
                   onClick={() => void handleCheckProxy()}
                   style={{
                     backgroundColor: "var(--bg-elevated)",
@@ -1088,12 +1180,19 @@ export function ProfileInspector({
             </div>
 
             {/* Proxy Diagnostic Card */}
-            {proxyCheck && (
-              <ProxyDiagnosticCard
-                result={proxyCheck}
-                onApplyGeo={handleApplyGeoToProfile}
-                disabled={isTrashed}
-              />
+            {displayedProxyCheck && (
+              <>
+                {isUnsavedProxyCheck && (
+                  <p className="text-[11.5px] text-[var(--text-secondary)]">
+                    Это результат для нового, ещё не сохранённого прокси. Нажмите «Сохранить прокси», чтобы применить.
+                  </p>
+                )}
+                <ProxyDiagnosticCard
+                  result={displayedProxyCheck}
+                  onApplyGeo={handleApplyGeoToProfile}
+                  disabled={isTrashed || isUnsavedProxyCheck}
+                />
+              </>
             )}
           </>
         )}
