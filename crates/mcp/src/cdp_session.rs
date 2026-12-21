@@ -959,9 +959,10 @@ impl CdpBrowserSession {
         let txt_json = serde_json::to_string(&txt_clean)?;
         let check_js = format!(
             r#"(() => {{
+                {QUERY_SELECTOR_DEEP_JS}
                 const sel = {sel_json};
                 const txt = {txt_json};
-                if (sel !== null && !document.querySelector(sel)) return false;
+                if (sel !== null && !querySelectorDeep(sel)) return false;
                 if (txt !== null) {{
                     const bodyText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
                     if (!bodyText.includes(txt)) return false;
@@ -1076,7 +1077,10 @@ impl CdpBrowserSession {
                     DEFAULT_CMD_TIMEOUT,
                 )
                 .await?;
-            let nid = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+            let mut nid = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+            if nid == 0 {
+                nid = self.resolve_node_id_deep(&session_id, &sel).await?.unwrap_or(0);
+            }
             if nid == 0 {
                 return Err(CdpSessionError::ElementNotFound(sel));
             }
@@ -1207,7 +1211,8 @@ impl CdpBrowserSession {
         let vals_json = serde_json::to_string(values)?;
         let script = format!(
             r#"(() => {{
-                const el = document.querySelector({sel_json});
+                {QUERY_SELECTOR_DEEP_JS}
+                const el = querySelectorDeep({sel_json});
                 if (!el) return {{ found: false }};
                 if (el.tagName.toLowerCase() !== 'select') {{
                     return {{ found: true, isSelect: false, tag: el.tagName.toLowerCase() }};
@@ -1342,12 +1347,13 @@ impl CdpBrowserSession {
         let dir_json = serde_json::to_string(&effective_dir)?;
         let script = format!(
             r#"(() => {{
+                {QUERY_SELECTOR_DEEP_JS}
                 const sel = {sel_json};
                 const dir = {dir_json};
                 const dx = {dx};
                 const dy = {dy};
                 if (sel !== null) {{
-                    const el = document.querySelector(sel);
+                    const el = querySelectorDeep(sel);
                     if (!el) return {{ found: false }};
                     if (dir === null) {{
                         try {{
@@ -1473,6 +1479,7 @@ impl CdpBrowserSession {
         let fields_json = serde_json::to_string(&prepared)?;
         let script = format!(
             r#"(() => {{
+                {QUERY_SELECTOR_DEEP_JS}
                 const specs = {fields_json};
                 const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
                 const parseBool = (v) => {{
@@ -1500,7 +1507,7 @@ impl CdpBrowserSession {
                 }};
                 const results = [];
                 for (const spec of specs) {{
-                    const el = document.querySelector(spec.selector);
+                    const el = querySelectorDeep(spec.selector);
                     if (!el) {{
                         results.push({{ index: spec.index, selector: spec.selector, kind: spec.kind || 'unknown', ok: false, error: 'element not found' }});
                         continue;
@@ -1809,14 +1816,24 @@ impl CdpBrowserSession {
         let sel_json = serde_json::to_string(selector)?;
         let script = format!(
             r#"(() => {{
-                const el = document.querySelector({sel_json});
+                {QUERY_SELECTOR_DEEP_JS}
+                const el = querySelectorDeep({sel_json});
                 if (!el) return {{ found: false }};
                 try {{
                     el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
                 }} catch (_) {{
                     try {{ el.scrollIntoView(); }} catch (_) {{}}
                 }}
-                const rect = el.getBoundingClientRect();
+                let rect = el.getBoundingClientRect();
+                if (!rect || (rect.width === 0 && rect.height === 0)) {{
+                    const rects = el.getClientRects ? el.getClientRects() : [];
+                    for (const r of rects) {{
+                        if (r.width > 0 && r.height > 0) {{
+                            rect = r;
+                            break;
+                        }}
+                    }}
+                }}
                 if (!rect || (rect.width === 0 && rect.height === 0)) {{
                     return {{ found: true, visible: false, tag: el.tagName.toLowerCase() }};
                 }}
@@ -1849,6 +1866,56 @@ impl CdpBrowserSession {
         Ok((x, y, tag))
     }
 
+    async fn resolve_node_id_deep(
+        &mut self,
+        session_id: &str,
+        selector: &str,
+    ) -> Result<Option<i64>, CdpSessionError> {
+        let sel_json = serde_json::to_string(selector)?;
+        let expr = format!(
+            r#"(() => {{
+                {QUERY_SELECTOR_DEEP_JS}
+                return querySelectorDeep({sel_json});
+            }})()"#
+        );
+        let eval_res = self
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": false,
+                    "returnByValue": false,
+                }),
+                Some(session_id),
+                DEFAULT_CMD_TIMEOUT,
+            )
+            .await?;
+        let Some(object_id) = eval_res.pointer("/result/objectId").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let req_res = self
+            .send_command(
+                "DOM.requestNode",
+                json!({ "objectId": object_id }),
+                Some(session_id),
+                DEFAULT_CMD_TIMEOUT,
+            )
+            .await;
+        let _ = self
+            .send_command(
+                "Runtime.releaseObject",
+                json!({ "objectId": object_id }),
+                Some(session_id),
+                Duration::from_secs(2),
+            )
+            .await;
+        let node_id = req_res?
+            .get("nodeId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id != 0);
+        Ok(node_id)
+    }
+
     async fn focus_element_js(
         &mut self,
         session_id: &str,
@@ -1859,7 +1926,8 @@ impl CdpBrowserSession {
         let clear_flag = if clear { "true" } else { "false" };
         let script = format!(
             r#"(() => {{
-                const el = document.querySelector({sel_json});
+                {QUERY_SELECTOR_DEEP_JS}
+                const el = querySelectorDeep({sel_json});
                 if (!el) return false;
                 if (typeof el.focus === 'function') el.focus();
                 if ({clear_flag}) {{
@@ -2908,45 +2976,113 @@ fn resolve_key_descriptor(key: &str) -> KeyDescriptor {
     }
 }
 
+/// Compact JS helper `querySelectorDeep(sel)` that checks `document.querySelector(sel)` first
+/// (fast path) and recursively traverses open `shadowRoot` subtrees on miss.
+const QUERY_SELECTOR_DEEP_JS: &str = r#"const querySelectorDeep = (sel, root = document) => {
+    if (!root || !sel) return null;
+    try {
+        const direct = root.querySelector(sel);
+        if (direct) return direct;
+    } catch (_) {
+        return null;
+    }
+    const all = root.querySelectorAll('*');
+    for (const node of all) {
+        if (node.shadowRoot) {
+            const found = querySelectorDeep(sel, node.shadowRoot);
+            if (found) return found;
+        }
+    }
+    return null;
+};"#;
+
 /// Compact DOM/accessibility tree builder executed inside the page via `Runtime.evaluate`.
 /// Stamps every visible interactive element with `data-adb-ref="eN"` and emits clean text.
 const SNAPSHOT_JS: &str = r#"(() => {
     const MAX_LINES = 220;
     const MAX_TEXT_LEN = 180;
 
-    // Clear stale refs so every snapshot has fresh deterministic e1..eN handles.
-    for (const old of document.querySelectorAll('[data-adb-ref]')) {
-        old.removeAttribute('data-adb-ref');
-    }
+    // Clear stale refs across light DOM and open Shadow DOM, while marking ancestors of
+    // shadow hosts so container leaf-text shortcuts never skip an open shadowRoot.
+    const shadowAncestors = new WeakSet();
+    const markShadowAncestors = (host) => {
+        let cur = host;
+        while (cur) {
+            shadowAncestors.add(cur);
+            if (cur.parentElement) {
+                cur = cur.parentElement;
+            } else {
+                const rn = cur.getRootNode ? cur.getRootNode() : null;
+                cur = (rn && rn.host) ? rn.host : null;
+            }
+        }
+    };
+    const clearRefsDeep = (root) => {
+        if (!root) return;
+        for (const old of root.querySelectorAll('[data-adb-ref]')) {
+            old.removeAttribute('data-adb-ref');
+        }
+        const all = root.querySelectorAll('*');
+        for (const node of all) {
+            if (node.shadowRoot) {
+                markShadowAncestors(node);
+                clearRefsDeep(node.shadowRoot);
+            }
+        }
+    };
+    clearRefsDeep(document);
 
     const cleanText = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const truncate = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
 
-    const isVisible = (el) => {
-        if (!el || el.nodeType !== 1) return false;
-        if (el.getAttribute('aria-hidden') === 'true') return false;
+    // Subtree pruning: only skip descending into children when the entire subtree is genuinely
+    // hidden/inert. Do NOT prune 0x0 wrappers, display:contents, or visibility:hidden parents
+    // (fixed/absolute modals often live inside 0x0/contents wrappers, and visibility:visible
+    // descendants can override visibility:hidden ancestors).
+    const prunesSubtree = (el) => {
+        if (!el || el.nodeType !== 1) return true;
+        if (el.getAttribute('aria-hidden') === 'true') return true;
+        if (el.inert === true) return true;
         const style = window.getComputedStyle(el);
-        if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+        if (!style) return true;
+        if (style.display === 'none') return true;
+        if (parseFloat(style.opacity) === 0) return true;
+        return false;
+    };
+
+    // Element-level visibility: controls whether the element itself is emitted into the snapshot.
+    const isSelfVisible = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const style = window.getComputedStyle(el);
+        if (!style || style.visibility === 'hidden' || style.visibility === 'collapse') {
             return false;
         }
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width > 0 && rect.height > 0) return true;
+        if (style.display === 'contents') {
+            return el.getClientRects().length > 0;
+        }
+        return false;
     };
 
     const getLabel = (el) => {
         const aria = cleanText(el.getAttribute('aria-label'));
         if (aria) return aria;
+        const rootNode = el.getRootNode ? el.getRootNode() : document;
         const labelledBy = el.getAttribute('aria-labelledby');
         if (labelledBy) {
             const parts = labelledBy.split(/\s+/).map(id => {
-                const target = document.getElementById(id);
+                const target = (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null)
+                    || document.getElementById(id);
                 return target ? cleanText(target.innerText || target.textContent) : '';
             }).filter(Boolean);
             if (parts.length) return parts.join(' ');
         }
         if (el.id) {
             try {
-                const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                const sel = `label[for="${CSS.escape(el.id)}"]`;
+                const lbl = (rootNode && rootNode.querySelector ? rootNode.querySelector(sel) : null)
+                    || document.querySelector(sel);
                 if (lbl) {
                     const t = cleanText(lbl.innerText || lbl.textContent);
                     if (t) return t;
@@ -3008,10 +3144,11 @@ const SNAPSHOT_JS: &str = r#"(() => {
             if (lines.length >= MAX_LINES + 3) break;
             const tag = el.tagName.toLowerCase();
             if (['script', 'style', 'noscript', 'template', 'svg'].includes(tag)) continue;
-            if (!isVisible(el)) continue;
+            if (prunesSubtree(el)) continue;
 
+            const selfVisible = isSelfVisible(el);
             const role = interactiveRole(el);
-            if (role) {
+            if (role && selfVisible) {
                 refCounter += 1;
                 const ref = `e${refCounter}`;
                 el.setAttribute('data-adb-ref', ref);
@@ -3041,7 +3178,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
                 continue;
             }
 
-            if (/^h[1-6]$/.test(tag)) {
+            if (/^h[1-6]$/.test(tag) && selfVisible) {
                 const headingText = truncate(cleanText(el.innerText || el.textContent), MAX_TEXT_LEN);
                 if (headingText) {
                     lines.push(`- heading ${JSON.stringify(headingText)} [level=${tag[1]}]`);
@@ -3050,17 +3187,24 @@ const SNAPSHOT_JS: &str = r#"(() => {
                 continue;
             }
 
-            // Emit leaf readable text blocks (paragraphs, status divs, list items without interactive children)
-            const hasInteractiveChild = el.querySelector('a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"]');
-            if (!hasInteractiveChild && ['p', 'li', 'span', 'div', 'label', 'td', 'th', 'strong', 'em', 'pre', 'code', 'article', 'section'].includes(tag)) {
-                const directText = truncate(cleanText(el.innerText || el.textContent), MAX_TEXT_LEN);
-                if (directText && !seenTexts.has(directText)) {
-                    lines.push(`- text ${JSON.stringify(directText)}`);
-                    seenTexts.add(directText);
-                    continue;
+            // Emit leaf readable text blocks (paragraphs, status divs, list items without interactive
+            // children or shadow subtrees)
+            if (selfVisible) {
+                const hasShadowInSubtree = Boolean(el.shadowRoot) || shadowAncestors.has(el);
+                const hasInteractiveChild = el.querySelector('a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"]');
+                if (!hasShadowInSubtree && !hasInteractiveChild && ['p', 'li', 'span', 'div', 'label', 'td', 'th', 'strong', 'em', 'pre', 'code', 'article', 'section'].includes(tag)) {
+                    const directText = truncate(cleanText(el.innerText || el.textContent), MAX_TEXT_LEN);
+                    if (directText && !seenTexts.has(directText)) {
+                        lines.push(`- text ${JSON.stringify(directText)}`);
+                        seenTexts.add(directText);
+                        continue;
+                    }
                 }
             }
 
+            if (el.shadowRoot) {
+                walk(el.shadowRoot);
+            }
             walk(el);
         }
     };
@@ -3299,5 +3443,17 @@ mod tests {
         assert!(!serialized.contains("RESPONSE_SECRET_COOKIE"));
         assert!(!serialized.contains("Authorization"));
         assert!(!serialized.contains("Cookie"));
+    }
+
+    #[test]
+    fn snapshot_js_and_deep_query_helpers_cover_zero_box_contents_and_shadow_dom() {
+        assert!(SNAPSHOT_JS.contains("prunesSubtree"));
+        assert!(SNAPSHOT_JS.contains("isSelfVisible"));
+        assert!(SNAPSHOT_JS.contains("el.inert === true"));
+        assert!(SNAPSHOT_JS.contains("style.display === 'contents'"));
+        assert!(SNAPSHOT_JS.contains("el.shadowRoot"));
+        assert!(SNAPSHOT_JS.contains("clearRefsDeep"));
+        assert!(QUERY_SELECTOR_DEEP_JS.contains("querySelectorDeep"));
+        assert!(QUERY_SELECTOR_DEEP_JS.contains("node.shadowRoot"));
     }
 }

@@ -46,6 +46,61 @@ const TEST_PAGE_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+const MODAL_SHADOW_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Modal and Shadow DOM Lab</title>
+</head>
+<body>
+  <h1>Modal and Shadow DOM Lab</h1>
+
+  <!-- 1. Suno/Radix pattern: 0x0 wrapper containing fixed modal -->
+  <div style="height:0;width:0;overflow:visible">
+    <div style="position:fixed;top:20px;left:20px;width:240px;height:60px;background:#eee">
+      <button id="google-btn" type="button">Continue with Google</button>
+    </div>
+  </div>
+
+  <!-- 2. display:contents wrapper -->
+  <div style="display:contents">
+    <button id="contents-btn" type="button" style="margin-top:100px">Contents Button</button>
+  </div>
+
+  <!-- 3. visibility:hidden ancestor with visibility:visible descendant -->
+  <div style="visibility:hidden">
+    <button id="vis-visible-btn" type="button" style="visibility:visible">Visible Inside Hidden</button>
+    <button id="still-hidden-btn" type="button">Still Hidden</button>
+  </div>
+
+  <!-- 4. Open Shadow DOM host -->
+  <div id="shadow-host"></div>
+
+  <!-- 5. Truly hidden subtrees that MUST remain pruned -->
+  <div aria-hidden="true"><button type="button">Aria Hidden Secret</button></div>
+  <div style="display:none"><button type="button">Display None Secret</button></div>
+  <div inert><button type="button">Inert Secret</button></div>
+  <div style="opacity:0"><button type="button">Opacity Zero Secret</button></div>
+
+  <div id="click-log"></div>
+  <script>
+    window.__clicks = [];
+    function recordClick(name) {
+      window.__clicks.push(name);
+      document.getElementById('click-log').textContent = window.__clicks.join(',');
+    }
+    document.getElementById('google-btn').addEventListener('click', () => recordClick('google'));
+    document.getElementById('contents-btn').addEventListener('click', () => recordClick('contents'));
+    document.getElementById('vis-visible-btn').addEventListener('click', () => recordClick('vis-visible'));
+
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<button id="shadow-btn" type="button">Shadow DOM Button</button><input id="shadow-input" type="text" placeholder="Shadow Field" />';
+    sr.getElementById('shadow-btn').addEventListener('click', () => recordClick('shadow'));
+  </script>
+</body>
+</html>"#;
+
 struct McpStdioClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -193,11 +248,21 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
                     let Ok((mut sock, _)) = res else { break };
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
-                        let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+                        let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(0);
+                        let req_head = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req_head.starts_with("GET /modal-shadow") {
+                            MODAL_SHADOW_PAGE_HTML
+                        } else {
+                            TEST_PAGE_HTML
+                        };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            TEST_PAGE_HTML.len(),
-                            TEST_PAGE_HTML
+                            body.len(),
+                            body
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
                     });
@@ -451,6 +516,81 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
         "screenshot must be a valid PNG (len={})",
         png_bytes.len()
     );
+
+    // 11b. Modal (0x0 wrapper), display:contents, visibility:visible-inside-hidden, and open Shadow DOM
+    let modal_url = format!("http://127.0.0.1:{site_port}/modal-shadow");
+    let modal_nav = tool_json(
+        &mcp.call_tool("browser_navigate", json!({ "url": modal_url }))
+            .await,
+    );
+    assert_eq!(modal_nav["title"], "Modal and Shadow DOM Lab");
+
+    let modal_snap_res = mcp.call_tool("browser_snapshot", json!({})).await;
+    let modal_snap = tool_text(&modal_snap_res);
+
+    // Must find interactive elements inside 0x0 modal wrapper, display:contents, visibility override, and open Shadow DOM
+    let google_ref = extract_ref_from_snapshot(modal_snap, "Continue with Google")
+        .unwrap_or_else(|| panic!("snapshot missing 0x0 modal button:\n{modal_snap}"));
+    let contents_ref = extract_ref_from_snapshot(modal_snap, "Contents Button")
+        .unwrap_or_else(|| panic!("snapshot missing display:contents button:\n{modal_snap}"));
+    let vis_ref = extract_ref_from_snapshot(modal_snap, "Visible Inside Hidden")
+        .unwrap_or_else(|| panic!("snapshot missing visibility:visible descendant:\n{modal_snap}"));
+    let shadow_btn_ref = extract_ref_from_snapshot(modal_snap, "Shadow DOM Button")
+        .unwrap_or_else(|| panic!("snapshot missing open Shadow DOM button:\n{modal_snap}"));
+    let shadow_input_ref = extract_ref_from_snapshot(modal_snap, "Shadow Field")
+        .unwrap_or_else(|| panic!("snapshot missing open Shadow DOM input:\n{modal_snap}"));
+
+    // Must NOT include truly hidden subtrees
+    for forbidden in [
+        "Aria Hidden Secret",
+        "Display None Secret",
+        "Inert Secret",
+        "Opacity Zero Secret",
+        "Still Hidden",
+    ] {
+        assert!(
+            !modal_snap.contains(forbidden),
+            "snapshot must not contain hidden element '{forbidden}':\n{modal_snap}"
+        );
+    }
+
+    // Click all discovered buttons via their data-adb-ref handles (including Shadow DOM)
+    for r in [&google_ref, &contents_ref, &vis_ref, &shadow_btn_ref] {
+        let click_res = tool_json(
+            &mcp.call_tool("browser_click", json!({ "ref": r }))
+                .await,
+        );
+        assert_eq!(click_res["clicked"], true, "click failed for ref={r}");
+    }
+
+    // Type into input inside open Shadow DOM via ref
+    let shadow_typed = tool_json(
+        &mcp.call_tool(
+            "browser_type",
+            json!({
+                "ref": shadow_input_ref,
+                "text": "ShadowValue",
+                "clear": true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(shadow_typed["typed"], true);
+
+    let modal_eval = tool_json(
+        &mcp.call_tool(
+            "browser_evaluate",
+            json!({
+                "expression": "({ clicks: window.__clicks, shadowVal: document.getElementById('shadow-host').shadowRoot.getElementById('shadow-input').value })"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        modal_eval["value"]["clicks"],
+        json!(["google", "contents", "vis-visible", "shadow"])
+    );
+    assert_eq!(modal_eval["value"]["shadowVal"], "ShadowValue");
 
     // 12. Background tab open/list/select/close
     let new_tab = tool_json(
