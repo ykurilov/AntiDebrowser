@@ -288,7 +288,6 @@ pub fn build_chromium_command_spec(
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
         "--disable-background-mode".to_owned(),
-        "--disable-renderer-backgrounding".to_owned(),
         format!("--disk-cache-size={DISK_CACHE_SIZE_BYTES}"),
         format!("--window-size={win_w},{win_h}"),
         "--window-position=0,0".to_owned(),
@@ -319,6 +318,9 @@ pub fn build_chromium_command_spec(
 
     if headless {
         args.push("--headless=new".to_owned());
+        // Emit only in headless mode: in windowed profiles it stops Chromium from throttling
+        // background/occluded tabs, causing animated pages (e.g. Suno) to burn GPU/CPU constantly.
+        args.push("--disable-renderer-backgrounding".to_owned());
     }
 
     if runtime.capabilities.supports_native_fingerprint_flags {
@@ -2424,8 +2426,16 @@ mod tests {
                 .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
             "windowed mode must not emit --disable-blink-features=AutomationControlled"
         );
+        // Windowed mode MUST NOT pass --disable-renderer-backgrounding so background tabs can throttle
+        assert!(
+            !spec
+                .args
+                .contains(&"--disable-renderer-backgrounding".to_owned()),
+            "windowed mode must not emit --disable-renderer-backgrounding"
+        );
 
         // Headless mode on Stock/CfT Chromium MUST emit --disable-blink-features=AutomationControlled
+        // and --disable-renderer-backgrounding
         let stock_headless_spec = build_chromium_command_spec(
             &stock_rt,
             &profile,
@@ -2441,6 +2451,12 @@ mod tests {
         assert!(stock_headless_spec
             .args
             .contains(&"--headless=new".to_owned()));
+        assert!(
+            stock_headless_spec
+                .args
+                .contains(&"--disable-renderer-backgrounding".to_owned()),
+            "headless mode must emit --disable-renderer-backgrounding"
+        );
         assert!(
             stock_headless_spec
                 .args
@@ -2485,6 +2501,12 @@ mod tests {
             4,
         );
         assert!(patched_spec.args.contains(&"--headless=new".to_owned()));
+        assert!(
+            patched_spec
+                .args
+                .contains(&"--disable-renderer-backgrounding".to_owned()),
+            "headless PatchedChromium must emit --disable-renderer-backgrounding"
+        );
         assert!(
             !patched_spec
                 .args
@@ -2600,6 +2622,12 @@ mod tests {
                 .args
                 .contains(&"--disable-blink-features=AutomationControlled".to_owned()),
             "windowed PatchedChromium must never emit --disable-blink-features=AutomationControlled"
+        );
+        assert!(
+            !patched_windowed_spec
+                .args
+                .contains(&"--disable-renderer-backgrounding".to_owned()),
+            "windowed PatchedChromium must not emit --disable-renderer-backgrounding"
         );
         assert!(patched_windowed_spec
             .args
