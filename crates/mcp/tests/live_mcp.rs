@@ -276,7 +276,7 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     let list = mcp.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 19, "expected all 19 MCP tools");
+    assert_eq!(tools.len(), 28, "expected all 28 MCP tools");
 
     // 2. Create normal profile (with proxy first to verify redaction, then clear proxy) + keep_open profile
     let created_normal = tool_json(

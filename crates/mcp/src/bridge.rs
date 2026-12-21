@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use antidebrowser_core::local_api::{
     default_data_dir, read_runtime_descriptor, ProfileWithRuntime, RuntimeDescriptor,
 };
+use antidebrowser_core::models::{CredentialFillResult, CredentialSummary};
 use antidebrowser_core::profile_id::generate_profile_id;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -55,9 +56,17 @@ pub enum BridgeError {
 
 impl BridgeError {
     /// Returns `true` when the local API denied access because `block_agent_access` is enabled.
+    ///
+    /// Strictly checks `code == "agent_access_blocked"` so other 403 responses (such as
+    /// `origin_mismatch` on credential autofill) do NOT revoke the active session.
     pub fn is_agent_access_blocked(&self) -> bool {
-        matches!(self, Self::Api { status: 403, .. })
-            || matches!(self, Self::Api { code, .. } if code == "agent_access_blocked")
+        matches!(self, Self::Api { code, .. } if code == "agent_access_blocked")
+    }
+
+    /// Returns `true` when credential autofill was denied because the live page origin
+    /// does not match the credential's `origin_pattern`.
+    pub fn is_origin_mismatch(&self) -> bool {
+        matches!(self, Self::Api { code, .. } if code == "origin_mismatch")
     }
 }
 
@@ -68,6 +77,21 @@ pub struct HealthResponse {
     pub pid: u32,
     pub generation: String,
     pub active_profiles: usize,
+    #[serde(default)]
+    pub default_agent_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProfilesListResponse {
+    pub profiles: Vec<ProfileWithRuntime>,
+    #[serde(default)]
+    pub default_agent_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CredentialsListResponse {
+    pub profile_id: String,
+    pub credentials: Vec<CredentialSummary>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -376,7 +400,7 @@ impl LocalApiBridge {
         query: Option<&str>,
         group: Option<&str>,
         keep_open: Option<bool>,
-    ) -> Result<Vec<ProfileWithRuntime>, BridgeError> {
+    ) -> Result<ProfilesListResponse, BridgeError> {
         let mut serializer = form_urlencoded::Serializer::new(String::new());
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             serializer.append_pair("query", q);
@@ -398,7 +422,18 @@ impl LocalApiBridge {
             .request_json(Method::GET, &path, None, self.api_timeout)
             .await?;
         let profiles_val = v.get("profiles").cloned().unwrap_or_else(|| json!([]));
-        serde_json::from_value(profiles_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+        let profiles: Vec<ProfileWithRuntime> = serde_json::from_value(profiles_val)
+            .map_err(|e| BridgeError::InvalidJson(e.to_string()))?;
+        let default_agent_profile_id = v
+            .get("default_agent_profile_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(ProfilesListResponse {
+            profiles,
+            default_agent_profile_id,
+        })
     }
 
     /// Creates a profile. A client-side `id` is assigned before the first send so a retried
@@ -423,10 +458,10 @@ impl LocalApiBridge {
 
     pub async fn update_profile(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
         payload: Value,
     ) -> Result<ProfileWithRuntime, BridgeError> {
-        let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
+        let path = format!("/v1/profiles/{}", encode_path_segment(id_or_name.trim()));
         let v = self
             .request_json(Method::PATCH, &path, Some(payload), self.api_timeout)
             .await?;
@@ -434,19 +469,22 @@ impl LocalApiBridge {
         serde_json::from_value(prof_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
     }
 
-    pub async fn delete_profile(&mut self, profile_id: &str) -> Result<Value, BridgeError> {
-        let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
+    pub async fn delete_profile(&mut self, id_or_name: &str) -> Result<Value, BridgeError> {
+        let path = format!("/v1/profiles/{}", encode_path_segment(id_or_name.trim()));
         self.request_json(Method::DELETE, &path, None, self.api_timeout)
             .await
     }
 
     pub async fn open_profile(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
         headless: bool,
         sync_geoip: bool,
     ) -> Result<OpenProfileResponse, BridgeError> {
-        let path = format!("/v1/profiles/{}/open", encode_path_segment(profile_id));
+        let path = format!(
+            "/v1/profiles/{}/open",
+            encode_path_segment(id_or_name.trim())
+        );
         let v = self
             .request_json(
                 Method::POST,
@@ -460,28 +498,31 @@ impl LocalApiBridge {
 
     pub async fn close_profile(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
     ) -> Result<CloseProfileResponse, BridgeError> {
-        self.close_profile_with_body(profile_id, json!({})).await
+        self.close_profile_with_body(id_or_name, json!({})).await
     }
 
     /// Closes the profile only if the running instance is still the one started at `started_at`;
     /// a relaunch by the user is left untouched (`instance_changed = true`).
     pub async fn close_profile_if_instance(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
         started_at: i64,
     ) -> Result<CloseProfileResponse, BridgeError> {
-        self.close_profile_with_body(profile_id, json!({ "expected_started_at": started_at }))
+        self.close_profile_with_body(id_or_name, json!({ "expected_started_at": started_at }))
             .await
     }
 
     async fn close_profile_with_body(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
         body: Value,
     ) -> Result<CloseProfileResponse, BridgeError> {
-        let path = format!("/v1/profiles/{}/close", encode_path_segment(profile_id));
+        let path = format!(
+            "/v1/profiles/{}/close",
+            encode_path_segment(id_or_name.trim())
+        );
         let v = self
             .request_json(Method::POST, &path, Some(body), self.api_timeout)
             .await?;
@@ -490,11 +531,61 @@ impl LocalApiBridge {
 
     pub async fn profile_status(
         &mut self,
-        profile_id: &str,
+        id_or_name: &str,
     ) -> Result<ProfileStatusResponse, BridgeError> {
-        let path = format!("/v1/profiles/{}/status", encode_path_segment(profile_id));
+        let path = format!(
+            "/v1/profiles/{}/status",
+            encode_path_segment(id_or_name.trim())
+        );
         let v = self
             .request_json(Method::GET, &path, None, self.api_timeout)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    /// Lists saved credential summaries for a profile (strictly WITHOUT passwords).
+    pub async fn list_credentials(
+        &mut self,
+        id_or_name: &str,
+    ) -> Result<CredentialsListResponse, BridgeError> {
+        let path = format!(
+            "/v1/profiles/{}/credentials",
+            encode_path_segment(id_or_name.trim())
+        );
+        let v = self
+            .request_json(Method::GET, &path, None, self.api_timeout)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    /// Asks the local API to autofill a saved credential directly via CDP inside the core app.
+    /// Passwords NEVER cross the HTTP boundary or enter `antidebrowser-mcp`.
+    pub async fn fill_credential(
+        &mut self,
+        id_or_name: &str,
+        cred_id: &str,
+        target_id: Option<&str>,
+        username_selector: Option<&str>,
+        password_selector: Option<&str>,
+        submit: bool,
+    ) -> Result<CredentialFillResult, BridgeError> {
+        let path = format!(
+            "/v1/profiles/{}/credentials/{}/fill",
+            encode_path_segment(id_or_name.trim()),
+            encode_path_segment(cred_id.trim()),
+        );
+        let mut body = json!({ "submit": submit });
+        if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["target_id"] = Value::String(tid.to_owned());
+        }
+        if let Some(sel) = username_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            body["username_selector"] = Value::String(sel.to_owned());
+        }
+        if let Some(sel) = password_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            body["password_selector"] = Value::String(sel.to_owned());
+        }
+        let v = self
+            .request_json(Method::POST, &path, Some(body), self.api_timeout)
             .await?;
         serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
     }
@@ -647,16 +738,130 @@ mod tests {
             code: "agent_access_blocked".to_owned(),
             message: "Доступ к этому профилю закрыт для ИИ-агентов".to_owned(),
         };
+        let origin_mismatch = BridgeError::Api {
+            status: 403,
+            code: "origin_mismatch".to_owned(),
+            message: "page URL does not match credential pattern".to_owned(),
+        };
         assert!(forbidden.is_agent_access_blocked());
+        assert!(!forbidden.is_origin_mismatch());
+        assert!(!origin_mismatch.is_agent_access_blocked());
+        assert!(origin_mismatch.is_origin_mismatch());
         assert!(is_safe_to_retry(&Method::POST, &connect));
         assert!(is_safe_to_retry(&Method::POST, &unauthorized));
         assert!(!is_safe_to_retry(&Method::GET, &forbidden));
         assert!(!is_safe_to_retry(&Method::POST, &forbidden));
         assert!(!is_safe_to_retry(&Method::PATCH, &forbidden));
         assert!(!is_safe_to_retry(&Method::DELETE, &forbidden));
+        assert!(!is_safe_to_retry(&Method::POST, &origin_mismatch));
         assert!(!is_safe_to_retry(&Method::POST, &after_send));
         assert!(!is_safe_to_retry(&Method::PATCH, &after_send));
         assert!(!is_safe_to_retry(&Method::DELETE, &after_send));
         assert!(is_safe_to_retry(&Method::GET, &after_send));
+    }
+
+    #[tokio::test]
+    async fn percent_encodes_russian_profile_names_and_supports_default_and_credentials() {
+        let ru_name = "Профиль для агентов";
+        let expected_encoded = encode_path_segment(ru_name);
+        assert!(
+            expected_encoded.contains("%20") && expected_encoded.contains("%D0%9F"),
+            "expected UTF-8 percent-encoding for Cyrillic + spaces, got: {expected_encoded}"
+        );
+
+        let fake = FakeLocalApi::start(move |route, body| {
+            if route == format!("POST /v1/profiles/{expected_encoded}/open") {
+                return FakeReply::Json(
+                    200,
+                    json!({
+                        "profile_id": "p_ru_canonical",
+                        "name": ru_name,
+                        "debug_port": 9222,
+                        "ws_url": "ws://127.0.0.1:9222/devtools/browser/ru",
+                        "already_open": false,
+                        "owned_by_connection": true,
+                        "keep_open": false,
+                        "headless": false,
+                        "started_at": 42
+                    }),
+                );
+            }
+            if route == "GET /v1/profiles/default/credentials" {
+                return FakeReply::Json(
+                    200,
+                    json!({
+                        "profile_id": "p_ru_canonical",
+                        "credentials": [{
+                            "id": "cred_1",
+                            "profile_id": "p_ru_canonical",
+                            "label": "Suno",
+                            "origin_pattern": "suno.com",
+                            "username": "user@example.com",
+                            "notes": "main",
+                            "created_at": 1,
+                            "updated_at": 2
+                        }]
+                    }),
+                );
+            }
+            if route == "POST /v1/profiles/default/credentials/cred_1/fill" {
+                assert_eq!(body["target_id"], "T_ACTIVE");
+                assert_eq!(body["submit"], true);
+                return FakeReply::Json(
+                    200,
+                    json!({
+                        "filled": true,
+                        "username_filled": true,
+                        "password_filled": true,
+                        "submitted": true,
+                        "origin": "https://suno.com/login",
+                        "label": "Suno"
+                    }),
+                );
+            }
+            if route == "GET /v1/profiles" {
+                return FakeReply::Json(
+                    200,
+                    json!({
+                        "profiles": [],
+                        "default_agent_profile_id": "p_ru_canonical"
+                    }),
+                );
+            }
+            FakeReply::Json(404, json!({ "error": route, "code": "not_found" }))
+        })
+        .await;
+
+        let mut bridge = LocalApiBridge::new(fake.data_dir.clone(), true);
+
+        let opened = bridge
+            .open_profile(ru_name, false, false)
+            .await
+            .expect("open by Russian name");
+        assert_eq!(opened.profile_id, "p_ru_canonical");
+
+        let listed = bridge
+            .list_profiles(None, None, None)
+            .await
+            .expect("list profiles");
+        assert_eq!(
+            listed.default_agent_profile_id.as_deref(),
+            Some("p_ru_canonical")
+        );
+
+        let creds = bridge
+            .list_credentials("default")
+            .await
+            .expect("list credentials");
+        assert_eq!(creds.profile_id, "p_ru_canonical");
+        assert_eq!(creds.credentials.len(), 1);
+        assert_eq!(creds.credentials[0].id, "cred_1");
+
+        let filled = bridge
+            .fill_credential("default", "cred_1", Some("T_ACTIVE"), None, None, true)
+            .await
+            .expect("fill credential");
+        assert!(filled.filled && filled.password_filled && filled.submitted);
+        assert_eq!(filled.origin, "https://suno.com/login");
     }
 }

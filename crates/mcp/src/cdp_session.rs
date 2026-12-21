@@ -12,8 +12,9 @@
 //! 7. NEVER keeps `Runtime.enable` on user tabs: the Runtime domain is enabled only for the
 //!    duration of `console_messages()`, which reads the console messages V8 replays on enable.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
@@ -32,7 +33,9 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_NAV_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSOLE_ENTRIES_PER_TARGET: usize = 500;
+const MAX_NETWORK_ENTRIES_PER_TARGET: usize = 200;
 const MAX_BUFFERED_LOAD_EVENTS: usize = 128;
+const DEFAULT_SCROLL_AMOUNT: i32 = 600;
 /// Upper bound for one `browser_wait_for` page check; the overall deadline still wins.
 const WAIT_CHECK_MAX_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to read already-queued socket frames before a navigation.
@@ -69,6 +72,8 @@ pub struct TabInfo {
     pub title: String,
     pub url: String,
     pub active: bool,
+    pub selected: bool,
+    pub owned: bool,
 }
 
 /// Captured console or runtime exception message from a page target.
@@ -79,6 +84,46 @@ pub struct ConsoleEntry {
     pub timestamp_ms: Option<i64>,
 }
 
+/// Active JavaScript dialog (`alert` / `confirm` / `prompt` / `beforeunload`) reported by CDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogInfo {
+    #[serde(rename = "type")]
+    pub dialog_type: String,
+    pub message: String,
+    pub default_prompt: String,
+    pub url: String,
+    pub has_browser_handler: bool,
+}
+
+/// Lightweight network request summary captured in a per-tab ring buffer.
+///
+/// Security invariant: NEVER stores `Authorization`, `Cookie`, request/response headers,
+/// or request/response bodies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkRequestEntry {
+    pub request_id: String,
+    pub url: String,
+    pub method: String,
+    pub status: Option<u16>,
+    pub resource_type: Option<String>,
+    pub mime_type: Option<String>,
+    pub failed: bool,
+    pub error_text: Option<String>,
+    pub timestamp: Option<f64>,
+}
+
+/// Input descriptor for a single field in `browser_fill_form`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormFieldInput {
+    #[serde(default, rename = "ref")]
+    pub ref_id: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    pub value: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
 /// Compact DOM/accessibility snapshot returned by `snapshot()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSnapshot {
@@ -87,6 +132,8 @@ pub struct PageSnapshot {
     pub title: String,
     pub refs_count: usize,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_dialog: Option<DialogInfo>,
 }
 
 /// Result of a navigation action.
@@ -250,12 +297,22 @@ pub struct CdpBrowserSession {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
     active_target_id: Option<String>,
+    /// Tabs (`targetId`) created by THIS MCP session via `Target.createTarget`.
+    /// On disconnect of a profile that stays open (`keep_open` or externally opened),
+    /// ONLY these tabs are closed.
+    owned_tab_ids: HashSet<String>,
     /// `target_id` -> `session_id` (flatten mode).
     attached_sessions: HashMap<String, String>,
     /// `session_id` -> `target_id`.
     session_to_target: HashMap<String, String>,
     /// Per-target console / exception ring buffers.
     console_logs: HashMap<String, VecDeque<ConsoleEntry>>,
+    /// Per-target pending JS dialog reported by `Page.javascriptDialogOpening`.
+    pending_dialogs: HashMap<String, DialogInfo>,
+    /// Per-target lightweight network request ring buffers (max 200 entries, zero headers/bodies).
+    network_logs: HashMap<String, VecDeque<NetworkRequestEntry>>,
+    /// Targets where `Network.enable` is currently active.
+    network_enabled: HashSet<String>,
     /// Per-session scoped focus emulation depth tracker.
     focus_tracker: FocusDepthTracker,
     /// Page load events (`Page.loadEventFired` / `Page.domContentEventFired`) received while
@@ -289,9 +346,13 @@ impl CdpBrowserSession {
             ws,
             next_id: 1,
             active_target_id: None,
+            owned_tab_ids: HashSet::new(),
             attached_sessions: HashMap::new(),
             session_to_target: HashMap::new(),
             console_logs: HashMap::new(),
+            pending_dialogs: HashMap::new(),
+            network_logs: HashMap::new(),
+            network_enabled: HashSet::new(),
             focus_tracker: FocusDepthTracker::new(),
             buffered_events: VecDeque::new(),
         })
@@ -305,7 +366,57 @@ impl CdpBrowserSession {
         self.active_target_id.as_deref()
     }
 
-    /// Lists all open page tabs and ensures `active_target_id` points to a live tab if one exists.
+    pub fn owned_tab_ids(&self) -> &HashSet<String> {
+        &self.owned_tab_ids
+    }
+
+    pub fn active_pending_dialog(&self) -> Option<&DialogInfo> {
+        let tid = self.active_target_id.as_deref()?;
+        self.pending_dialogs.get(tid)
+    }
+
+    pub fn set_active_target_id_raw(&mut self, target_id: Option<String>) {
+        self.active_target_id = target_id;
+    }
+
+    /// Verifies that `target_id` currently exists among open page targets.
+    pub async fn validate_target_exists(&mut self, target_id: &str) -> Result<(), CdpSessionError> {
+        let tabs = self.list_tabs().await?;
+        if tabs.iter().any(|t| t.target_id == target_id) {
+            Ok(())
+        } else {
+            Err(CdpSessionError::TabNotFound(format!("target_id={target_id}")))
+        }
+    }
+
+    /// Closes ONLY the tabs created by this MCP session (`owned_tab_ids`) via `Target.closeTarget`,
+    /// leaving user tabs and other agents' tabs completely untouched.
+    pub async fn close_owned_tabs(&mut self) -> Vec<String> {
+        let mut owned: Vec<String> = self.owned_tab_ids.iter().cloned().collect();
+        owned.sort();
+        let mut closed = Vec::new();
+        for tid in owned {
+            let res = self
+                .send_command(
+                    "Target.closeTarget",
+                    json!({ "targetId": tid }),
+                    None,
+                    Duration::from_secs(3),
+                )
+                .await;
+            self.cleanup_target_state(&tid);
+            if self.active_target_id.as_deref() == Some(tid.as_str()) {
+                self.active_target_id = None;
+            }
+            if res.is_ok() {
+                closed.push(tid);
+            }
+        }
+        closed
+    }
+
+    /// Lists all open page tabs, preserving MCP's isolated `active_target_id` without silently
+    /// claiming user tabs.
     pub async fn list_tabs(&mut self) -> Result<Vec<TabInfo>, CdpSessionError> {
         let res = self
             .send_command("Target.getTargets", json!({}), None, DEFAULT_CMD_TIMEOUT)
@@ -342,15 +453,12 @@ impl CdpBrowserSession {
             pages.push((target_id.to_owned(), title, url));
         }
 
-        // Keep active_target_id valid if the previously active tab was closed externally.
+        // Drop owned_tab_ids and active_target_id if those tabs were closed externally.
+        self.owned_tab_ids
+            .retain(|tid| pages.iter().any(|(id, _, _)| id == tid));
         if let Some(ref cur) = self.active_target_id {
             if !pages.iter().any(|(tid, _, _)| tid == cur) {
                 self.active_target_id = None;
-            }
-        }
-        if self.active_target_id.is_none() {
-            if let Some((first_tid, _, _)) = pages.first() {
-                self.active_target_id = Some(first_tid.clone());
             }
         }
 
@@ -358,18 +466,25 @@ impl CdpBrowserSession {
         Ok(pages
             .into_iter()
             .enumerate()
-            .map(|(index, (target_id, title, url))| TabInfo {
-                index,
-                active: active == Some(target_id.as_str()),
-                target_id,
-                title,
-                url,
+            .map(|(index, (target_id, title, url))| {
+                let is_selected = active == Some(target_id.as_str());
+                let owned = self.owned_tab_ids.contains(&target_id);
+                TabInfo {
+                    index,
+                    active: is_selected,
+                    selected: is_selected,
+                    owned,
+                    target_id,
+                    title,
+                    url,
+                }
             })
             .collect())
     }
 
     /// Opens a new background tab strictly via `Target.createTarget { background: true }`,
-    /// selects it internally for subsequent MCP commands, and never raises OS windows.
+    /// records it in `owned_tab_ids`, selects it internally for subsequent MCP commands,
+    /// and never raises OS windows.
     pub async fn new_tab(&mut self, url: Option<&str>) -> Result<TabInfo, CdpSessionError> {
         let target_url = url
             .map(str::trim)
@@ -397,6 +512,7 @@ impl CdpBrowserSession {
             })?
             .to_owned();
 
+        self.owned_tab_ids.insert(target_id.clone());
         self.active_target_id = Some(target_id.clone());
         let session_id = self.attach_target(&target_id).await?;
 
@@ -412,7 +528,7 @@ impl CdpBrowserSession {
             .ok_or_else(|| CdpSessionError::TabNotFound(target_id))
     }
 
-    /// Selects a tab internally inside the MCP session (does NOT call `Target.activateTarget`).
+    /// Selects a tab internally inside the MCP session (never calls OS focus-raising CDP methods).
     pub async fn select_tab(
         &mut self,
         index: Option<usize>,
@@ -421,10 +537,11 @@ impl CdpBrowserSession {
         let tabs = self.list_tabs().await?;
         let chosen = resolve_tab_choice(&tabs, index, target_id)?;
         let chosen_id = chosen.target_id.clone();
-        self.active_target_id = Some(chosen_id.clone());
+        self.active_target_id = Some(chosen_id);
 
         Ok(TabInfo {
             active: true,
+            selected: true,
             ..chosen
         })
     }
@@ -464,6 +581,9 @@ impl CdpBrowserSession {
     }
 
     /// Navigates the active tab to `url` and waits until the page finishes loading.
+    ///
+    /// If no active tab is selected yet (or the previously active tab was closed), automatically
+    /// opens a fresh isolated background tab (`owned_tab_ids`) so user tabs are never overwritten.
     pub async fn navigate(
         &mut self,
         url: &str,
@@ -474,6 +594,12 @@ impl CdpBrowserSession {
             return Err(CdpSessionError::InvalidArgument(
                 "url must not be empty".to_owned(),
             ));
+        }
+
+        // Refresh live tab list so a closed active tab is detected before navigation.
+        let _ = self.list_tabs().await?;
+        if self.active_target_id.is_none() {
+            let _ = self.new_tab(Some("about:blank")).await?;
         }
 
         let (target_id, session_id) = self.ensure_active_session().await?;
@@ -576,8 +702,25 @@ impl CdpBrowserSession {
 
     /// Captures a compact DOM/accessibility snapshot and stamps visible interactive elements
     /// with `data-adb-ref="e1"`, `"e2"`, ... for subsequent `click`/`type` calls.
+    ///
+    /// If a JS dialog (`alert`/`confirm`/`prompt`) is currently blocking the tab, reports the
+    /// pending dialog immediately instead of hanging in `Runtime.evaluate`.
     pub async fn snapshot(&mut self) -> Result<PageSnapshot, CdpSessionError> {
         let (target_id, session_id) = self.ensure_active_session().await?;
+        self.drain_incoming_events(STALE_EVENT_DRAIN).await;
+
+        if let Some(dialog) = self.pending_dialogs.get(&target_id).cloned() {
+            let banner = format_pending_dialog_banner(&dialog);
+            return Ok(PageSnapshot {
+                target_id,
+                url: dialog.url.clone(),
+                title: String::new(),
+                refs_count: 0,
+                text: banner,
+                pending_dialog: Some(dialog),
+            });
+        }
+
         let val = self.eval_value_in_session(&session_id, SNAPSHOT_JS).await?;
 
         let url = val
@@ -594,11 +737,17 @@ impl CdpBrowserSession {
             .get("refsCount")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
-        let text = val
+        let mut text = val
             .get("snapshot")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+
+        let pending_dialog = self.pending_dialogs.get(&target_id).cloned();
+        if let Some(ref dialog) = pending_dialog {
+            text.push_str("\n\n");
+            text.push_str(&format_pending_dialog_banner(dialog));
+        }
 
         Ok(PageSnapshot {
             target_id,
@@ -606,6 +755,7 @@ impl CdpBrowserSession {
             title,
             refs_count,
             text,
+            pending_dialog,
         })
     }
 
@@ -882,6 +1032,675 @@ impl CdpBrowserSession {
             .remove(&target_id)
             .map(|d| d.into_iter().collect())
             .unwrap_or_default())
+    }
+
+    /// Validates local file paths and uploads them into a matching `<input type="file">` element
+    /// via `DOM.getDocument` / `DOM.querySelector(All)` / `DOM.describeNode` / `DOM.setFileInputFiles`.
+    pub async fn file_upload(
+        &mut self,
+        paths: &[String],
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Value, CdpSessionError> {
+        let canonical_paths = validate_upload_paths(paths)?;
+        let resolved_selector = if ref_id.is_some() || selector.is_some() {
+            Some(build_element_selector(ref_id, selector)?)
+        } else {
+            None
+        };
+
+        let (target_id, session_id) = self.ensure_active_session().await?;
+
+        let doc = self
+            .send_command(
+                "DOM.getDocument",
+                json!({ "depth": 0 }),
+                Some(&session_id),
+                DEFAULT_CMD_TIMEOUT,
+            )
+            .await?;
+        let root_node_id = doc
+            .pointer("/root/nodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| CdpSessionError::Protocol {
+                method: "DOM.getDocument".to_owned(),
+                message: "missing root.nodeId".to_owned(),
+            })?;
+
+        let (node_id, used_selector) = if let Some(sel) = resolved_selector {
+            let found = self
+                .send_command(
+                    "DOM.querySelector",
+                    json!({ "nodeId": root_node_id, "selector": sel }),
+                    Some(&session_id),
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                .await?;
+            let nid = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+            if nid == 0 {
+                return Err(CdpSessionError::ElementNotFound(sel));
+            }
+            (nid, sel)
+        } else {
+            let default_sel = r#"input[type="file"]"#.to_owned();
+            let found = self
+                .send_command(
+                    "DOM.querySelectorAll",
+                    json!({ "nodeId": root_node_id, "selector": default_sel }),
+                    Some(&session_id),
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                .await?;
+            let node_ids: Vec<i64> = found
+                .get("nodeIds")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_i64).filter(|&id| id != 0).collect())
+                .unwrap_or_default();
+            match node_ids.as_slice() {
+                [] => {
+                    return Err(CdpSessionError::ElementNotFound(
+                        "no <input type=\"file\"> element found on page".to_owned(),
+                    ));
+                }
+                [only] => (*only, default_sel),
+                many => {
+                    return Err(CdpSessionError::InvalidArgument(format!(
+                        "found {} <input type=\"file\"> elements on page; specify 'ref' or 'selector'",
+                        many.len()
+                    )));
+                }
+            }
+        };
+
+        let described = self
+            .send_command(
+                "DOM.describeNode",
+                json!({ "nodeId": node_id }),
+                Some(&session_id),
+                DEFAULT_CMD_TIMEOUT,
+            )
+            .await?;
+        if !is_file_input_node(&described) {
+            return Err(CdpSessionError::InvalidArgument(format!(
+                "element '{used_selector}' is not an <input type=\"file\">"
+            )));
+        }
+
+        self.send_command(
+            "DOM.setFileInputFiles",
+            json!({
+                "nodeId": node_id,
+                "files": canonical_paths,
+            }),
+            Some(&session_id),
+            DEFAULT_CMD_TIMEOUT,
+        )
+        .await?;
+
+        Ok(json!({
+            "uploaded": true,
+            "target_id": target_id,
+            "selector": used_selector,
+            "files": canonical_paths,
+        }))
+    }
+
+    /// Moves the pointer over the center of the target element under scoped focus emulation
+    /// (without stealing OS focus).
+    pub async fn hover(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Value, CdpSessionError> {
+        let resolved_selector = build_element_selector(ref_id, selector)?;
+        let (target_id, session_id) = self.ensure_active_session().await?;
+
+        self.acquire_scoped_focus(&session_id).await?;
+        let op_res = async {
+            let (x, y, tag) = self
+                .locate_and_scroll_element(&session_id, &resolved_selector)
+                .await?;
+            self.send_command(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                    "button": "none",
+                }),
+                Some(&session_id),
+                DEFAULT_CMD_TIMEOUT,
+            )
+            .await?;
+            Ok(json!({
+                "hovered": true,
+                "target_id": target_id,
+                "selector": resolved_selector,
+                "tag": tag,
+                "x": x,
+                "y": y,
+            }))
+        }
+        .await;
+        self.release_scoped_focus(&session_id).await;
+
+        op_res
+    }
+
+    /// Selects one or more `<option>` entries inside a `<select>` element by `value` or visible
+    /// label text and dispatches `input` + `change` events.
+    pub async fn select_option(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        values: &[String],
+    ) -> Result<Value, CdpSessionError> {
+        if values.is_empty() {
+            return Err(CdpSessionError::InvalidArgument(
+                "values must not be empty".to_owned(),
+            ));
+        }
+        let resolved_selector = build_element_selector(ref_id, selector)?;
+        let (target_id, session_id) = self.ensure_active_session().await?;
+
+        let sel_json = serde_json::to_string(&resolved_selector)?;
+        let vals_json = serde_json::to_string(values)?;
+        let script = format!(
+            r#"(() => {{
+                const el = document.querySelector({sel_json});
+                if (!el) return {{ found: false }};
+                if (el.tagName.toLowerCase() !== 'select') {{
+                    return {{ found: true, isSelect: false, tag: el.tagName.toLowerCase() }};
+                }}
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                const wanted = {vals_json};
+                const options = Array.from(el.options || []);
+                const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+                const matchedIndices = [];
+                for (const w of wanted) {{
+                    const idx = options.findIndex((opt) =>
+                        opt.value === w || norm(opt.text) === norm(w) || norm(opt.label) === norm(w)
+                    );
+                    if (idx >= 0 && !matchedIndices.includes(idx)) {{
+                        matchedIndices.push(idx);
+                        if (!el.multiple) break;
+                    }}
+                }}
+                if (matchedIndices.length === 0) {{
+                    return {{
+                        found: true,
+                        isSelect: true,
+                        matchedValues: [],
+                        matchedLabels: [],
+                        available: options.slice(0, 30).map((o) => ({{ value: o.value, label: norm(o.text) }})),
+                    }};
+                }}
+                for (let i = 0; i < options.length; i++) {{
+                    options[i].selected = matchedIndices.includes(i);
+                }}
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return {{
+                    found: true,
+                    isSelect: true,
+                    matchedValues: matchedIndices.map((i) => options[i].value),
+                    matchedLabels: matchedIndices.map((i) => norm(options[i].text)),
+                }};
+            }})()"#
+        );
+
+        self.acquire_scoped_focus(&session_id).await?;
+        let op_res = async {
+            let val = self.eval_value_in_session(&session_id, &script).await?;
+            if !val.get("found").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(CdpSessionError::ElementNotFound(resolved_selector.clone()));
+            }
+            if !val.get("isSelect").and_then(Value::as_bool).unwrap_or(false) {
+                let tag = val.get("tag").and_then(Value::as_str).unwrap_or("element");
+                return Err(CdpSessionError::InvalidArgument(format!(
+                    "element '{resolved_selector}' is <{tag}>, expected <select>"
+                )));
+            }
+            let matched_values = val
+                .get("matchedValues")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if matched_values.is_empty() {
+                let available = val.get("available").cloned().unwrap_or_else(|| json!([]));
+                return Err(CdpSessionError::InvalidArgument(format!(
+                    "no matching <option> found in '{resolved_selector}' for {values:?}; available={available}"
+                )));
+            }
+            let matched_labels = val
+                .get("matchedLabels")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(json!({
+                "selected": true,
+                "target_id": target_id,
+                "selector": resolved_selector,
+                "values": matched_values,
+                "labels": matched_labels,
+            }))
+        }
+        .await;
+        self.release_scoped_focus(&session_id).await;
+
+        op_res
+    }
+
+    /// Scrolls an element into view (when `ref`/`selector` is passed without `direction`)
+    /// or scrolls the page / target container by `amount` pixels (default 600).
+    pub async fn scroll(
+        &mut self,
+        direction: Option<&str>,
+        amount: Option<i32>,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Value, CdpSessionError> {
+        let dir_clean = match direction.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d @ ("up" | "down" | "left" | "right")) => Some(d),
+            Some(other) => {
+                return Err(CdpSessionError::InvalidArgument(format!(
+                    "invalid scroll direction '{other}'; expected up|down|left|right"
+                )));
+            }
+            None => None,
+        };
+        if let Some(a) = amount {
+            if a <= 0 {
+                return Err(CdpSessionError::InvalidArgument(
+                    "amount must be a positive integer".to_owned(),
+                ));
+            }
+        }
+        let resolved_selector = if ref_id.is_some() || selector.is_some() {
+            Some(build_element_selector(ref_id, selector)?)
+        } else {
+            None
+        };
+
+        let (target_id, session_id) = self.ensure_active_session().await?;
+        let effective_amount = amount.unwrap_or(DEFAULT_SCROLL_AMOUNT);
+        let effective_dir = if resolved_selector.is_some() {
+            dir_clean
+        } else {
+            Some(dir_clean.unwrap_or("down"))
+        };
+
+        let (dx, dy) = match effective_dir {
+            Some("up") => (0, -effective_amount),
+            Some("down") => (0, effective_amount),
+            Some("left") => (-effective_amount, 0),
+            Some("right") => (effective_amount, 0),
+            _ => (0, 0),
+        };
+
+        let sel_json = serde_json::to_string(&resolved_selector)?;
+        let dir_json = serde_json::to_string(&effective_dir)?;
+        let script = format!(
+            r#"(() => {{
+                const sel = {sel_json};
+                const dir = {dir_json};
+                const dx = {dx};
+                const dy = {dy};
+                if (sel !== null) {{
+                    const el = document.querySelector(sel);
+                    if (!el) return {{ found: false }};
+                    if (dir === null) {{
+                        try {{
+                            el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+                        }} catch (_) {{
+                            try {{ el.scrollIntoView(); }} catch (_) {{}}
+                        }}
+                        return {{
+                            found: true,
+                            mode: 'into_view',
+                            scroll_x: window.scrollX || 0,
+                            scroll_y: window.scrollY || 0,
+                        }};
+                    }}
+                    if (typeof el.scrollBy === 'function') {{
+                        el.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
+                    }} else {{
+                        el.scrollLeft += dx;
+                        el.scrollTop += dy;
+                    }}
+                    return {{
+                        found: true,
+                        mode: 'container',
+                        scroll_x: el.scrollLeft || 0,
+                        scroll_y: el.scrollTop || 0,
+                    }};
+                }}
+                window.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
+                return {{
+                    found: true,
+                    mode: 'window',
+                    scroll_x: window.scrollX || 0,
+                    scroll_y: window.scrollY || 0,
+                }};
+            }})()"#
+        );
+
+        let val = self.eval_value_in_session(&session_id, &script).await?;
+        if !val.get("found").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(CdpSessionError::ElementNotFound(
+                resolved_selector.unwrap_or_default(),
+            ));
+        }
+
+        Ok(json!({
+            "scrolled": true,
+            "target_id": target_id,
+            "mode": val.get("mode").and_then(Value::as_str).unwrap_or("window"),
+            "direction": effective_dir,
+            "amount": effective_dir.map(|_| effective_amount),
+            "selector": resolved_selector,
+            "scroll_x": val.get("scroll_x").cloned().unwrap_or_else(|| json!(0)),
+            "scroll_y": val.get("scroll_y").cloned().unwrap_or_else(|| json!(0)),
+        }))
+    }
+
+    /// Accepts or dismisses the active JavaScript dialog (`alert`/`confirm`/`prompt`/`beforeunload`)
+    /// via `Page.handleJavaScriptDialog` and clears the pending dialog flag.
+    pub async fn handle_dialog(
+        &mut self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<Value, CdpSessionError> {
+        let (target_id, session_id) = self.ensure_active_session().await?;
+        self.drain_incoming_events(STALE_EVENT_DRAIN).await;
+
+        let previous_dialog = self.pending_dialogs.get(&target_id).cloned();
+        let mut params = json!({ "accept": accept });
+        if let Some(pt) = prompt_text {
+            params["promptText"] = Value::String(pt.to_owned());
+        }
+
+        self.send_command(
+            "Page.handleJavaScriptDialog",
+            params,
+            Some(&session_id),
+            DEFAULT_CMD_TIMEOUT,
+        )
+        .await?;
+
+        self.pending_dialogs.remove(&target_id);
+
+        Ok(json!({
+            "handled": true,
+            "target_id": target_id,
+            "accept": accept,
+            "prompt_text": prompt_text,
+            "dialog": previous_dialog,
+        }))
+    }
+
+    /// Fills multiple form fields (`text`, `checkbox`, `radio`, `select`) in a single CDP round-trip
+    /// using framework-compatible native value/checked setters and `input`+`change` events.
+    pub async fn fill_form(&mut self, fields: &[FormFieldInput]) -> Result<Value, CdpSessionError> {
+        if fields.is_empty() {
+            return Err(CdpSessionError::InvalidArgument(
+                "fields must not be empty".to_owned(),
+            ));
+        }
+
+        let mut prepared = Vec::with_capacity(fields.len());
+        for (idx, field) in fields.iter().enumerate() {
+            let sel = build_element_selector(field.ref_id.as_deref(), field.selector.as_deref())
+                .map_err(|e| CdpSessionError::InvalidArgument(format!("field[{idx}]: {e}")))?;
+            let kind = match field.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(k @ ("text" | "checkbox" | "radio" | "select")) => Some(k),
+                Some(other) => {
+                    return Err(CdpSessionError::InvalidArgument(format!(
+                        "field[{idx}]: invalid kind '{other}'; expected text|checkbox|radio|select"
+                    )));
+                }
+                None => None,
+            };
+            prepared.push(json!({
+                "index": idx,
+                "selector": sel,
+                "value": field.value,
+                "kind": kind,
+            }));
+        }
+
+        let (target_id, session_id) = self.ensure_active_session().await?;
+        let fields_json = serde_json::to_string(&prepared)?;
+        let script = format!(
+            r#"(() => {{
+                const specs = {fields_json};
+                const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+                const parseBool = (v) => {{
+                    const low = String(v || '').trim().toLowerCase();
+                    if (['true', '1', 'yes', 'on', 'checked'].includes(low)) return true;
+                    if (['false', '0', 'no', 'off', 'unchecked', ''].includes(low)) return false;
+                    return null;
+                }};
+                const setNativeValue = (el, val) => {{
+                    if (el instanceof HTMLTextAreaElement) {{
+                        const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+                        if (s) s.call(el, val); else el.value = val;
+                    }} else if (el instanceof HTMLInputElement) {{
+                        const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                        if (s) s.call(el, val); else el.value = val;
+                    }} else if (el.isContentEditable) {{
+                        el.textContent = val;
+                    }} else if ('value' in el) {{
+                        el.value = val;
+                    }}
+                }};
+                const setNativeChecked = (el, checked) => {{
+                    const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+                    if (s) s.call(el, checked); else el.checked = checked;
+                }};
+                const results = [];
+                for (const spec of specs) {{
+                    const el = document.querySelector(spec.selector);
+                    if (!el) {{
+                        results.push({{ index: spec.index, selector: spec.selector, kind: spec.kind || 'unknown', ok: false, error: 'element not found' }});
+                        continue;
+                    }}
+                    const tag = el.tagName.toLowerCase();
+                    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+                    const kind = spec.kind || (tag === 'select' ? 'select' : (inputType === 'checkbox' ? 'checkbox' : (inputType === 'radio' ? 'radio' : 'text')));
+                    try {{
+                        try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                        if (typeof el.focus === 'function') el.focus();
+                        if (kind === 'checkbox' || kind === 'radio') {{
+                            const parsed = parseBool(spec.value);
+                            const desired = parsed !== null ? parsed : (el.value === spec.value);
+                            setNativeChecked(el, desired);
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true, checked: Boolean(el.checked) }});
+                        }} else if (kind === 'select') {{
+                            if (tag !== 'select') {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `expected <select>, got <${{tag}}>` }});
+                                continue;
+                            }}
+                            const options = Array.from(el.options || []);
+                            const idx = options.findIndex((o) =>
+                                o.value === spec.value || norm(o.text) === norm(spec.value) || norm(o.label) === norm(spec.value)
+                            );
+                            if (idx < 0) {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `option '${{spec.value}}' not found` }});
+                                continue;
+                            }}
+                            for (let i = 0; i < options.length; i++) options[i].selected = (i === idx);
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true, value: options[idx].value }});
+                        }} else {{
+                            setNativeValue(el, spec.value);
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true }});
+                        }}
+                    }} catch (err) {{
+                        results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: String(err) }});
+                    }}
+                }}
+                return results;
+            }})()"#
+        );
+
+        self.acquire_scoped_focus(&session_id).await?;
+        let op_res = async {
+            let val = self.eval_value_in_session(&session_id, &script).await?;
+            let results = val.as_array().cloned().unwrap_or_default();
+            let filled_count = results
+                .iter()
+                .filter(|r| r.get("ok").and_then(Value::as_bool).unwrap_or(false))
+                .count();
+            let failed_count = results.len().saturating_sub(filled_count);
+            Ok(json!({
+                "target_id": target_id,
+                "all_succeeded": failed_count == 0 && filled_count == fields.len(),
+                "filled_count": filled_count,
+                "failed_count": failed_count,
+                "results": results,
+            }))
+        }
+        .await;
+        self.release_scoped_focus(&session_id).await;
+
+        op_res
+    }
+
+    /// Controls and inspects the lightweight per-tab network request ring buffer (up to 200 entries).
+    ///
+    /// Security invariant: NEVER records `Authorization`, `Cookie`, headers, or request/response bodies.
+    pub async fn network_requests(
+        &mut self,
+        action: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, CdpSessionError> {
+        let (target_id, session_id) = self.ensure_active_session().await?;
+
+        match action {
+            "start" => {
+                self.enable_network_for_target(&target_id, &session_id)
+                    .await?;
+                let total = self.network_logs.get(&target_id).map(VecDeque::len).unwrap_or(0);
+                Ok(json!({
+                    "target_id": target_id,
+                    "monitoring": true,
+                    "total": total,
+                }))
+            }
+            "stop" => {
+                let _ = self
+                    .send_command(
+                        "Network.disable",
+                        json!({}),
+                        Some(&session_id),
+                        ATTACH_TIMEOUT,
+                    )
+                    .await;
+                self.network_enabled.remove(&target_id);
+                let total = self.network_logs.get(&target_id).map(VecDeque::len).unwrap_or(0);
+                Ok(json!({
+                    "target_id": target_id,
+                    "monitoring": false,
+                    "total": total,
+                }))
+            }
+            "clear" => {
+                self.network_logs.remove(&target_id);
+                let monitoring = self.network_enabled.contains(&target_id);
+                Ok(json!({
+                    "target_id": target_id,
+                    "cleared": true,
+                    "monitoring": monitoring,
+                }))
+            }
+            "list" => {
+                if !self.network_enabled.contains(&target_id) {
+                    self.enable_network_for_target(&target_id, &session_id)
+                        .await?;
+                }
+                self.drain_incoming_events_until_idle(
+                    Duration::from_millis(20),
+                    Duration::from_millis(250),
+                )
+                .await;
+
+                let filter_needle = filter
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+
+                let entries = self.network_logs.get(&target_id);
+                let total = entries.map(VecDeque::len).unwrap_or(0);
+                let mut matched: Vec<NetworkRequestEntry> = entries
+                    .into_iter()
+                    .flat_map(|buf| buf.iter())
+                    .filter(|entry| match filter_needle {
+                        None => true,
+                        Some(ref needle) => {
+                            entry.url.to_ascii_lowercase().contains(needle)
+                                || entry.method.to_ascii_lowercase().contains(needle)
+                                || entry
+                                    .resource_type
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+                                || entry
+                                    .mime_type
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+                                || entry
+                                    .error_text
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+                        }
+                    })
+                    .cloned()
+                    .collect();
+
+                if let Some(lim) = limit {
+                    if matched.len() > lim {
+                        let start = matched.len() - lim;
+                        matched = matched.split_off(start);
+                    }
+                }
+
+                Ok(json!({
+                    "target_id": target_id,
+                    "monitoring": true,
+                    "total": total,
+                    "requests": matched,
+                }))
+            }
+            other => Err(CdpSessionError::InvalidArgument(format!(
+                "invalid browser_network_requests action '{other}'; expected list|clear|start|stop"
+            ))),
+        }
+    }
+
+    async fn enable_network_for_target(
+        &mut self,
+        target_id: &str,
+        session_id: &str,
+    ) -> Result<(), CdpSessionError> {
+        self.send_command(
+            "Network.enable",
+            json!({
+                "maxTotalBufferSize": 1_048_576,
+                "maxResourceBufferSize": 262_144,
+                "maxPostDataSize": 0,
+            }),
+            Some(session_id),
+            ATTACH_TIMEOUT,
+        )
+        .await?;
+        self.network_enabled.insert(target_id.to_owned());
+        Ok(())
     }
 
     /// Cleanly closes the WebSocket connection (does NOT close Chromium).
@@ -1358,6 +2177,29 @@ impl CdpBrowserSession {
         }
     }
 
+    /// Drains queued WebSocket events until the socket stays quiet for `idle_wait`
+    /// or `max_total` elapses.
+    async fn drain_incoming_events_until_idle(&mut self, idle_wait: Duration, max_total: Duration) {
+        let total_deadline = Instant::now() + max_total;
+        while Instant::now() < total_deadline {
+            let step = idle_wait.min(total_deadline.saturating_duration_since(Instant::now()));
+            if step.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(step, self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
+                        self.handle_incoming_event(v);
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(p)))) => {
+                    let _ = self.ws.send(Message::Pong(p)).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
     async fn send_command(
         &mut self,
         method: &str,
@@ -1532,6 +2374,47 @@ impl CdpBrowserSession {
                     }
                 }
             }
+            "Page.javascriptDialogOpening" => {
+                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                    if let Some(tid) = self.session_to_target.get(sid).cloned() {
+                        let dialog = parse_dialog_opening_event(msg);
+                        self.pending_dialogs.insert(tid, dialog);
+                    }
+                }
+            }
+            "Page.javascriptDialogClosed" => {
+                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                    if let Some(tid) = self.session_to_target.get(sid).cloned() {
+                        self.pending_dialogs.remove(&tid);
+                    }
+                }
+            }
+            "Network.requestWillBeSent" => {
+                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                    if let Some(tid) = self.session_to_target.get(sid).cloned() {
+                        if let Some(entry) = parse_network_request_event(msg) {
+                            let buf = self.network_logs.entry(tid).or_default();
+                            record_network_request(buf, entry);
+                        }
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                    if let Some(tid) = self.session_to_target.get(sid).cloned() {
+                        let buf = self.network_logs.entry(tid).or_default();
+                        apply_network_response_event(buf, msg);
+                    }
+                }
+            }
+            "Network.loadingFailed" => {
+                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                    if let Some(tid) = self.session_to_target.get(sid).cloned() {
+                        let buf = self.network_logs.entry(tid).or_default();
+                        apply_network_failed_event(buf, msg);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1549,7 +2432,11 @@ impl CdpBrowserSession {
             self.session_to_target.remove(&sid);
             self.focus_tracker.clear_target(&sid);
         }
+        self.owned_tab_ids.remove(target_id);
         self.console_logs.remove(target_id);
+        self.pending_dialogs.remove(target_id);
+        self.network_logs.remove(target_id);
+        self.network_enabled.remove(target_id);
     }
 }
 
@@ -1618,6 +2505,232 @@ fn is_load_event(ev: &Value) -> bool {
 
 fn is_load_event_for_session(ev: &Value, session_id: &str) -> bool {
     ev.get("sessionId").and_then(Value::as_str) == Some(session_id) && is_load_event(ev)
+}
+
+/// Validates and canonicalizes local file paths for `browser_file_upload`.
+pub(crate) fn validate_upload_paths(paths: &[String]) -> Result<Vec<String>, CdpSessionError> {
+    if paths.is_empty() {
+        return Err(CdpSessionError::InvalidArgument(
+            "paths must not be empty".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CdpSessionError::InvalidArgument(
+                "file path must not be empty".to_owned(),
+            ));
+        }
+        let path = Path::new(trimmed);
+        if !path.exists() {
+            return Err(CdpSessionError::InvalidArgument(format!(
+                "file does not exist: {trimmed}"
+            )));
+        }
+        if !path.is_file() {
+            return Err(CdpSessionError::InvalidArgument(format!(
+                "path is not a regular file: {trimmed}"
+            )));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            CdpSessionError::InvalidArgument(format!("failed to resolve file '{trimmed}': {e}"))
+        })?;
+        out.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
+fn is_file_input_node(described: &Value) -> bool {
+    let Some(node) = described.get("node") else {
+        return false;
+    };
+    let name = node
+        .get("nodeName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !name.eq_ignore_ascii_case("INPUT") {
+        return false;
+    }
+    let Some(attrs) = node.get("attributes").and_then(Value::as_array) else {
+        return false;
+    };
+    for pair in attrs.chunks_exact(2) {
+        let k = pair[0].as_str().unwrap_or("");
+        let v = pair[1].as_str().unwrap_or("");
+        if k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("file") {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_pending_dialog_banner(dialog: &DialogInfo) -> String {
+    let mut lines = vec![
+        "[PENDING JAVASCRIPT DIALOG]".to_owned(),
+        format!("Type: {}", dialog.dialog_type),
+        format!("Message: {}", dialog.message),
+    ];
+    if !dialog.default_prompt.is_empty() {
+        lines.push(format!("Default prompt: {}", dialog.default_prompt));
+    }
+    if !dialog.url.is_empty() {
+        lines.push(format!("URL: {}", dialog.url));
+    }
+    lines.push(
+        "Call browser_handle_dialog(accept=true|false, prompt_text=...) to dismiss this dialog."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+pub(crate) fn parse_dialog_opening_event(msg: &Value) -> DialogInfo {
+    DialogInfo {
+        dialog_type: msg
+            .pointer("/params/type")
+            .and_then(Value::as_str)
+            .unwrap_or("alert")
+            .to_owned(),
+        message: msg
+            .pointer("/params/message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        default_prompt: msg
+            .pointer("/params/defaultPrompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        url: msg
+            .pointer("/params/url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        has_browser_handler: msg
+            .pointer("/params/hasBrowserHandler")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// Extracts ONLY safe metadata from `Network.requestWillBeSent` (strictly ignoring headers & postData).
+pub(crate) fn parse_network_request_event(msg: &Value) -> Option<NetworkRequestEntry> {
+    let request_id = msg.pointer("/params/requestId").and_then(Value::as_str)?;
+    let url = msg
+        .pointer("/params/request/url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let method = msg
+        .pointer("/params/request/method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_owned();
+    let resource_type = msg
+        .pointer("/params/type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let timestamp = msg
+        .pointer("/params/wallTime")
+        .and_then(Value::as_f64)
+        .or_else(|| msg.pointer("/params/timestamp").and_then(Value::as_f64));
+
+    Some(NetworkRequestEntry {
+        request_id: request_id.to_owned(),
+        url,
+        method,
+        status: None,
+        resource_type,
+        mime_type: None,
+        failed: false,
+        error_text: None,
+        timestamp,
+    })
+}
+
+pub(crate) fn record_network_request(
+    buf: &mut VecDeque<NetworkRequestEntry>,
+    entry: NetworkRequestEntry,
+) {
+    if let Some(existing) = buf.iter_mut().find(|e| e.request_id == entry.request_id) {
+        existing.url = entry.url;
+        existing.method = entry.method;
+        if entry.resource_type.is_some() {
+            existing.resource_type = entry.resource_type;
+        }
+        if entry.timestamp.is_some() {
+            existing.timestamp = entry.timestamp;
+        }
+        return;
+    }
+    if buf.len() >= MAX_NETWORK_ENTRIES_PER_TARGET {
+        buf.pop_front();
+    }
+    buf.push_back(entry);
+}
+
+pub(crate) fn apply_network_response_event(buf: &mut VecDeque<NetworkRequestEntry>, msg: &Value) {
+    let Some(request_id) = msg.pointer("/params/requestId").and_then(Value::as_str) else {
+        return;
+    };
+    let status = msg
+        .pointer("/params/response/status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let mime_type = msg
+        .pointer("/params/response/mimeType")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resource_type = msg
+        .pointer("/params/type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let url = msg
+        .pointer("/params/response/url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let timestamp = msg.pointer("/params/timestamp").and_then(Value::as_f64);
+
+    if let Some(existing) = buf.iter_mut().find(|e| e.request_id == request_id) {
+        existing.status = status;
+        if mime_type.is_some() {
+            existing.mime_type = mime_type;
+        }
+        if resource_type.is_some() {
+            existing.resource_type = resource_type;
+        }
+        return;
+    }
+    if buf.len() >= MAX_NETWORK_ENTRIES_PER_TARGET {
+        buf.pop_front();
+    }
+    buf.push_back(NetworkRequestEntry {
+        request_id: request_id.to_owned(),
+        url,
+        method: "GET".to_owned(),
+        status,
+        resource_type,
+        mime_type,
+        failed: false,
+        error_text: None,
+        timestamp,
+    });
+}
+
+pub(crate) fn apply_network_failed_event(buf: &mut VecDeque<NetworkRequestEntry>, msg: &Value) {
+    let Some(request_id) = msg.pointer("/params/requestId").and_then(Value::as_str) else {
+        return;
+    };
+    let error_text = msg
+        .pointer("/params/errorText")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some("request failed".to_owned()));
+    if let Some(existing) = buf.iter_mut().find(|e| e.request_id == request_id) {
+        existing.failed = true;
+        existing.error_text = error_text;
+    }
 }
 
 fn format_console_args(args: Option<&Value>) -> String {
@@ -2104,5 +3217,87 @@ mod tests {
         );
         assert!(build_element_selector(None, None).is_err());
         assert!(build_element_selector(Some("e1\"; alert(1)"), None).is_err());
+    }
+
+    #[test]
+    fn validate_upload_paths_rejects_empty_missing_and_directories() {
+        assert!(validate_upload_paths(&[]).is_err());
+        assert!(validate_upload_paths(&["".to_owned()]).is_err());
+        let missing = std::env::temp_dir().join(format!("adb-missing-{}", uuid::Uuid::new_v4()));
+        let err = validate_upload_paths(&[missing.to_string_lossy().into_owned()])
+            .expect_err("non-existent file must be rejected");
+        assert!(err.to_string().contains("does not exist"), "err={err}");
+
+        let dir_err = validate_upload_paths(&[std::env::temp_dir().to_string_lossy().into_owned()])
+            .expect_err("directory must be rejected");
+        assert!(
+            dir_err.to_string().contains("not a regular file"),
+            "err={dir_err}"
+        );
+
+        let tmp_file = std::env::temp_dir().join(format!("adb-upload-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_file, b"hello").unwrap();
+        let ok = validate_upload_paths(&[tmp_file.to_string_lossy().into_owned()])
+            .expect("existing file must pass");
+        assert_eq!(ok.len(), 1);
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn network_ring_buffer_caps_at_200_and_never_stores_secret_headers_or_bodies() {
+        let mut buf = VecDeque::new();
+        for i in 0..250 {
+            let ev = json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "S1",
+                "params": {
+                    "requestId": format!("req-{i}"),
+                    "type": "XHR",
+                    "wallTime": i as f64,
+                    "request": {
+                        "url": format!("https://api.example.com/item/{i}"),
+                        "method": "POST",
+                        "headers": {
+                            "Authorization": "Bearer SUPER_SECRET_TOKEN_XYZ",
+                            "Cookie": "sessionid=TOP_SECRET_COOKIE_999"
+                        },
+                        "postData": "{\"password\":\"TOP_SECRET_BODY_PASSWORD\"}"
+                    }
+                }
+            });
+            let entry = parse_network_request_event(&ev).expect("parsed request");
+            record_network_request(&mut buf, entry);
+
+            let resp = json!({
+                "method": "Network.responseReceived",
+                "sessionId": "S1",
+                "params": {
+                    "requestId": format!("req-{i}"),
+                    "type": "XHR",
+                    "response": {
+                        "url": format!("https://api.example.com/item/{i}"),
+                        "status": 200,
+                        "mimeType": "application/json",
+                        "headers": {
+                            "Set-Cookie": "auth=RESPONSE_SECRET_COOKIE"
+                        }
+                    }
+                }
+            });
+            apply_network_response_event(&mut buf, &resp);
+        }
+
+        assert_eq!(buf.len(), 200, "ring buffer must cap strictly at 200 entries");
+        assert_eq!(buf.front().unwrap().request_id, "req-50");
+        assert_eq!(buf.back().unwrap().request_id, "req-249");
+        assert_eq!(buf.back().unwrap().status, Some(200));
+
+        let serialized = serde_json::to_string(&buf).expect("serialize ring buffer");
+        assert!(!serialized.contains("SUPER_SECRET_TOKEN_XYZ"));
+        assert!(!serialized.contains("TOP_SECRET_COOKIE_999"));
+        assert!(!serialized.contains("TOP_SECRET_BODY_PASSWORD"));
+        assert!(!serialized.contains("RESPONSE_SECRET_COOKIE"));
+        assert!(!serialized.contains("Authorization"));
+        assert!(!serialized.contains("Cookie"));
     }
 }
