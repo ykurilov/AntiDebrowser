@@ -527,6 +527,9 @@ impl Store {
         let Some(profile) = fetch_profile_by_id(&conn, profile_id)? else {
             return Ok(false);
         };
+        if profile.trashed_at > 0 {
+            return Ok(false);
+        }
         if profile.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(expected_key.as_str()) {
             return Ok(false);
         }

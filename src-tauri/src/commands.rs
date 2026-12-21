@@ -13,7 +13,7 @@ use antidebrowser_core::models::{
     AppSettings, CloneMode, CredentialCreateInput, CredentialSummary, CredentialUpdateInput,
     ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord, ObservedFingerprint,
     PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView, ProfileUpdateInput,
-    ProxyCheckResult, ProxyScheme, ProxySpec, ProxyStatus, RuntimeInfo,
+    ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
@@ -343,44 +343,13 @@ pub(crate) async fn delete_extension_impl(state: &AppState, id: &str) -> Result<
     Ok(())
 }
 
-fn proxy_specs_match(a: &ProxySpec, b: &ProxySpec) -> bool {
-    a.scheme == b.scheme
-        && a.host.eq_ignore_ascii_case(&b.host)
-        && a.port == b.port
-        && a.username == b.username
-        && a.password == b.password
-}
-
 pub(crate) fn persist_proxy_check_if_unchanged(
     state: &AppState,
     profile_id: &str,
     checked_proxy: &ProxySpec,
     result: &ProxyCheckResult,
 ) -> Result<bool, CommandError> {
-    let Some(current) = state.store.get_profile(profile_id)? else {
-        return Ok(false);
-    };
-    if current.trashed_at > 0 {
-        return Ok(false);
-    }
-    let Some(ref current_proxy) = current.proxy else {
-        return Ok(false);
-    };
-    if !proxy_specs_match(current_proxy, checked_proxy) {
-        return Ok(false);
-    }
-    let patch = ProfileUpdateInput {
-        last_proxy_check: Some(result.clone()),
-        proxy_error: if result.status == ProxyStatus::Failed {
-            Some(result.diagnostic_message.clone())
-        } else {
-            None
-        },
-        clear_proxy_error: result.status != ProxyStatus::Failed,
-        ..Default::default()
-    };
-    state.store.update_profile(profile_id, patch)?;
-    Ok(true)
+    Ok(state.store.save_proxy_check_if_matching(profile_id, checked_proxy, result)?)
 }
 
 pub(crate) fn save_settings_impl(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, CommandError> {
