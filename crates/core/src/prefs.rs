@@ -19,7 +19,6 @@ pub const STALE_LOCK_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "Sin
 /// `Default/IndexedDB`, `Default/Preferences`, `Default/Secure Preferences`, or `Local State`.
 pub const POST_STOP_CACHE_DIRS: &[&str] = &[
     "Default/GPUCache",
-    "Default/Service Worker",
     "Default/DawnCache",
     "Default/DawnGraphiteCache",
     "Default/DawnWebGPUCache",
@@ -28,6 +27,11 @@ pub const POST_STOP_CACHE_DIRS: &[&str] = &[
     "GraphiteDawnCache",
     "component_crx_cache",
 ];
+
+/// Service Worker cache storage is offline data of installed web apps: it is removed after stop
+/// only when it has grown beyond [`SERVICE_WORKER_CACHE_LIMIT_BYTES`]. Registrations are kept.
+pub const SERVICE_WORKER_CACHE_DIR: &str = "Default/Service Worker/CacheStorage";
+pub const SERVICE_WORKER_CACHE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 
 const PREFS_FILES_TO_REPAIR: &[&str] = &["Default/Preferences", "Default/Secure Preferences"];
 
@@ -82,8 +86,9 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Checks `Default/Preferences` and `Default/Secure Preferences`.
 ///
 /// If either file exists on disk but is empty, invalid JSON, or not a JSON object,
-/// it is atomically overwritten with `"{}"`. The file is NEVER deleted because
-/// missing preferences cause Chromium to treat the profile as new and drop session cookies.
+/// a copy is kept as `<name>.corrupt-<unix_ms>` and the file is atomically overwritten with `"{}"`.
+/// The file is NEVER deleted because missing preferences cause Chromium to treat the profile
+/// as new and drop session cookies.
 pub fn repair_corrupt_prefs(user_data_dir: &Path) -> io::Result<()> {
     for rel in PREFS_FILES_TO_REPAIR {
         let path = user_data_dir.join(rel);
@@ -95,6 +100,14 @@ pub fn repair_corrupt_prefs(user_data_dir: &Path) -> io::Result<()> {
                         .map(|v| v.is_object())
                         .unwrap_or(false);
                 if !is_valid_object {
+                    if !raw.is_empty() {
+                        let backup = corrupt_backup_path(&path);
+                        fs::write(&backup, &raw)?;
+                        tracing::warn!(
+                            backup = %backup.display(),
+                            "corrupt Chromium preferences replaced; original kept as backup"
+                        );
+                    }
                     write_file_atomic(&path, b"{}")?;
                 }
             }
@@ -244,6 +257,42 @@ pub fn clean_post_stop_caches(user_data_dir: &Path) {
             }
         }
     }
+
+    let sw_cache = user_data_dir.join(SERVICE_WORKER_CACHE_DIR);
+    let is_real_dir = fs::symlink_metadata(&sw_cache).is_ok_and(|m| m.file_type().is_dir());
+    if is_real_dir && dir_size_bytes(&sw_cache) > SERVICE_WORKER_CACHE_LIMIT_BYTES {
+        if let Err(err) = fs::remove_dir_all(&sw_cache) {
+            tracing::debug!(
+                path = %sw_cache.display(),
+                error = %err,
+                "failed to remove oversized Service Worker cache"
+            );
+        }
+    }
+}
+
+fn corrupt_backup_path(path: &Path) -> std::path::PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Preferences");
+    let stamp = chrono::Utc::now().timestamp_millis();
+    path.with_file_name(format!("{file_name}.corrupt-{stamp}"))
+}
+
+/// Total size of regular files under `dir` (symlinks are not followed).
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dir_size_bytes(&entry.path()),
+            Ok(ft) if ft.is_file() => entry.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn read_prefs_object_or_empty(path: &Path) -> io::Result<Map<String, Value>> {
@@ -340,10 +389,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&prefs).unwrap(), "{}");
         assert_eq!(fs::read_to_string(&secure).unwrap(), "{}");
 
-        // Corrupt syntax also repairs to "{}".
+        // Corrupt syntax also repairs to "{}", keeping the original bytes in a backup copy.
         fs::write(&prefs, b"{broken json").unwrap();
         repair_corrupt_prefs(tmp.path()).expect("repair corrupt json");
         assert_eq!(fs::read_to_string(&prefs).unwrap(), "{}");
+        let backups: Vec<_> = fs::read_dir(&default_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("Preferences.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "corrupt Preferences must be backed up once");
+        assert_eq!(fs::read(backups[0].path()).unwrap(), b"{broken json");
 
         // Valid JSON object is untouched.
         fs::write(&prefs, br#"{"keep":"me"}"#).unwrap();
@@ -486,5 +542,29 @@ mod tests {
                 "expected critical file '{rel}' to be preserved"
             );
         }
+    }
+
+    #[test]
+    fn clean_post_stop_caches_keeps_service_worker_unless_cache_storage_is_oversized() {
+        let tmp = TempDirGuard::new("sw-cache");
+        let root = tmp.path();
+        let registration = root.join("Default/Service Worker/Database/CURRENT");
+        let small_cache = root.join(SERVICE_WORKER_CACHE_DIR).join("small.bin");
+        fs::create_dir_all(registration.parent().unwrap()).unwrap();
+        fs::create_dir_all(small_cache.parent().unwrap()).unwrap();
+        fs::write(&registration, b"sw").unwrap();
+        fs::write(&small_cache, b"offline").unwrap();
+
+        clean_post_stop_caches(root);
+        assert!(registration.is_file(), "SW registrations must survive cleanup");
+        assert!(small_cache.is_file(), "small SW cache storage must survive cleanup");
+
+        let big = fs::File::create(root.join(SERVICE_WORKER_CACHE_DIR).join("big.bin")).unwrap();
+        big.set_len(SERVICE_WORKER_CACHE_LIMIT_BYTES + 1).unwrap();
+        drop(big);
+
+        clean_post_stop_caches(root);
+        assert!(!root.join(SERVICE_WORKER_CACHE_DIR).exists(), "oversized SW cache must be removed");
+        assert!(registration.is_file(), "SW registrations must survive oversized cache cleanup");
     }
 }

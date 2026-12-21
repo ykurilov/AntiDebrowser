@@ -990,6 +990,7 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
         webrtc_policy: req.webrtc_policy,
         keep_open: req.keep_open.unwrap_or(false),
         extensions: req.extensions.unwrap_or_default(),
+        last_proxy_check: None,
     };
 
     let chromium_major = detect_chromium_major(state);

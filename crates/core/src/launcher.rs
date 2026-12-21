@@ -11,6 +11,7 @@ use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -32,13 +33,13 @@ use crate::fingerprint::{
 };
 use crate::locale;
 use crate::models::{
-    FingerprintVerdict, GeolocationConfig, LaunchRecord, ObservedFingerprint, Profile,
-    ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyStatus,
-    RuntimeInfo, WebRtcPolicy,
+    FingerprintVerdict, GeoIpInfo, GeolocationConfig, LaunchRecord, ObservedFingerprint, Profile,
+    ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxySpec,
+    ProxyStatus, RuntimeInfo, WebRtcPolicy,
 };
 use crate::prefs::{clean_post_stop_caches, has_restorable_session, prepare_profile_preferences};
 use crate::process_macos::{
-    canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner,
+    canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner, ProcessInfo,
 };
 use crate::profile_id::{resolve_profile_dir, ProfileIdError};
 use crate::proxy::{
@@ -53,10 +54,22 @@ pub const DEBUG_PORT_MIN: u16 = 9333;
 pub const DEBUG_PORT_MAX: u16 = 9999;
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(60);
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 const TEARDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(4);
 const GEOIP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DISK_CACHE_SIZE_BYTES: u64 = 20_971_520; // 20 MiB
+const EXISTING_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+
+const SHUTTING_DOWN_MESSAGE: &str = "Приложение завершает работу";
+const PROXY_CHANGED_DURING_LAUNCH_MESSAGE: &str =
+    "Прокси профиля изменился во время запуска; запустите профиль ещё раз";
+const OWNER_STATE_UNKNOWN_MESSAGE: &str =
+    "Не удалось проверить, работает ли уже браузер профиля; повторите попытку";
+const RELAY_RESTORE_FAILED_MESSAGE: &str =
+    "Не удалось восстановить локальный прокси-мост; перезапустите профиль";
+
+/// Key inside `LaunchRecord.persona_json` holding the proxy the browser was actually launched with.
+const LAUNCH_ACTIVE_PROXY_KEY: &str = "antidebrowser_active_proxy";
 
 /// Errors returned by [`Launcher`] operations.
 #[derive(Debug, Error)]
@@ -152,6 +165,7 @@ fn is_loopback_proxy_host(host: &str) -> bool {
 /// - Loopback proxy hosts (`127.0.0.1`, `::1`, `localhost`) skip implicit GeoIP so local tests stay offline/fast.
 /// - Otherwise, GeoIP runs automatically on first launch (or after proxy change) when `exit_ip` is missing
 ///   or when `!timezone_manual` and `geo.timezone` has not yet been resolved.
+/// - Rotating proxies (`last_proxy_check.rotating`) re-sync on every launch so WebRTC gets the current exit IP.
 /// - Once `last_proxy_check` holds `exit_ip` (and `geo.timezone` unless `timezone_manual`), subsequent launches
 ///   return `false` and start instantaneously.
 pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> bool {
@@ -163,6 +177,9 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
     }
     if is_loopback_proxy_host(&proxy.host) {
         return false;
+    }
+    if profile.last_proxy_check.as_ref().is_some_and(|c| c.rotating) {
+        return true;
     }
 
     let has_exit_ip = profile
@@ -347,6 +364,8 @@ struct RunningProfileHandle {
     persona_digest: String,
     headless: bool,
     keep_open: bool,
+    /// Survivor whose loopback proxy relay could not be re-bound on its saved port.
+    relay_restore_failed: bool,
     child: Option<Child>,
     relay: Option<ProxyRelayHandle>,
     cancel_token: CancellationToken,
@@ -371,9 +390,10 @@ impl RunningProfileHandle {
     }
 
     fn to_view(&self, current_persona_digest: Option<&str>) -> ProfileRuntimeView {
-        let needs_restart = current_persona_digest
-            .map(|d| d != self.persona_digest)
-            .unwrap_or(false);
+        let needs_restart = self.relay_restore_failed
+            || current_persona_digest
+                .map(|d| d != self.persona_digest)
+                .unwrap_or(false);
         ProfileRuntimeView {
             profile_id: self.profile_id.clone(),
             state: ProfileLifecycleState::Running,
@@ -383,7 +403,55 @@ impl RunningProfileHandle {
             needs_restart,
             keep_open: self.keep_open,
             started_at: Some(self.started_at),
-            error: None,
+            error: self
+                .relay_restore_failed
+                .then(|| RELAY_RESTORE_FAILED_MESSAGE.to_owned()),
+        }
+    }
+}
+
+/// Result of asking the OS whether a launch's browser is still running.
+/// A failed process scan is `Unknown`, never `Dead`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerCheck {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Completion barrier of one post-stop cache cleanup; `generation` tells overlapping cleanups apart.
+struct CacheClearBarrier {
+    generation: u64,
+    done: watch::Receiver<bool>,
+}
+
+/// Marks a profile as starting for as long as `start_profile` runs (counts concurrent calls).
+struct StartingGuard {
+    profiles: Arc<StdMutex<HashMap<String, usize>>>,
+    profile_id: String,
+}
+
+impl StartingGuard {
+    fn enter(profiles: &Arc<StdMutex<HashMap<String, usize>>>, profile_id: &str) -> Self {
+        if let Ok(mut map) = profiles.lock() {
+            *map.entry(profile_id.to_owned()).or_insert(0) += 1;
+        }
+        Self {
+            profiles: profiles.clone(),
+            profile_id: profile_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.profiles.lock() {
+            if let Some(count) = map.get_mut(&self.profile_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.profile_id);
+                }
+            }
         }
     }
 }
@@ -397,7 +465,10 @@ pub struct Launcher {
     running: Arc<RwLock<HashMap<String, RunningProfileHandle>>>,
     reserved_ports: Arc<StdMutex<HashSet<u16>>>,
     profile_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
-    cache_clears: Arc<StdMutex<HashMap<String, watch::Receiver<bool>>>>,
+    cache_clears: Arc<StdMutex<HashMap<String, CacheClearBarrier>>>,
+    cache_clear_generation: Arc<AtomicU64>,
+    starting_profiles: Arc<StdMutex<HashMap<String, usize>>>,
+    shutting_down: Arc<AtomicBool>,
     status_tx: broadcast::Sender<ProfileRuntimeView>,
 }
 
@@ -413,6 +484,9 @@ impl Launcher {
             reserved_ports: Arc::new(StdMutex::new(HashSet::new())),
             profile_locks: Arc::new(StdMutex::new(HashMap::new())),
             cache_clears: Arc::new(StdMutex::new(HashMap::new())),
+            cache_clear_generation: Arc::new(AtomicU64::new(0)),
+            starting_profiles: Arc::new(StdMutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             status_tx,
         }
     }
@@ -448,8 +522,14 @@ impl Launcher {
         profile_id: &str,
         options: LaunchOptions,
     ) -> Result<LaunchOutcome, LauncherError> {
+        // Visible to `is_profile_busy` before waiting for the lock, so trash/purge/clone see the launch at once.
+        let _starting = StartingGuard::enter(&self.starting_profiles, profile_id);
         let lock = self.get_profile_lock(profile_id);
         let _guard = lock.lock().await;
+
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.to_owned()));
+        }
 
         let mut profile = self
             .store
@@ -472,6 +552,11 @@ impl Launcher {
             .await?
         {
             return Ok(existing_outcome);
+        }
+
+        // A browser that survived an AntiDebrowser restart is adopted, never killed as an orphan.
+        if let Some(adopted) = self.adopt_recorded_survivor(&profile, options).await? {
+            return Ok(adopted);
         }
 
         // Wait for any previous post-stop cache cleanup to complete before touching user_data_dir.
@@ -497,144 +582,11 @@ impl Launcher {
             options.headless
         };
 
-        // Start loopback proxy relay if profile has a proxy.
-        let relay = if let Some(ref proxy_spec) = profile.proxy {
-            Some(ProxyRelayHandle::start(proxy_spec.clone(), 0).await?)
-        } else {
-            None
-        };
+        // Loopback proxy relay + smart GeoIP synchronization (first launch, proxy change, rotation, explicit request).
+        let (relay, exit_ip) = self
+            .start_relay_and_sync_geoip(profile_id, &mut profile, &options)
+            .await?;
         let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
-
-        // Preserve previously resolved exit_ip so instant subsequent launches still pass `--fingerprint-webrtc-ip`.
-        let mut exit_ip: Option<String> = profile
-            .last_proxy_check
-            .as_ref()
-            .and_then(|c| c.exit_ip.clone())
-            .filter(|ip| !ip.trim().is_empty());
-
-        // Smart GeoIP synchronization on first launch (or after proxy change / explicit request).
-        if should_auto_sync_geoip(&profile, &options) {
-            if let (Some(ref proxy_spec), Some(ref relay_handle)) = (&profile.proxy, &relay) {
-                let cache_key = proxy_identity_key(proxy_spec);
-                let local_url = relay_handle.local_proxy_url();
-                let geo_opt = tokio::time::timeout(
-                    GEOIP_LAUNCH_TIMEOUT,
-                    lookup_exit_geoip(
-                        Some(&local_url),
-                        Some(&cache_key),
-                        Some(&self.geo_cache),
-                        &GeoIpEndpoints::default(),
-                    ),
-                )
-                .await
-                .ok()
-                .flatten();
-
-                if let Some(mut geo) = geo_opt {
-                    let locale_missing = geo
-                        .locale
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .is_empty();
-                    if locale_missing {
-                        geo.locale = Some(locale::locale_for_country_or_tz(
-                            geo.country_code.as_deref(),
-                            geo.timezone.as_deref(),
-                        ));
-                    }
-
-                    exit_ip = Some(geo.ip.clone());
-
-                    if !profile.fingerprint.timezone_manual {
-                        if let Some(tz) = geo
-                            .timezone
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let mut updated_fp = profile.fingerprint.clone();
-                            updated_fp.timezone = tz.to_owned();
-                            let new_locale = locale::locale_for_country_or_tz(
-                                geo.country_code.as_deref(),
-                                Some(tz),
-                            );
-                            updated_fp.locale = new_locale.clone();
-                            updated_fp.languages = locale::languages_for_locale(&new_locale);
-
-                            let geo_is_manual = updated_fp
-                                .geolocation
-                                .as_ref()
-                                .is_some_and(|g| g.manual);
-                            if !geo_is_manual {
-                                if let (Some(lat), Some(lon)) = (geo.latitude, geo.longitude) {
-                                    updated_fp.geolocation = Some(GeolocationConfig {
-                                        latitude: lat,
-                                        longitude: lon,
-                                        accuracy: 100.0,
-                                        manual: false,
-                                    });
-                                } else if let Some((lat, lon)) =
-                                    locale::approx_coordinates_for_timezone(tz)
-                                {
-                                    updated_fp.geolocation = Some(GeolocationConfig {
-                                        latitude: lat,
-                                        longitude: lon,
-                                        accuracy: 100.0,
-                                        manual: false,
-                                    });
-                                }
-                            }
-
-                            if let Ok(updated) = self.store.update_profile(
-                                profile_id,
-                                ProfileUpdateInput {
-                                    fingerprint: Some(updated_fp),
-                                    ..ProfileUpdateInput::default()
-                                },
-                            ) {
-                                profile = updated;
-                            }
-                        }
-                    }
-
-                    let needs_saved_check = match profile.last_proxy_check.as_ref() {
-                        None => true,
-                        Some(existing) => {
-                            let has_ip = existing
-                                .exit_ip
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty());
-                            let has_tz = existing
-                                .geo
-                                .as_ref()
-                                .and_then(|g| g.timezone.as_deref())
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty());
-                            !has_ip || !has_tz
-                        }
-                    };
-                    if needs_saved_check {
-                        let check = ProxyCheckResult {
-                            status: ProxyStatus::Working,
-                            failure_reason: None,
-                            diagnostic_message: "Автоматически определено при запуске".to_owned(),
-                            exit_ip: Some(geo.ip.clone()),
-                            direct_ip: None,
-                            rotating: false,
-                            latency_ms: None,
-                            geo: Some(geo),
-                            attempts: Vec::new(),
-                            checked_at: Utc::now().timestamp_millis(),
-                        };
-                        if let Ok(updated) = self.store.save_proxy_check(profile_id, &check) {
-                            profile = updated;
-                        }
-                    }
-                }
-            }
-        }
 
         let effective_webrtc = effective_webrtc_policy(&profile);
 
@@ -683,12 +635,8 @@ impl Launcher {
             .clone()
             .or_else(|| compute_file_sha256(&spec.program).ok())
             .unwrap_or_default();
-        let persona_digest = compute_persona_digest(
-            &profile.fingerprint,
-            profile.proxy.as_ref(),
-            profile.webrtc_policy,
-        );
-        let persona_json = serde_json::to_string(&profile.fingerprint).unwrap_or_default();
+        let persona_digest = current_persona_digest(&profile);
+        let persona_json = launch_persona_json(&profile.fingerprint, profile.proxy.as_ref());
         let started_at = Utc::now().timestamp_millis();
 
         // Persist provisional launch record BEFORE Command::spawn() so crash recovery can always adopt/reap it.
@@ -822,6 +770,7 @@ impl Launcher {
             persona_digest: persona_digest.clone(),
             headless: effective_headless,
             keep_open: profile.keep_open,
+            relay_restore_failed: false,
             child: Some(child),
             relay,
             cancel_token,
@@ -970,6 +919,34 @@ impl Launcher {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+
+        // Never forget a browser that may still be running: keep its launch row, port and handle.
+        let final_check = if exited_cleanly {
+            OwnerCheck::Dead
+        } else {
+            check_live_owner(&binary_path, debug_port, &user_data_dir)
+        };
+        if final_check != OwnerCheck::Dead {
+            let reason = if final_check == OwnerCheck::Alive {
+                "браузер не завершился даже после принудительной остановки"
+            } else {
+                "не удалось проверить, завершился ли браузер"
+            };
+            let message = format!("{reason}; профиль '{profile_id}' остаётся запущенным");
+            if let Some(handle) = handle_opt.take() {
+                let mut view = handle.to_view(None);
+                view.keep_open = keep_open;
+                view.error = Some(message.clone());
+                self.running
+                    .write()
+                    .await
+                    .insert(profile_id.to_owned(), handle);
+                self.broadcast_status(view);
+            } else {
+                self.broadcast_error(profile_id, keep_open, message.clone());
+            }
+            return Err(LauncherError::StopFailed(message));
         }
 
         // Reap child handle if we spawned it.
@@ -1126,105 +1103,22 @@ impl Launcher {
         let launches = self.store.list_launches()?;
         let mut recovered = Vec::new();
 
-        for launch in launches {
-            let bin_path = PathBuf::from(&launch.binary_path);
-            let data_dir = PathBuf::from(&launch.user_data_dir);
+        for listed in launches {
+            let lock = self.get_profile_lock(&listed.profile_id);
+            let _guard = lock.lock().await;
 
-            match verify_launch_owner(&bin_path, launch.debug_port, &data_dir) {
+            if self.running.read().await.contains_key(&listed.profile_id) {
+                continue;
+            }
+            // Re-read under the lock: an early start may already have adopted or replaced the record.
+            let Some(launch) = self.store.get_launch(&listed.profile_id)? else {
+                continue;
+            };
+
+            match verify_launch_owner_blocking(&launch).await {
                 Ok(Some(proc_info)) => {
                     let profile_opt = self.store.get_profile(&launch.profile_id)?;
-                    let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
-
-                    // Re-bind proxy relay on the exact saved relay_port so the surviving Chromium keeps working.
-                    let relay = if let (Some(ref prof), Some(rp)) = (&profile_opt, launch.relay_port)
-                    {
-                        if let Some(ref proxy_spec) = prof.proxy {
-                            match ProxyRelayHandle::start(proxy_spec.clone(), rp).await {
-                                Ok(r) => Some(r),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        profile_id = %launch.profile_id,
-                                        relay_port = rp,
-                                        error = %err,
-                                        "failed to re-bind survivor proxy relay"
-                                    );
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    let ws_url = fetch_cdp_version(launch.debug_port, Duration::from_secs(2))
-                        .await
-                        .map(|v| v.web_socket_debugger_url)
-                        .unwrap_or_else(|_| launch.ws_url.clone());
-
-                    let updated_launch = LaunchRecord {
-                        pid: proc_info.pid,
-                        ws_url: ws_url.clone(),
-                        ..launch.clone()
-                    };
-                    let _ = self.store.upsert_launch(&updated_launch);
-
-                    let cancel_token = CancellationToken::new();
-
-                    let window_fit_task = if !launch.headless {
-                        profile_opt.as_ref().map(|prof| {
-                            spawn_window_fit_watcher(
-                                launch.debug_port,
-                                prof.fingerprint.avail_width,
-                                prof.fingerprint.avail_height,
-                                cancel_token.clone(),
-                            )
-                        })
-                    } else {
-                        None
-                    };
-
-                    self.reserve_explicit_port(launch.debug_port);
-
-                    let current_digest = profile_opt.as_ref().map(|p| {
-                        compute_persona_digest(&p.fingerprint, p.proxy.as_ref(), p.webrtc_policy)
-                    });
-
-                    let exit_watcher_task = Some(self.spawn_external_exit_watcher(
-                        launch.profile_id.clone(),
-                        launch.started_at,
-                        launch.debug_port,
-                        bin_path.clone(),
-                        data_dir.clone(),
-                        cancel_token.clone(),
-                    ));
-
-                    let handle = RunningProfileHandle {
-                        profile_id: launch.profile_id.clone(),
-                        pid: proc_info.pid,
-                        debug_port: launch.debug_port,
-                        relay_port: launch.relay_port,
-                        ws_url,
-                        started_at: launch.started_at,
-                        binary_path: bin_path,
-                        user_data_dir: data_dir,
-                        persona_digest: launch.persona_digest.clone(),
-                        headless: launch.headless,
-                        keep_open,
-                        child: None,
-                        relay,
-                        cancel_token,
-                        window_fit_task,
-                        exit_watcher_task,
-                    };
-
-                    let view = handle.to_view(current_digest.as_deref());
-                    {
-                        let mut map = self.running.write().await;
-                        map.insert(launch.profile_id.clone(), handle);
-                    }
-                    self.broadcast_status(view.clone());
+                    let view = self.adopt_survivor(launch, proc_info, profile_opt).await;
                     recovered.push(view);
                 }
                 Ok(None) => {
@@ -1292,7 +1186,22 @@ impl Launcher {
     }
 
     /// Gracefully stops ALL active profiles (including `keep_open` profiles) on normal app exit.
+    ///
+    /// New launches are refused from this point on; launches already in progress are allowed to
+    /// finish and are then stopped together with everything else, in parallel.
     pub async fn stop_all_graceful(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+
+        let starting: Vec<String> = self
+            .starting_profiles
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in starting {
+            let lock = self.get_profile_lock(&id);
+            let _wait_for_launch = lock.lock().await;
+        }
+
         let mut ids: HashSet<String> = {
             let map = self.running.read().await;
             map.keys().cloned().collect()
@@ -1303,47 +1212,41 @@ impl Launcher {
             }
         }
 
-        for id in ids {
-            if let Err(err) = self.stop_profile(&id, false).await {
+        let stops = ids.iter().map(|id| async move {
+            if let Err(err) = self.stop_profile(id, false).await {
                 tracing::warn!(profile_id = %id, error = %err, "error stopping profile during shutdown");
             }
-        }
+        });
+        futures_util::future::join_all(stops).await;
     }
 
     /// Returns current runtime status views for all running profiles (including `needs_restart`).
     pub async fn runtime_views(&self) -> Vec<ProfileRuntimeView> {
         let map = self.running.read().await;
-        let mut views = Vec::with_capacity(map.len());
-        for (id, handle) in map.iter() {
-            let current_digest = self
-                .store
-                .get_profile(id)
-                .ok()
-                .flatten()
-                .map(|p| compute_persona_digest(&p.fingerprint, p.proxy.as_ref(), p.webrtc_policy));
-            views.push(handle.to_view(current_digest.as_deref()));
-        }
-        views
+        map.iter()
+            .map(|(id, handle)| self.view_with_current_profile(id, handle))
+            .collect()
     }
 
     /// Returns the runtime view for a single profile if currently tracked as running.
     pub async fn runtime_view(&self, profile_id: &str) -> Option<ProfileRuntimeView> {
         let map = self.running.read().await;
         let handle = map.get(profile_id)?;
-        let current_digest = self
-            .store
-            .get_profile(profile_id)
-            .ok()
-            .flatten()
-            .map(|p| compute_persona_digest(&p.fingerprint, p.proxy.as_ref(), p.webrtc_policy));
-        Some(handle.to_view(current_digest.as_deref()))
+        Some(self.view_with_current_profile(profile_id, handle))
     }
 
-    /// Returns `true` if `profile_id` is currently running, has a persisted launch record,
+    /// Returns `true` if `profile_id` is currently starting or running, has a persisted launch record,
     /// or has an unfinished post-stop cache cleanup task.
     ///
     /// Used to guard `Store::purge_profile` and `Store::clone_profile(WithSessionData)`.
     pub async fn is_profile_busy(&self, profile_id: &str) -> bool {
+        if self
+            .starting_profiles
+            .lock()
+            .is_ok_and(|map| map.contains_key(profile_id))
+        {
+            return true;
+        }
         if self.running.read().await.contains_key(profile_id) {
             return true;
         }
@@ -1351,8 +1254,8 @@ impl Launcher {
             return true;
         }
         if let Ok(clears) = self.cache_clears.lock() {
-            if let Some(rx) = clears.get(profile_id) {
-                if !*rx.borrow() {
+            if let Some(barrier) = clears.get(profile_id) {
+                if !*barrier.done.borrow() {
                     return true;
                 }
             }
@@ -1366,7 +1269,7 @@ impl Launcher {
             .cache_clears
             .lock()
             .ok()
-            .and_then(|map| map.get(profile_id).cloned());
+            .and_then(|map| map.get(profile_id).map(|barrier| barrier.done.clone()));
         if let Some(mut rx) = rx_opt {
             while !*rx.borrow() {
                 if rx.changed().await.is_err() {
@@ -1386,7 +1289,9 @@ impl Launcher {
     // Internal Helpers
     // ========================================================================
 
-    fn get_profile_lock(&self, profile_id: &str) -> Arc<AsyncMutex<()>> {
+    /// Per-profile async lock serializing start/stop/adoption; callers outside the launcher
+    /// (trash, purge, clone) take it to exclude a concurrent launch of the same profile.
+    pub fn get_profile_lock(&self, profile_id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.profile_locks.lock().expect("profile_locks mutex");
         locks
             .entry(profile_id.to_owned())
@@ -1410,73 +1315,473 @@ impl Launcher {
         profile: &Profile,
         options: LaunchOptions,
     ) -> Result<Option<LaunchOutcome>, LauncherError> {
-        let mut is_alive = false;
-        let mut stale_info: Option<(u16, RunningProfileHandle)> = None;
-
-        {
+        // Snapshot under the lock; the network and OS checks below run without holding it.
+        let (started_at, debug_port, binary_path, user_data_dir, child_state) = {
             let mut map = self.running.write().await;
-            if let Some(handle) = map.get_mut(&profile.id) {
-                let child_exited = handle
-                    .child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .is_some();
+            let Some(handle) = map.get_mut(&profile.id) else {
+                return Ok(None);
+            };
+            // Some(true) = exited, Some(false) = OS confirms it runs, None = no child or wait failed.
+            let child_state = handle
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().map(|status| status.is_some()));
+            (
+                handle.started_at,
+                handle.debug_port,
+                handle.binary_path.clone(),
+                handle.user_data_dir.clone(),
+                child_state,
+            )
+        };
 
-                if !child_exited {
-                    if fetch_cdp_version(handle.debug_port, Duration::from_millis(600))
-                        .await
-                        .is_ok()
-                    {
-                        is_alive = true;
-                    }
+        let liveness = match child_state {
+            Some(true) => OwnerCheck::Dead,
+            Some(false) => OwnerCheck::Alive,
+            None => {
+                if fetch_cdp_version(debug_port, EXISTING_CDP_PROBE_TIMEOUT)
+                    .await
+                    .is_ok()
+                {
+                    OwnerCheck::Alive
+                } else {
+                    // A slow or busy CDP endpoint is not proof of death: ask the OS.
+                    tokio::task::spawn_blocking(move || {
+                        check_live_owner(&binary_path, debug_port, &user_data_dir)
+                    })
+                    .await
+                    .unwrap_or(OwnerCheck::Unknown)
                 }
+            }
+        };
 
-                if is_alive {
-                    handle.keep_open = profile.keep_open;
-                    let current_digest = compute_persona_digest(
-                        &profile.fingerprint,
-                        profile.proxy.as_ref(),
-                        profile.webrtc_policy,
-                    );
-                    let view = handle.to_view(Some(&current_digest));
+        let mut map = self.running.write().await;
+        let Some(handle) = map
+            .get_mut(&profile.id)
+            .filter(|h| h.started_at == started_at && h.debug_port == debug_port)
+        else {
+            return Ok(None);
+        };
 
-                    if profile.keep_open {
-                        // keep_open contract: never emit mode_conflict, always attach with owned_by_connection=false.
-                        return Ok(Some(LaunchOutcome {
-                            runtime: view,
-                            already_open: true,
-                            owned_by_connection: false,
-                            keep_open: true,
-                        }));
-                    }
+        match liveness {
+            OwnerCheck::Alive => {
+                handle.keep_open = profile.keep_open;
+                let current_digest = current_persona_digest(profile);
+                let view = handle.to_view(Some(&current_digest));
 
-                    if handle.headless != options.headless {
-                        return Err(LauncherError::ModeConflict {
-                            profile_id: profile.id.clone(),
-                            running_headless: handle.headless,
-                            requested_headless: options.headless,
-                        });
-                    }
-
+                if profile.keep_open {
+                    // keep_open contract: never emit mode_conflict, always attach with owned_by_connection=false.
                     return Ok(Some(LaunchOutcome {
                         runtime: view,
                         already_open: true,
                         owned_by_connection: false,
-                        keep_open: false,
+                        keep_open: true,
                     }));
-                } else if let Some(removed) = map.remove(&profile.id) {
-                    stale_info = Some((removed.debug_port, removed));
+                }
+
+                if handle.headless != options.headless {
+                    return Err(LauncherError::ModeConflict {
+                        profile_id: profile.id.clone(),
+                        running_headless: handle.headless,
+                        requested_headless: options.headless,
+                    });
+                }
+
+                Ok(Some(LaunchOutcome {
+                    runtime: view,
+                    already_open: true,
+                    owned_by_connection: false,
+                    keep_open: false,
+                }))
+            }
+            OwnerCheck::Unknown => Err(LauncherError::LaunchFailed(
+                OWNER_STATE_UNKNOWN_MESSAGE.to_owned(),
+            )),
+            OwnerCheck::Dead => {
+                let Some(mut dead) = map.remove(&profile.id) else {
+                    return Ok(None);
+                };
+                drop(map);
+                dead.shutdown_aux_tasks(true);
+                let _ = self.store.delete_launch(&profile.id);
+                self.release_debug_port(dead.debug_port);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Adopts a browser recorded in `launches` that is still alive but not tracked in memory
+    /// (e.g. a launch requested right after an app restart, before `reconcile_survivors` ran).
+    async fn adopt_recorded_survivor(
+        &self,
+        profile: &Profile,
+        options: LaunchOptions,
+    ) -> Result<Option<LaunchOutcome>, LauncherError> {
+        let Some(launch) = self.store.get_launch(&profile.id)? else {
+            return Ok(None);
+        };
+
+        match verify_launch_owner_blocking(&launch).await {
+            Ok(Some(proc_info)) => {
+                let launch_headless = launch.headless;
+                let view = self
+                    .adopt_survivor(launch, proc_info, Some(profile.clone()))
+                    .await;
+                if !profile.keep_open && launch_headless != options.headless {
+                    return Err(LauncherError::ModeConflict {
+                        profile_id: profile.id.clone(),
+                        running_headless: launch_headless,
+                        requested_headless: options.headless,
+                    });
+                }
+                Ok(Some(LaunchOutcome {
+                    runtime: view,
+                    already_open: true,
+                    owned_by_connection: false,
+                    keep_open: profile.keep_open,
+                }))
+            }
+            Ok(None) => {
+                let _ = self.store.delete_launch(&profile.id);
+                self.release_debug_port(launch.debug_port);
+                Ok(None)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %profile.id,
+                    error = %err,
+                    "OS process scan failed while checking a recorded launch; refusing to start over it"
+                );
+                Err(LauncherError::LaunchFailed(
+                    OWNER_STATE_UNKNOWN_MESSAGE.to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Restores the in-memory handle of an OS-verified live browser from its `launches` record:
+    /// re-binds its relay with the proxy it was launched with on the saved port, restarts
+    /// `window_fit` (windowed) and the external exit watcher.
+    async fn adopt_survivor(
+        &self,
+        launch: LaunchRecord,
+        proc_info: ProcessInfo,
+        profile_opt: Option<Profile>,
+    ) -> ProfileRuntimeView {
+        let bin_path = PathBuf::from(&launch.binary_path);
+        let data_dir = PathBuf::from(&launch.user_data_dir);
+        let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
+
+        // Old records predate the stored proxy: fall back to the profile's current proxy.
+        let active_proxy = launch_active_proxy(&launch.persona_json)
+            .unwrap_or_else(|| profile_opt.as_ref().and_then(|p| p.proxy.clone()));
+
+        let mut relay_restore_failed = false;
+        let relay = match (launch.relay_port, active_proxy) {
+            (None, _) => None,
+            (Some(rp), Some(proxy_spec)) => match ProxyRelayHandle::start(proxy_spec, rp).await {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    tracing::warn!(
+                        profile_id = %launch.profile_id,
+                        relay_port = rp,
+                        error = %err,
+                        "failed to re-bind survivor proxy relay"
+                    );
+                    relay_restore_failed = true;
+                    None
+                }
+            },
+            (Some(rp), None) => {
+                tracing::warn!(
+                    profile_id = %launch.profile_id,
+                    relay_port = rp,
+                    "survivor uses a proxy relay but its proxy is unknown"
+                );
+                relay_restore_failed = true;
+                None
+            }
+        };
+
+        let ws_url = fetch_cdp_version(launch.debug_port, Duration::from_secs(2))
+            .await
+            .map(|v| v.web_socket_debugger_url)
+            .unwrap_or_else(|_| launch.ws_url.clone());
+
+        let updated_launch = LaunchRecord {
+            pid: proc_info.pid,
+            ws_url: ws_url.clone(),
+            ..launch.clone()
+        };
+        let _ = self.store.upsert_launch(&updated_launch);
+
+        let cancel_token = CancellationToken::new();
+
+        let window_fit_task = if !launch.headless {
+            profile_opt.as_ref().map(|prof| {
+                spawn_window_fit_watcher(
+                    launch.debug_port,
+                    prof.fingerprint.avail_width,
+                    prof.fingerprint.avail_height,
+                    cancel_token.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
+        self.reserve_explicit_port(launch.debug_port);
+
+        let current_digest = profile_opt.as_ref().map(current_persona_digest);
+
+        let exit_watcher_task = Some(self.spawn_external_exit_watcher(
+            launch.profile_id.clone(),
+            launch.started_at,
+            launch.debug_port,
+            bin_path.clone(),
+            data_dir.clone(),
+            cancel_token.clone(),
+        ));
+
+        let handle = RunningProfileHandle {
+            profile_id: launch.profile_id.clone(),
+            pid: proc_info.pid,
+            debug_port: launch.debug_port,
+            relay_port: launch.relay_port,
+            ws_url,
+            started_at: launch.started_at,
+            binary_path: bin_path,
+            user_data_dir: data_dir,
+            persona_digest: launch.persona_digest.clone(),
+            headless: launch.headless,
+            keep_open,
+            relay_restore_failed,
+            child: None,
+            relay,
+            cancel_token,
+            window_fit_task,
+            exit_watcher_task,
+        };
+
+        let view = handle.to_view(current_digest.as_deref());
+        {
+            let mut map = self.running.write().await;
+            map.insert(launch.profile_id.clone(), handle);
+        }
+        self.broadcast_status(view.clone());
+        view
+    }
+
+    /// Starts the loopback relay for `profile.proxy` and, when needed, resolves the exit GeoIP.
+    ///
+    /// If the profile's proxy is edited while GeoIP runs, the old relay is closed and the launch
+    /// retries once with the new proxy; nothing learned through the old proxy is saved.
+    async fn start_relay_and_sync_geoip(
+        &self,
+        profile_id: &str,
+        profile: &mut Profile,
+        options: &LaunchOptions,
+    ) -> Result<(Option<ProxyRelayHandle>, Option<String>), LauncherError> {
+        for attempt in 0..2 {
+            let relay = match profile.proxy {
+                Some(ref proxy_spec) => Some(ProxyRelayHandle::start(proxy_spec.clone(), 0).await?),
+                None => None,
+            };
+
+            // Preserve previously resolved exit_ip so instant subsequent launches still pass `--fingerprint-webrtc-ip`.
+            let saved_exit_ip: Option<String> = profile
+                .last_proxy_check
+                .as_ref()
+                .and_then(|c| c.exit_ip.clone())
+                .filter(|ip| !ip.trim().is_empty());
+
+            if !should_auto_sync_geoip(profile, options) {
+                return Ok((relay, saved_exit_ip));
+            }
+            let (Some(launch_proxy), Some(relay_handle)) = (profile.proxy.clone(), relay.as_ref())
+            else {
+                return Ok((relay, saved_exit_ip));
+            };
+
+            let cache_key = proxy_identity_key(&launch_proxy);
+            let local_url = relay_handle.local_proxy_url();
+            let geo_opt = tokio::time::timeout(
+                GEOIP_LAUNCH_TIMEOUT,
+                lookup_exit_geoip(
+                    Some(&local_url),
+                    Some(&cache_key),
+                    Some(&self.geo_cache),
+                    &GeoIpEndpoints::default(),
+                ),
+            )
+            .await
+            .ok()
+            .flatten();
+
+            let Some(geo) = geo_opt else {
+                return Ok((relay, saved_exit_ip));
+            };
+
+            let fresh = self
+                .store
+                .get_profile(profile_id)?
+                .ok_or_else(|| LauncherError::ProfileNotFound(profile_id.to_owned()))?;
+
+            if fresh.proxy.as_ref() != Some(&launch_proxy) {
+                if let Some(r) = relay {
+                    r.close();
+                }
+                if attempt > 0 {
+                    return Err(LauncherError::LaunchFailed(
+                        PROXY_CHANGED_DURING_LAUNCH_MESSAGE.to_owned(),
+                    ));
+                }
+                if fresh.trashed_at > 0 {
+                    return Err(LauncherError::ProfileTrashed(profile_id.to_owned()));
+                }
+                if let Some(ref reason) = fresh.proxy_error {
+                    return Err(LauncherError::ProxyQuarantined {
+                        profile_id: profile_id.to_owned(),
+                        reason: reason.clone(),
+                    });
+                }
+                *profile = fresh;
+                continue;
+            }
+
+            *profile = fresh;
+            let exit_ip = geo.ip.clone();
+            self.apply_launch_geoip(profile_id, profile, geo, options.sync_geoip);
+            return Ok((relay, Some(exit_ip)));
+        }
+
+        Err(LauncherError::LaunchFailed(
+            PROXY_CHANGED_DURING_LAUNCH_MESSAGE.to_owned(),
+        ))
+    }
+
+    /// Applies a launch-time GeoIP result: timezone/locale/geolocation (unless manual) and
+    /// a fresh `last_proxy_check` when it is missing, explicitly requested, or the proxy rotates.
+    fn apply_launch_geoip(
+        &self,
+        profile_id: &str,
+        profile: &mut Profile,
+        mut geo: GeoIpInfo,
+        explicit_sync: bool,
+    ) {
+        let locale_missing = geo
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        if locale_missing {
+            geo.locale = Some(locale::locale_for_country_or_tz(
+                geo.country_code.as_deref(),
+                geo.timezone.as_deref(),
+            ));
+        }
+
+        if !profile.fingerprint.timezone_manual {
+            if let Some(tz) = geo
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut updated_fp = profile.fingerprint.clone();
+                updated_fp.timezone = tz.to_owned();
+                let new_locale =
+                    locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
+                updated_fp.locale = new_locale.clone();
+                updated_fp.languages = locale::languages_for_locale(&new_locale);
+
+                let geo_is_manual = updated_fp
+                    .geolocation
+                    .as_ref()
+                    .is_some_and(|g| g.manual);
+                if !geo_is_manual {
+                    if let (Some(lat), Some(lon)) = (geo.latitude, geo.longitude) {
+                        updated_fp.geolocation = Some(GeolocationConfig {
+                            latitude: lat,
+                            longitude: lon,
+                            accuracy: 100.0,
+                            manual: false,
+                        });
+                    } else if let Some((lat, lon)) = locale::approx_coordinates_for_timezone(tz) {
+                        updated_fp.geolocation = Some(GeolocationConfig {
+                            latitude: lat,
+                            longitude: lon,
+                            accuracy: 100.0,
+                            manual: false,
+                        });
+                    }
+                }
+
+                if let Ok(updated) = self.store.update_profile(
+                    profile_id,
+                    ProfileUpdateInput {
+                        fingerprint: Some(updated_fp),
+                        ..ProfileUpdateInput::default()
+                    },
+                ) {
+                    *profile = updated;
                 }
             }
         }
 
-        if let Some((port, mut dead)) = stale_info {
-            dead.shutdown_aux_tasks(true);
-            let _ = self.store.delete_launch(&profile.id);
-            self.release_debug_port(port);
+        let previous = profile.last_proxy_check.as_ref();
+        let rotating = previous.is_some_and(|c| c.rotating);
+        let incomplete = match previous {
+            None => true,
+            Some(existing) => {
+                let has_ip = existing
+                    .exit_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let has_tz = existing
+                    .geo
+                    .as_ref()
+                    .and_then(|g| g.timezone.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                !has_ip || !has_tz
+            }
+        };
+        if !(explicit_sync || rotating || incomplete) {
+            return;
         }
 
-        Ok(None)
+        let check = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "Автоматически определено при запуске".to_owned(),
+            exit_ip: Some(geo.ip.clone()),
+            direct_ip: previous.and_then(|c| c.direct_ip.clone()),
+            rotating,
+            latency_ms: previous.and_then(|c| c.latency_ms),
+            geo: Some(geo),
+            attempts: Vec::new(),
+            checked_at: Utc::now().timestamp_millis(),
+        };
+        if let Ok(updated) = self.store.save_proxy_check(profile_id, &check) {
+            *profile = updated;
+        }
+    }
+
+    fn view_with_current_profile(
+        &self,
+        profile_id: &str,
+        handle: &RunningProfileHandle,
+    ) -> ProfileRuntimeView {
+        let profile = self.store.get_profile(profile_id).ok().flatten();
+        let current_digest = profile.as_ref().map(current_persona_digest);
+        let mut view = handle.to_view(current_digest.as_deref());
+        if let Some(p) = profile {
+            view.keep_open = p.keep_open;
+        }
+        view
     }
 
     fn allocate_debug_port(&self) -> Result<u16, LauncherError> {
@@ -1518,17 +1823,32 @@ impl Launcher {
     }
 
     fn spawn_post_stop_cache_clear(&self, profile_id: String, user_data_dir: PathBuf) {
+        let generation = self.cache_clear_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = watch::channel(false);
-        if let Ok(mut map) = self.cache_clears.lock() {
-            map.insert(profile_id.clone(), rx);
-        }
+        let previous = self.cache_clears.lock().ok().and_then(|mut map| {
+            map.insert(
+                profile_id.clone(),
+                CacheClearBarrier {
+                    generation,
+                    done: rx,
+                },
+            )
+            .map(|barrier| barrier.done)
+        });
         let clears_ref = self.cache_clears.clone();
-        tokio::task::spawn_blocking(move || {
-            clean_post_stop_caches(&user_data_dir);
-            let _ = tx.send(true);
-            if let Ok(mut map) = clears_ref.lock() {
-                map.remove(&profile_id);
+        tokio::spawn(async move {
+            // Cleanups of the same profile run one after another, never concurrently.
+            if let Some(mut prev) = previous {
+                while !*prev.borrow() {
+                    if prev.changed().await.is_err() {
+                        break;
+                    }
+                }
             }
+            let _ =
+                tokio::task::spawn_blocking(move || clean_post_stop_caches(&user_data_dir)).await;
+            let _ = tx.send(true);
+            finish_cache_clear(&clears_ref, &profile_id, generation);
         });
     }
 
@@ -1541,6 +1861,9 @@ impl Launcher {
             reserved_ports: self.reserved_ports.clone(),
             profile_locks: self.profile_locks.clone(),
             cache_clears: self.cache_clears.clone(),
+            cache_clear_generation: self.cache_clear_generation.clone(),
+            starting_profiles: self.starting_profiles.clone(),
+            shutting_down: self.shutting_down.clone(),
             status_tx: self.status_tx.clone(),
         }
     }
@@ -1569,13 +1892,21 @@ impl Launcher {
 
                 let bin = binary_path.clone();
                 let dir = user_data_dir.clone();
-                let alive = tokio::task::spawn_blocking(move || {
-                    has_live_owner(&bin, debug_port, &dir)
+                let check = tokio::task::spawn_blocking(move || {
+                    check_live_owner(&bin, debug_port, &dir)
                 })
                 .await
-                .unwrap_or(true);
+                .unwrap_or(OwnerCheck::Unknown);
 
-                if !alive {
+                if check == OwnerCheck::Unknown {
+                    tracing::debug!(
+                        profile_id = %profile_id,
+                        debug_port,
+                        "process scan inconclusive; retrying on next tick"
+                    );
+                    continue;
+                }
+                if check == OwnerCheck::Dead {
                     if !cancel.is_cancelled() {
                         tracing::info!(
                             profile_id = %profile_id,
@@ -1698,14 +2029,85 @@ fn host_logical_cores() -> u32 {
         .unwrap_or(8)
 }
 
+fn current_persona_digest(profile: &Profile) -> String {
+    compute_persona_digest(
+        &profile.fingerprint,
+        profile.proxy.as_ref(),
+        profile.webrtc_policy,
+        &profile.extensions,
+    )
+}
+
+/// Serializes the launch persona (fingerprint fields at the top level, as in older records)
+/// plus the proxy the browser was launched with (`null` when launched without a proxy).
+fn launch_persona_json(fingerprint: &impl Serialize, active_proxy: Option<&ProxySpec>) -> String {
+    let mut value = serde_json::to_value(fingerprint)
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+    if let serde_json::Value::Object(ref mut map) = value {
+        map.insert(
+            LAUNCH_ACTIVE_PROXY_KEY.to_owned(),
+            serde_json::to_value(active_proxy).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value.to_string()
+}
+
+/// Reads the launch proxy back: `None` for older records without it, `Some(None)` for a launch
+/// without a proxy.
+fn launch_active_proxy(persona_json: &str) -> Option<Option<ProxySpec>> {
+    let value: serde_json::Value = serde_json::from_str(persona_json).ok()?;
+    let raw = value.as_object()?.get(LAUNCH_ACTIVE_PROXY_KEY)?;
+    serde_json::from_value(raw.clone()).ok()
+}
+
+fn finish_cache_clear(
+    clears: &StdMutex<HashMap<String, CacheClearBarrier>>,
+    profile_id: &str,
+    generation: u64,
+) {
+    if let Ok(mut map) = clears.lock() {
+        if map
+            .get(profile_id)
+            .is_some_and(|barrier| barrier.generation == generation)
+        {
+            map.remove(profile_id);
+        }
+    }
+}
+
+fn classify_owner_check(
+    owner: io::Result<Option<ProcessInfo>>,
+    holders: impl FnOnce() -> io::Result<Vec<ProcessInfo>>,
+) -> OwnerCheck {
+    if let Ok(Some(_)) = owner {
+        return OwnerCheck::Alive;
+    }
+    match holders() {
+        Ok(list) if !list.is_empty() => OwnerCheck::Alive,
+        Ok(_) if owner.is_ok() => OwnerCheck::Dead,
+        _ => OwnerCheck::Unknown,
+    }
+}
+
+fn check_live_owner(binary_path: &Path, debug_port: u16, user_data_dir: &Path) -> OwnerCheck {
+    classify_owner_check(
+        verify_launch_owner(binary_path, debug_port, user_data_dir),
+        || find_profile_dir_holders(user_data_dir),
+    )
+}
+
+/// `true` unless the OS confirms the browser is gone (an inconclusive scan counts as alive).
 fn has_live_owner(binary_path: &Path, debug_port: u16, user_data_dir: &Path) -> bool {
-    if let Ok(Some(_)) = verify_launch_owner(binary_path, debug_port, user_data_dir) {
-        return true;
-    }
-    if let Ok(holders) = find_profile_dir_holders(user_data_dir) {
-        return !holders.is_empty();
-    }
-    false
+    check_live_owner(binary_path, debug_port, user_data_dir) != OwnerCheck::Dead
+}
+
+async fn verify_launch_owner_blocking(launch: &LaunchRecord) -> io::Result<Option<ProcessInfo>> {
+    let bin_path = PathBuf::from(&launch.binary_path);
+    let data_dir = PathBuf::from(&launch.user_data_dir);
+    let debug_port = launch.debug_port;
+    tokio::task::spawn_blocking(move || verify_launch_owner(&bin_path, debug_port, &data_dir))
+        .await
+        .unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
 }
 
 async fn reap_orphan_holders(user_data_dir: &Path) {
@@ -2596,6 +2998,14 @@ mod tests {
         // Explicit sync_geoip = true still forces sync even when already checked.
         assert!(should_auto_sync_geoip(&p_checked, &explicit_opts));
 
+        // Rotating proxy -> re-sync on every launch so WebRTC gets the current exit IP (but never on loopback).
+        let mut p_rotating = p_checked.clone();
+        p_rotating.last_proxy_check.as_mut().unwrap().rotating = true;
+        assert!(should_auto_sync_geoip(&p_rotating, &default_opts));
+        let mut p_rotating_loopback = p_rotating.clone();
+        p_rotating_loopback.proxy.as_mut().unwrap().host = "127.0.0.1".to_owned();
+        assert!(!should_auto_sync_geoip(&p_rotating_loopback, &default_opts));
+
         // 4. timezone_manual = true with known exit_ip (even without geo.timezone) -> false!
         let mut p_manual = p_external.clone();
         p_manual.fingerprint.timezone_manual = true;
@@ -2627,5 +3037,369 @@ mod tests {
                 "loopback host {host} should sync when explicitly requested"
             );
         }
+    }
+    fn create_test_profile(store: &Store, id: &str) -> Profile {
+        store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some(id.to_owned()),
+                    name: format!("Test {id}"),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap()
+    }
+
+    fn fake_running_handle(
+        profile: &Profile,
+        pid: u32,
+        debug_port: u16,
+        user_data_dir: &Path,
+        headless: bool,
+    ) -> RunningProfileHandle {
+        RunningProfileHandle {
+            profile_id: profile.id.clone(),
+            pid,
+            debug_port,
+            relay_port: None,
+            ws_url: String::new(),
+            started_at: 1,
+            binary_path: PathBuf::from(FAKE_BROWSER_BINARY),
+            user_data_dir: user_data_dir.to_path_buf(),
+            persona_digest: current_persona_digest(profile),
+            headless,
+            keep_open: profile.keep_open,
+            relay_restore_failed: false,
+            child: None,
+            relay: None,
+            cancel_token: CancellationToken::new(),
+            window_fit_task: None,
+            exit_watcher_task: None,
+        }
+    }
+
+    const FAKE_BROWSER_BINARY: &str = "/bin/bash";
+
+    /// A long-lived process whose argv matches a Chromium launch triple (binary, port, user-data-dir),
+    /// so `verify_launch_owner` reports it as the live owner.
+    async fn spawn_fake_browser(debug_port: u16, user_data_dir: &Path) -> Child {
+        let child = Command::new(FAKE_BROWSER_BINARY)
+            .arg("-c")
+            .arg("sleep 30; true")
+            .arg(format!("--remote-debugging-port={debug_port}"))
+            .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fake browser");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) =
+                verify_launch_owner(Path::new(FAKE_BROWSER_BINARY), debug_port, user_data_dir)
+            {
+                return child;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("fake browser never became visible to verify_launch_owner");
+    }
+
+    /// Loopback port that accepts TCP connections but never answers, so CDP probes time out.
+    fn silent_cdp_listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[tokio::test]
+    async fn existing_browser_survives_cdp_timeout_when_os_confirms_it_is_alive() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let tmp = TempDirGuard::new("cdp-timeout");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let profile = create_test_profile(&store, "p_cdp_slow01");
+        let launcher = Launcher::new(store, tmp.path().to_path_buf());
+
+        let (_silent, debug_port) = silent_cdp_listener();
+        let user_data_dir = tmp.path().join("profiles").join(&profile.id);
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let mut fake = spawn_fake_browser(debug_port, &user_data_dir).await;
+        let pid = fake.id().unwrap();
+
+        launcher.running.write().await.insert(
+            profile.id.clone(),
+            fake_running_handle(&profile, pid, debug_port, &user_data_dir, false),
+        );
+
+        let outcome = launcher
+            .start_profile(&profile.id, LaunchOptions::default())
+            .await
+            .expect("slow CDP must not turn a live browser into a failed or fresh launch");
+        assert!(outcome.already_open);
+        assert_eq!(outcome.runtime.pid, Some(pid));
+        assert!(launcher.running.read().await.contains_key(&profile.id));
+        assert!(
+            matches!(fake.try_wait(), Ok(None)),
+            "a live browser must never be killed because CDP was slow"
+        );
+        let _ = fake.kill().await;
+    }
+
+    #[tokio::test]
+    async fn start_adopts_recorded_survivor_instead_of_killing_it() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let tmp = TempDirGuard::new("adopt");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let profile = create_test_profile(&store, "p_survivor01");
+        let launcher = Launcher::new(store.clone(), tmp.path().to_path_buf());
+
+        let (_silent, debug_port) = silent_cdp_listener();
+        let user_data_dir = tmp.path().join("profiles").join(&profile.id);
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let mut fake = spawn_fake_browser(debug_port, &user_data_dir).await;
+        let pid = fake.id().unwrap();
+
+        store
+            .upsert_launch(&LaunchRecord {
+                profile_id: profile.id.clone(),
+                pid,
+                debug_port,
+                relay_port: None,
+                ws_url: String::new(),
+                started_at: 1,
+                binary_path: FAKE_BROWSER_BINARY.to_owned(),
+                binary_sha256: String::new(),
+                user_data_dir: user_data_dir.to_string_lossy().into_owned(),
+                persona_digest: current_persona_digest(&profile),
+                persona_json: "{}".to_owned(),
+                headless: true,
+            })
+            .unwrap();
+
+        let outcome = launcher
+            .start_profile(
+                &profile.id,
+                LaunchOptions {
+                    headless: true,
+                    ..LaunchOptions::default()
+                },
+            )
+            .await
+            .expect("survivor must be adopted");
+        assert!(outcome.already_open);
+        assert_eq!(outcome.runtime.pid, Some(pid));
+        assert!(launcher.running.read().await.contains_key(&profile.id));
+        assert!(matches!(fake.try_wait(), Ok(None)), "survivor must stay alive");
+        let _ = fake.kill().await;
+    }
+
+    #[tokio::test]
+    async fn survivor_relay_rebind_failure_is_reported_in_runtime_view() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let tmp = TempDirGuard::new("relay-rebind");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let profile = create_test_profile(&store, "p_relay_lost01");
+        let launcher = Launcher::new(store.clone(), tmp.path().to_path_buf());
+
+        let (_silent, debug_port) = silent_cdp_listener();
+        let (_occupied, relay_port) = silent_cdp_listener();
+        let user_data_dir = tmp.path().join("profiles").join(&profile.id);
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let mut fake = spawn_fake_browser(debug_port, &user_data_dir).await;
+
+        let launch_proxy = ProxySpec {
+            scheme: ProxyScheme::Http,
+            host: "proxy.example.net".to_owned(),
+            port: 8080,
+            username: "u".to_owned(),
+            password: RedactedString::new("p"),
+        };
+        store
+            .upsert_launch(&LaunchRecord {
+                profile_id: profile.id.clone(),
+                pid: fake.id().unwrap(),
+                debug_port,
+                relay_port: Some(relay_port),
+                ws_url: String::new(),
+                started_at: 1,
+                binary_path: FAKE_BROWSER_BINARY.to_owned(),
+                binary_sha256: String::new(),
+                user_data_dir: user_data_dir.to_string_lossy().into_owned(),
+                persona_digest: current_persona_digest(&profile),
+                persona_json: launch_persona_json(&profile.fingerprint, Some(&launch_proxy)),
+                headless: true,
+            })
+            .unwrap();
+
+        let views = launcher.reconcile_survivors().await.unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].needs_restart);
+        assert_eq!(views[0].error.as_deref(), Some(RELAY_RESTORE_FAILED_MESSAGE));
+        let _ = fake.kill().await;
+    }
+
+    #[tokio::test]
+    async fn start_is_busy_before_lock_and_refused_once_shutdown_begins() {
+        let tmp = TempDirGuard::new("shutdown");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let profile = create_test_profile(&store, "p_shutdown01");
+        let launcher = Arc::new(Launcher::new(store, tmp.path().to_path_buf()));
+
+        let held = launcher.get_profile_lock(&profile.id).lock_owned().await;
+        let start_task = {
+            let launcher = launcher.clone();
+            let id = profile.id.clone();
+            tokio::spawn(async move { launcher.start_profile(&id, LaunchOptions::default()).await })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !launcher.is_profile_busy(&profile.id).await {
+            assert!(Instant::now() < deadline, "start must mark the profile busy at once");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stop_task = {
+            let launcher = launcher.clone();
+            tokio::spawn(async move { launcher.stop_all_graceful().await })
+        };
+        while !launcher.shutting_down.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "shutdown flag must be set");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(held);
+
+        match start_task.await.unwrap() {
+            Err(LauncherError::LaunchFailed(msg)) => assert_eq!(msg, SHUTTING_DOWN_MESSAGE),
+            other => panic!("expected shutdown refusal, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(10), stop_task)
+            .await
+            .expect("stop_all_graceful must finish")
+            .unwrap();
+        assert!(!launcher.is_profile_busy(&profile.id).await);
+    }
+
+    #[tokio::test]
+    async fn runtime_view_reflects_keep_open_toggled_while_running() {
+        let tmp = TempDirGuard::new("keep-open-view");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let profile = create_test_profile(&store, "p_keep_view01");
+        let launcher = Launcher::new(store.clone(), tmp.path().to_path_buf());
+        launcher.running.write().await.insert(
+            profile.id.clone(),
+            fake_running_handle(&profile, 4242, 9400, tmp.path(), false),
+        );
+        assert!(!launcher.runtime_view(&profile.id).await.unwrap().keep_open);
+
+        store
+            .update_profile(
+                &profile.id,
+                ProfileUpdateInput {
+                    keep_open: Some(true),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(launcher.runtime_view(&profile.id).await.unwrap().keep_open);
+        assert!(launcher.runtime_views().await[0].keep_open);
+    }
+
+    #[test]
+    fn owner_check_treats_failed_process_scan_as_unknown_not_dead() {
+        let proc_info = ProcessInfo {
+            pid: 4242,
+            exe_path: PathBuf::from("/opt/chromium"),
+            argv: Vec::new(),
+        };
+        let scan_failed = || io::Error::other("scan failed");
+
+        assert_eq!(
+            classify_owner_check(Ok(Some(proc_info.clone())), || Ok(Vec::new())),
+            OwnerCheck::Alive
+        );
+        assert_eq!(
+            classify_owner_check(Ok(None), || Ok(vec![proc_info.clone()])),
+            OwnerCheck::Alive
+        );
+        assert_eq!(classify_owner_check(Ok(None), || Ok(Vec::new())), OwnerCheck::Dead);
+        assert_eq!(
+            classify_owner_check(Err(scan_failed()), || Ok(Vec::new())),
+            OwnerCheck::Unknown
+        );
+        assert_eq!(
+            classify_owner_check(Ok(None), || Err(scan_failed())),
+            OwnerCheck::Unknown
+        );
+        assert_eq!(
+            classify_owner_check(Err(scan_failed()), || Err(scan_failed())),
+            OwnerCheck::Unknown
+        );
+    }
+
+    #[test]
+    fn launch_persona_json_records_active_proxy_and_reads_legacy_records() {
+        let fp = crate::fingerprint::generate_fingerprint(
+            "p_persona01",
+            PlatformOs::MacOs,
+            136,
+            8,
+            None,
+            None,
+        );
+        let legacy = serde_json::to_string(&fp).unwrap();
+        assert_eq!(launch_active_proxy(&legacy), None);
+        assert_eq!(launch_active_proxy("{}"), None);
+        assert_eq!(launch_active_proxy("not json"), None);
+
+        let proxy = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "proxy.example.net".to_owned(),
+            port: 1080,
+            username: "user".to_owned(),
+            password: RedactedString::new("pw-123"),
+        };
+        let recorded = launch_persona_json(&fp, Some(&proxy));
+        let restored = launch_active_proxy(&recorded).unwrap().unwrap();
+        assert_eq!(restored, proxy);
+        assert_eq!(restored.password.expose(), "pw-123");
+        assert_eq!(launch_active_proxy(&launch_persona_json(&fp, None)), Some(None));
+
+        // Fingerprint fields stay at the top level, exactly as in older records.
+        let legacy_value: Value = serde_json::from_str(&legacy).unwrap();
+        let recorded_value: Value = serde_json::from_str(&recorded).unwrap();
+        for (key, val) in legacy_value.as_object().unwrap() {
+            assert_eq!(recorded_value.get(key), Some(val), "field {key}");
+        }
+    }
+
+    #[test]
+    fn finishing_an_older_cache_clear_keeps_the_newer_barrier() {
+        let clears = StdMutex::new(HashMap::new());
+        let (_tx, rx) = watch::channel(false);
+        clears.lock().unwrap().insert(
+            "p_clear01".to_owned(),
+            CacheClearBarrier {
+                generation: 2,
+                done: rx,
+            },
+        );
+
+        finish_cache_clear(&clears, "p_clear01", 1);
+        assert_eq!(
+            clears.lock().unwrap().get("p_clear01").map(|b| b.generation),
+            Some(2)
+        );
+
+        finish_cache_clear(&clears, "p_clear01", 2);
+        assert!(clears.lock().unwrap().get("p_clear01").is_none());
     }
 }

@@ -312,6 +312,15 @@ async fn activate_macos_process(pid: u32) {
     }
 }
 
+/// Consecutive `Target.getTargets` failures tolerated by the window_fit watcher (a busy browser
+/// may miss a 2 s deadline) before it gives up.
+const WINDOW_FIT_MAX_CONSECUTIVE_ERRORS: u32 = 5;
+
+/// The watcher stops when the WebSocket is gone or after too many failures in a row.
+fn window_fit_should_stop(err: &CdpError, consecutive_errors: u32) -> bool {
+    matches!(err, CdpError::WebSocket(_)) || consecutive_errors >= WINDOW_FIT_MAX_CONSECUTIVE_ERRORS
+}
+
 /// Spawns a stealth browser-level CDP watcher (never attaches to pages!) that checks window bounds
 /// every 2 seconds and shrinks the window if it exceeds `max_width x max_height`.
 ///
@@ -353,6 +362,7 @@ pub fn spawn_window_fit_watcher(
         let mut last_oversized: Option<(u32, u32)> = None;
         let mut stable_ticks: u32 = 0;
         let mut give_up_size: Option<(u32, u32)> = None;
+        let mut consecutive_errors: u32 = 0;
 
         loop {
             tokio::select! {
@@ -364,8 +374,18 @@ pub fn spawn_window_fit_watcher(
                 .send_command("Target.getTargets", json!({}), None, CMD_TIMEOUT)
                 .await
             {
-                Ok(v) => v,
-                Err(_) => break,
+                Ok(v) => {
+                    consecutive_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    if window_fit_should_stop(&err, consecutive_errors) {
+                        tracing::debug!(debug_port, error = %err, "window_fit stopped");
+                        break;
+                    }
+                    continue;
+                }
             };
 
             let Some(target_id) = pick_page_target_id(&targets) else {
@@ -1279,5 +1299,16 @@ mod tests {
             })),
             Some("page-42".to_owned())
         );
+    }
+
+    #[test]
+    fn window_fit_survives_transient_timeouts_but_stops_on_closed_socket() {
+        let timeout = CdpError::Timeout("Target.getTargets".to_owned());
+        for n in 1..WINDOW_FIT_MAX_CONSECUTIVE_ERRORS {
+            assert!(!window_fit_should_stop(&timeout, n), "timeout #{n} must be retried");
+        }
+        assert!(window_fit_should_stop(&timeout, WINDOW_FIT_MAX_CONSECUTIVE_ERRORS));
+        let closed = CdpError::WebSocket("CDP WebSocket closed".to_owned());
+        assert!(window_fit_should_stop(&closed, 1));
     }
 }

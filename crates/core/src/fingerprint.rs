@@ -442,23 +442,35 @@ pub fn regenerate_fingerprint_with_seed(
 }
 
 /// Computes a deterministic SHA-256 hex digest over the active profile persona
-/// (fingerprint + proxy + WebRTC policy) to power the `needs_restart` indicator.
+/// (fingerprint + proxy + WebRTC policy + enabled extensions) to power the `needs_restart` indicator.
+/// Extension IDs are trimmed, de-duplicated and sorted, so their order never matters.
 pub fn compute_persona_digest(
     fp: &FingerprintConfig,
     proxy: Option<&ProxySpec>,
     webrtc: WebRtcPolicy,
+    extensions: &[String],
 ) -> String {
     #[derive(Serialize)]
     struct PersonaDigestInput<'a> {
         fingerprint: &'a FingerprintConfig,
         proxy: Option<&'a ProxySpec>,
         webrtc: WebRtcPolicy,
+        extensions: Vec<&'a str>,
     }
+
+    let mut normalized_extensions: Vec<&str> = extensions
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    normalized_extensions.sort_unstable();
+    normalized_extensions.dedup();
 
     let payload = serde_json::to_vec(&PersonaDigestInput {
         fingerprint: fp,
         proxy,
         webrtc,
+        extensions: normalized_extensions,
     })
     .unwrap_or_default();
 
@@ -553,6 +565,10 @@ pub fn evaluate_attestation(
 /// Generates a valid MV3 Chromium extension in `ext_dir` providing WebRTC privacy enforcement
 /// (`background.js`) and, on unpatched runtimes when `fp.stealth_extension_enabled` is true,
 /// deterministic MAIN-world fingerprint overrides (`inject.js`).
+///
+/// On unpatched runtimes the real `navigator.userAgent` and `Sec-CH-UA-*` headers always report
+/// the host OS, so `inject.js` never touches OS or GPU identity (`navigator.platform`,
+/// `navigator.userAgentData`, WebGL vendor/renderer): spoofing them would contradict the headers.
 pub fn generate_stealth_extension(
     ext_dir: &Path,
     fp: &FingerprintConfig,
@@ -644,11 +660,6 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {{
 #[serde(rename_all = "camelCase")]
 struct StealthInjectConfig<'a> {
     seed: u32,
-    platform: &'static str,
-    architecture: &'static str,
-    ua_ch_platform: &'a str,
-    ua_ch_platform_version: &'a str,
-    ua_ch_brands: &'a [UaChBrand],
     hardware_concurrency: u32,
     device_memory: u32,
     language: &'a str,
@@ -659,8 +670,6 @@ struct StealthInjectConfig<'a> {
     avail_height: u32,
     color_depth: u32,
     device_pixel_ratio: f64,
-    webgl_vendor: &'a str,
-    webgl_renderer: &'a str,
     canvas_noise: bool,
     audio_noise: bool,
     webgl_noise: bool,
@@ -668,19 +677,8 @@ struct StealthInjectConfig<'a> {
 }
 
 fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
-    let (nav_platform, architecture) = match fp.platform_os {
-        PlatformOs::MacOs => ("MacIntel", "arm"),
-        PlatformOs::Windows => ("Win32", "x86"),
-        PlatformOs::Linux => ("Linux x86_64", "x86"),
-    };
-
     let cfg = StealthInjectConfig {
         seed: fp.seed,
-        platform: nav_platform,
-        architecture,
-        ua_ch_platform: &fp.ua_ch_platform,
-        ua_ch_platform_version: &fp.ua_ch_platform_version,
-        ua_ch_brands: &fp.ua_ch_brands,
         hardware_concurrency: fp.hardware_concurrency,
         device_memory: fp.device_memory,
         language: &fp.locale,
@@ -691,8 +689,6 @@ fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
         avail_height: fp.avail_height,
         color_depth: fp.color_depth,
         device_pixel_ratio: fp.device_pixel_ratio,
-        webgl_vendor: &fp.webgl_vendor,
-        webgl_renderer: &fp.webgl_renderer,
         canvas_noise: fp.canvas_noise,
         audio_noise: fp.audio_noise,
         webgl_noise: fp.webgl_noise,
@@ -766,48 +762,8 @@ fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
   defineGetter(navProto, 'deviceMemory', CFG.deviceMemory);
   defineGetter(navProto, 'language', CFG.language);
   defineGetter(navProto, 'languages', Object.freeze([...CFG.languages]));
-  defineGetter(navProto, 'platform', CFG.platform);
 
-  // 2. User-Agent Client Hints (navigator.userAgentData)
-  try {{
-    const brands = Object.freeze(CFG.uaChBrands.map((b) => Object.freeze({{ brand: b.brand, version: b.version }})));
-    const fullVersionList = Object.freeze(
-      CFG.uaChBrands.map((b) => Object.freeze({{
-        brand: b.brand,
-        version: b.version.includes('.') ? b.version : `${{b.version}}.0.0.0`,
-      }}))
-    );
-    const chromeBrand = CFG.uaChBrands.find((b) => b.brand === 'Chromium' || b.brand === 'Google Chrome');
-    const uaFullVersion = chromeBrand ? `${{chromeBrand.version}}.0.0.0` : '136.0.0.0';
-
-    const uaData = {{
-      brands,
-      mobile: false,
-      platform: CFG.uaChPlatform,
-      getHighEntropyValues: maskAsNative(async function getHighEntropyValues(hints) {{
-        const out = {{
-          brands,
-          mobile: false,
-          platform: CFG.uaChPlatform,
-        }};
-        if (Array.isArray(hints)) {{
-          for (const h of hints) {{
-            if (h === 'architecture') out.architecture = CFG.architecture;
-            else if (h === 'bitness') out.bitness = '64';
-            else if (h === 'model') out.model = '';
-            else if (h === 'platformVersion') out.platformVersion = CFG.uaChPlatformVersion;
-            else if (h === 'fullVersionList') out.fullVersionList = fullVersionList;
-            else if (h === 'uaFullVersion') out.uaFullVersion = uaFullVersion;
-          }}
-        }}
-        return out;
-      }}, 'getHighEntropyValues'),
-      toJSON: maskAsNative(function toJSON() {{
-        return {{ brands, mobile: false, platform: CFG.uaChPlatform }};
-      }}, 'toJSON'),
-    }};
-    defineGetter(navProto, 'userAgentData', uaData);
-  }} catch (_) {{}}
+  // 2. navigator.platform and navigator.userAgentData stay native (they must match the real UA).
 
   // 3. Screen & Device Pixel Ratio
   const screenProto = typeof Screen !== 'undefined' ? Screen.prototype : (typeof screen !== 'undefined' ? Object.getPrototypeOf(screen) : null);
@@ -923,16 +879,26 @@ fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
     }}
   }}
 
-  // 6. WebGL vendor / renderer spoofing
+  // 6. Deterministic WebGL readPixels noise (vendor/renderer stay native to match the real GPU/OS)
   if (CFG.webglNoise) {{
     function patchWebGL(Ctor) {{
-      if (typeof Ctor === 'undefined' || !Ctor.prototype || !Ctor.prototype.getParameter) return;
-      const origGetParameter = Ctor.prototype.getParameter;
-      Ctor.prototype.getParameter = maskAsNative(function getParameter(pname) {{
-        if (pname === 37445) return CFG.webglVendor;
-        if (pname === 37446) return CFG.webglRenderer;
-        return origGetParameter.apply(this, arguments);
-      }}, 'getParameter');
+      if (typeof Ctor === 'undefined' || !Ctor.prototype || !Ctor.prototype.readPixels) return;
+      const origReadPixels = Ctor.prototype.readPixels;
+      Ctor.prototype.readPixels = maskAsNative(function readPixels(x, y, width, height, format, type, pixels) {{
+        const result = origReadPixels.apply(this, arguments);
+        try {{
+          if (pixels && pixels.BYTES_PER_ELEMENT === 1 && pixels.length >= 4) {{
+            const rng = mulberry32((CFG.seed ^ 0x3c6ef372 ^ ((width | 0) << 16) ^ (height | 0)) >>> 0);
+            const touches = Math.min(16, Math.max(4, Math.floor(pixels.length / 256)));
+            for (let i = 0; i < touches; i++) {{
+              const idx = Math.floor(rng() * pixels.length);
+              const nextVal = pixels[idx] + (rng() < 0.5 ? -1 : 1);
+              pixels[idx] = nextVal < 0 ? 1 : (nextVal > 255 ? 254 : nextVal);
+            }}
+          }}
+        }} catch (_) {{}}
+        return result;
+      }}, 'readPixels');
     }}
     patchWebGL(typeof WebGLRenderingContext !== 'undefined' ? WebGLRenderingContext : undefined);
     patchWebGL(typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext : undefined);
@@ -1201,18 +1167,27 @@ mod tests {
             ..proxy_a.clone()
         };
 
-        let d1 = compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp);
+        let no_ext: [String; 0] = [];
+        let d1 = compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp, &no_ext);
         let d1_repeat =
-            compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp);
-        let d2 = compute_persona_digest(&fp, Some(&proxy_b), WebRtcPolicy::DisableNonProxiedUdp);
-        let d3 = compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::Disabled);
-        let d4 = compute_persona_digest(&fp, None, WebRtcPolicy::DisableNonProxiedUdp);
+            compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp, &no_ext);
+        let d2 = compute_persona_digest(&fp, Some(&proxy_b), WebRtcPolicy::DisableNonProxiedUdp, &no_ext);
+        let d3 = compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::Disabled, &no_ext);
+        let d4 = compute_persona_digest(&fp, None, WebRtcPolicy::DisableNonProxiedUdp, &no_ext);
+
+        let ext_ab = ["ext_a".to_owned(), "ext_b".to_owned()];
+        let ext_ba_dup = [" ext_b ".to_owned(), "ext_a".to_owned(), "ext_a".to_owned()];
+        let d5 = compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp, &ext_ab);
+        let d5_reordered =
+            compute_persona_digest(&fp, Some(&proxy_a), WebRtcPolicy::DisableNonProxiedUdp, &ext_ba_dup);
 
         assert_eq!(d1.len(), 64);
         assert_eq!(d1, d1_repeat);
         assert_ne!(d1, d2);
         assert_ne!(d1, d3);
         assert_ne!(d1, d4);
+        assert_ne!(d1, d5, "enabling extensions must change the persona digest");
+        assert_eq!(d5, d5_reordered, "extension order and duplicates must not matter");
         assert!(!d1.contains("secret-a"));
     }
 
@@ -1344,8 +1319,14 @@ mod tests {
         assert!(inject.contains("getFloatFrequencyData"));
         assert!(inject.contains("toDataURL"));
         assert!(inject.contains("getImageData"));
-        assert!(inject.contains("37445"));
-        assert!(inject.contains("37446"));
+        assert!(inject.contains("readPixels"));
+        assert!(inject.contains("hardwareConcurrency"));
+        assert!(inject.contains("deviceMemory"));
+        // OS and GPU identity must stay native on unpatched runtimes (must match the real UA/headers).
+        assert!(!inject.contains("37445"), "WebGL vendor must not be spoofed");
+        assert!(!inject.contains("37446"), "WebGL renderer must not be spoofed");
+        assert!(!inject.contains("'platform'"), "navigator.platform must not be spoofed");
+        assert!(!inject.contains("'userAgentData'"), "userAgentData must not be spoofed");
         assert!(inject.contains("getCurrentPosition"));
         assert!(inject.contains("watchPosition"));
 
