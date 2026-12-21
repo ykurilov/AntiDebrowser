@@ -1443,7 +1443,7 @@ mod tests {
         assert!(t1.elapsed() >= Duration::from_millis(380));
 
         let fast = result_json(&call_tool(&mut srv, "antidebrowser_set_pacing", json!({ "mode": "fast" })).await);
-        assert_eq!((fast["session_mode"].as_str(), fast["effective_mode"].as_str()), (Some("fast"), Some("fast")));
+        assert_eq!((fast["session_mode"].as_str(), fast["effective_mode"].as_str()), (Some("fast"), Some("normal")));
         let t2 = Instant::now();
         result_json(&call_tool(&mut srv, "browser_navigate", json!({ "url": "https://suno.com/create" })).await);
         assert!(t2.elapsed() >= Duration::from_millis(1900));

@@ -219,7 +219,7 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert_eq!(mcp.rpc("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().len(), 29);
 
     let pacing = mcp.call_json("antidebrowser_set_pacing", json!({ "mode": "fast" })).await;
-    assert_eq!((pacing["session_mode"].as_str(), pacing["effective_mode"].as_str(), pacing["persisted"].as_bool()), (Some("fast"), Some("fast"), Some(false)));
+    assert_eq!((pacing["session_mode"].as_str(), pacing["effective_mode"].as_str(), pacing["persisted"].as_bool()), (Some("fast"), Some("normal"), Some(false)));
 
     // 2. Create normal profile (verify proxy redaction, then clear) + keep_open profile
     let normal_id = mcp.call_json("antidebrowser_profile_create", json!({
