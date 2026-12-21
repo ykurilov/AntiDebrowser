@@ -68,6 +68,7 @@ export function App() {
   const bootstrappedRef = useRef(false);
   const lastSyncRef = useRef(0);
   const extensionQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const settingsQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const notify = useCallback((kind: T.ToastMessage["kind"], title: string, description?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -225,15 +226,38 @@ export function App() {
     : activeSection === "trash" ? "cookies сохранены до очистки"
     : undefined;
 
-  const handleSaveSettings = useCallback(async (next: T.AppSettings): Promise<boolean> => {
+  const handleSaveSettings = useCallback(async (
+    patch: Partial<T.AppSettings> | ((latest: T.AppSettings) => T.AppSettings),
+  ): Promise<boolean> => {
+    const applyPatch = (base: T.AppSettings): T.AppSettings =>
+      typeof patch === "function" ? patch(base) : { ...base, ...patch };
     const prev = settings;
-    setSettings(next);
-    try { setSettings(await api.saveSettings(next)); return true; }
-    catch (err) { setSettings(prev); notify("error", "Не удалось сохранить настройки", formatError(err)); return false; }
+    setSettings((cur) => applyPatch(cur));
+    const task = settingsQueueRef.current.then(async () => {
+      const latest = await api.getSettings();
+      const merged = applyPatch(latest);
+      const saved = await api.saveSettings(merged);
+      setSettings(saved);
+      return true;
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    try {
+      return await task;
+    } catch (err) {
+      setSettings(prev);
+      notify("error", "Не удалось сохранить настройки", formatError(err));
+      return false;
+    }
   }, [notify, settings]);
 
   const handleSetDefaultAgentProfile = useCallback(async (id: string | null) => {
-    setSettings(await api.saveSettings({ ...(await api.getSettings()), default_agent_profile_id: id }));
+    const task = settingsQueueRef.current.then(async () => {
+      const latest = await api.getSettings();
+      const saved = await api.saveSettings({ ...latest, default_agent_profile_id: id });
+      setSettings(saved);
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    await task;
   }, []);
 
   const handleCreateProfile = useCallback(async (input: T.ProfileCreateInput): Promise<T.Profile> => {
@@ -297,33 +321,59 @@ export function App() {
     notify("success", "Профиль клонирован", `${cloned.name} (${mode === "with_session_data" ? "с cookies и сессией" : "новый отпечаток"})`);
   }, [notify]);
 
-  const handleToggleProfileExtension = useCallback(async (profile: T.Profile, extensionId: string, enabled: boolean) => {
+  const enqueueProfileExtensionUpdate = useCallback(async (
+    profileId: string,
+    fallbackProfile: T.Profile,
+    extensionId: string,
+    enabled: boolean,
+  ): Promise<T.Profile | null> => {
     const queue = extensionQueueRef.current;
-    const task = (queue.get(profile.id) ?? Promise.resolve()).then(async () => {
-      const cur = profilesRef.current.find((p) => p.id === profile.id) ?? profile;
-      await runAction("Ошибка сохранения профиля", async () => {
-        const updated = await api.updateProfile(profile.id, { extensions: toggleExt(cur.extensions, extensionId, enabled) });
-        profilesRef.current = profilesRef.current.map((p) => (p.id === profile.id ? updated : p));
-        setProfiles((prev) => prev.map((p) => (p.id === profile.id ? updated : p)));
-      });
+    let updatedProfile: T.Profile | null = null;
+    const prev = queue.get(profileId) ?? Promise.resolve();
+    const task = prev.then(async () => {
+      const cur = profilesRef.current.find((p) => p.id === profileId) ?? fallbackProfile;
+      const nextExtensions = toggleExt(cur.extensions, extensionId, enabled);
+      if (
+        nextExtensions.length === cur.extensions.length &&
+        nextExtensions.every((id, idx) => id === cur.extensions[idx])
+      ) {
+        return;
+      }
+      const updated = await api.updateProfile(profileId, { extensions: nextExtensions });
+      profilesRef.current = profilesRef.current.map((p) => (p.id === profileId ? updated : p));
+      setProfiles((list) => list.map((p) => (p.id === profileId ? updated : p)));
+      updatedProfile = updated;
     });
-    queue.set(profile.id, task.catch(() => {}));
-    await task;
-  }, [runAction]);
+    const tail = task.catch(() => {});
+    queue.set(profileId, tail);
+    try {
+      await task;
+      return updatedProfile;
+    } finally {
+      if (queue.get(profileId) === tail) queue.delete(profileId);
+    }
+  }, []);
+
+  const handleToggleProfileExtension = useCallback(async (profile: T.Profile, extensionId: string, enabled: boolean) => {
+    await runAction("Ошибка сохранения профиля", async () => {
+      await enqueueProfileExtensionUpdate(profile.id, profile, extensionId, enabled);
+    });
+  }, [enqueueProfileExtensionUpdate, runAction]);
 
   const handleBatchSetExtensionForProfiles = useCallback(async (extensionId: string, targets: T.Profile[], enabled: boolean) => {
-    const updatedMap = new Map<string, T.Profile>();
+    let updatedCount = 0;
     let failed = 0;
     for (const p of targets) {
       try {
-        const u = await api.updateProfile(p.id, { extensions: toggleExt(p.extensions, extensionId, enabled) });
-        updatedMap.set(u.id, u);
-      } catch { failed += 1; }
+        const u = await enqueueProfileExtensionUpdate(p.id, p, extensionId, enabled);
+        if (u) updatedCount += 1;
+      } catch {
+        failed += 1;
+      }
     }
-    if (updatedMap.size > 0) setProfiles((prev) => prev.map((p) => updatedMap.get(p.id) ?? p));
-    if (failed > 0) notify("warning", "Часть профилей не обновлена", `Обновлено: ${updatedMap.size}, ошибок: ${failed}`);
-    else if (updatedMap.size > 0) notify("success", enabled ? "Расширение подключено ко всем профилям" : "Расширение отключено у всех профилей", `Обновлено профилей: ${updatedMap.size}`);
-  }, [notify]);
+    if (failed > 0) notify("warning", "Часть профилей не обновлена", `Обновлено: ${updatedCount}, ошибок: ${failed}`);
+    else if (updatedCount > 0) notify("success", enabled ? "Расширение подключено ко всем профилям" : "Расширение отключено у всех профилей", `Обновлено профилей: ${updatedCount}`);
+  }, [enqueueProfileExtensionUpdate, notify]);
 
   const hasActiveFilters = Boolean(searchQuery.trim() || selectedGroup || selectedTag || activeSection !== "all");
 

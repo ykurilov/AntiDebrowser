@@ -197,8 +197,8 @@ mod tests {
     use antidebrowser_core::models::{
         AppSettings, CloneMode, CredentialCreateInput, CredentialUpdateInput, FingerprintVerdict,
         LaunchRecord, ObservedFingerprint, PacingConfig, PlatformOs, Profile, ProfileCreateInput,
-        ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyScheme, RedactedString,
-        ThemePreference, WebRtcPolicy,
+        ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult,
+        ProxyScheme, ProxySpec, ProxyStatus, RedactedString, ThemePreference, WebRtcPolicy,
     };
     use antidebrowser_core::store::ProfileListFilter;
     use serde_json::{json, Value};
@@ -412,5 +412,89 @@ mod tests {
         assert_eq!((updated.label.as_str(), updated.notes.as_str()), ("Suno Studio", "Updated note"));
         assert_eq!(state.store.get_credential_secret(&created.id).unwrap().unwrap().password.expose(), "super-secret-pw");
         assert!(state.store.delete_credential(&created.id).unwrap() && !state.store.delete_credential(&created.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_extension_rejects_when_referencing_profile_is_busy() {
+        let tmp = TempDataDir::new("ext-busy-guard");
+        let state = tmp.open_state();
+
+        let src_ext = tmp.0.join("busy_ext");
+        std::fs::create_dir_all(&src_ext).unwrap();
+        std::fs::write(src_ext.join("manifest.json"), br#"{"manifest_version": 3, "name": "Busy Guard", "version": "1.0.0"}"#).unwrap();
+        let rec = commands::install_extension_impl(&state, &src_ext.to_string_lossy()).await.unwrap();
+        let profile = mk_profile(&state, ProfileCreateInput {
+            name: "Starting Profile".into(),
+            extensions: vec![rec.id.clone()],
+            ..Default::default()
+        });
+
+        // Simulate a launch record in DB while runtime_views() is empty (early startup / un-reconciled survivor)
+        state.store.upsert_launch(&LaunchRecord {
+            profile_id: profile.id.clone(), pid: 88888, debug_port: 9455, relay_port: None,
+            ws_url: "ws://127.0.0.1:9455/devtools/browser/test".into(), started_at: 1_700_000_000_000,
+            binary_path: "/usr/bin/true".into(), binary_sha256: "deadbeef".into(),
+            user_data_dir: state.profiles_root().join(&profile.id).to_string_lossy().into_owned(),
+            persona_digest: "abc".into(), persona_json: "{}".into(), headless: false,
+        }).unwrap();
+
+        let err = commands::delete_extension_impl(&state, &rec.id).await.unwrap_err();
+        assert!(err.into_string().contains("профил"));
+        assert_eq!(state.store.list_extensions().unwrap().len(), 1);
+        assert!(PathBuf::from(&rec.load_dir).is_dir());
+
+        // Once the profile is no longer busy, deletion succeeds
+        state.store.delete_launch(&profile.id).unwrap();
+        commands::delete_extension_impl(&state, &rec.id).await.unwrap();
+        assert!(state.store.list_extensions().unwrap().is_empty());
+        assert!(!PathBuf::from(&rec.load_dir).exists());
+    }
+
+    #[test]
+    fn persist_proxy_check_skips_stale_proxy_and_clears_quarantine() {
+        let tmp = TempDataDir::new("proxy-check-race");
+        let state = tmp.open_state();
+
+        let proxy_a = ProxySpec {
+            scheme: ProxyScheme::Socks5, host: "198.51.100.1".into(), port: 1080,
+            username: "u1".into(), password: RedactedString::new("p1"),
+        };
+        let proxy_b = ProxySpec {
+            scheme: ProxyScheme::Socks5, host: "198.51.100.2".into(), port: 1080,
+            username: "u2".into(), password: RedactedString::new("p2"),
+        };
+        let working = ProxyCheckResult {
+            status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
+            exit_ip: Some("203.0.113.10".into()), direct_ip: Some("192.0.2.1".into()),
+            rotating: false, latency_ms: Some(42), geo: None, attempts: vec![], checked_at: 1_700_000_000_000,
+        };
+
+        let profile = mk_profile(&state, ProfileCreateInput {
+            name: "Proxy Race".into(), proxy: Some(proxy_a.clone()), ..Default::default()
+        });
+        state.store.update_profile(&profile.id, ProfileUpdateInput {
+            proxy_error: Some("Old quarantine".into()), ..Default::default()
+        }).unwrap();
+
+        // Stale proxy B check must NOT overwrite profile currently configured with proxy A
+        assert!(!commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_b, &working).unwrap());
+        let p = state.store.get_profile(&profile.id).unwrap().unwrap();
+        assert!(p.last_proxy_check.is_none());
+        assert_eq!(p.proxy_error.as_deref(), Some("Old quarantine"));
+
+        // Matching proxy A check saves result AND clears stale quarantine
+        assert!(commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap());
+        let p = state.store.get_profile(&profile.id).unwrap().unwrap();
+        assert_eq!(p.last_proxy_check.as_ref().and_then(|r| r.exit_ip.as_deref()), Some("203.0.113.10"));
+        assert!(p.proxy_error.is_none());
+
+        // User switches profile to proxy B; late check for proxy A must be ignored
+        state.store.update_profile(&profile.id, ProfileUpdateInput {
+            proxy: Some(proxy_b.clone()), ..Default::default()
+        }).unwrap();
+        assert!(!commands::persist_proxy_check_if_unchanged(&state, &profile.id, &proxy_a, &working).unwrap());
+        let p = state.store.get_profile(&profile.id).unwrap().unwrap();
+        assert!(p.last_proxy_check.is_none());
+        assert_eq!(p.proxy, Some(proxy_b));
     }
 }

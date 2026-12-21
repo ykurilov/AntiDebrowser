@@ -14,7 +14,7 @@ interface SettingsModalProps {
   runtimes: T.RuntimeInfo[];
   downloadProgress: T.RuntimeDownloadProgress | null;
   onClose: () => void;
-  onSaveSettings: (next: T.AppSettings) => Promise<boolean>;
+  onSaveSettings: (patch: Partial<T.AppSettings> | ((latest: T.AppSettings) => T.AppSettings)) => Promise<boolean>;
   onRefreshRuntimes: () => Promise<void>;
   onNotify: (kind: T.ToastMessage["kind"], title: string, description?: string) => void;
 }
@@ -103,7 +103,7 @@ export function SettingsModal({
     try {
       const installed = kind === "patched" ? await api.downloadPatchedChromiumRuntime() : await api.downloadCftRuntime();
       await onRefreshRuntimes();
-      await onSaveSettings({ ...(await api.getSettings()), active_runtime_id: installed.id });
+      await onSaveSettings({ active_runtime_id: installed.id });
       onNotify("success", kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен", `${installed.name} (${installed.version})`);
     } catch (err) {
       onNotify("error", kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium", formatError(err));
@@ -115,11 +115,11 @@ export function SettingsModal({
   const handlePickCustomBinary = async () => {
     const picked = await api.pickFile({ title: "Выберите бинарник Chromium или .app" });
     if (!picked) return;
-    const latest = await api.getSettings();
-    await onSaveSettings({ ...latest, custom_chromium_path: picked });
+    const previousCustomPath = (await api.getSettings()).custom_chromium_path;
+    await onSaveSettings({ custom_chromium_path: picked });
     await onRefreshRuntimes();
     if (!(await api.listRuntimes()).some((r) => r.id === "custom")) {
-      await onSaveSettings(latest);
+      await onSaveSettings({ custom_chromium_path: previousCustomPath });
       await onRefreshRuntimes();
       return onNotify("error", "Кастомный Chromium не подключён", "Выбранный путь не похож на исполняемый файл или .app Chromium");
     }
@@ -150,18 +150,33 @@ export function SettingsModal({
     }
   };
 
-  const pacing: T.PacingConfig = settings.pacing ?? { default_mode: "normal", domain_rules: [{ domain: "suno.com", mode: "careful" }] };
+  const defaultPacing: T.PacingConfig = { default_mode: "normal", domain_rules: [{ domain: "suno.com", mode: "careful" }] };
+  const pacing: T.PacingConfig = settings.pacing ?? defaultPacing;
   const activePacingMeta = PACING_MODES.find((c) => c.id === pacing.default_mode) ?? PACING_MODES[1]!;
 
-  const savePacing = async (next: T.PacingConfig) => {
+  const updatePacing = async (updater: (current: T.PacingConfig) => T.PacingConfig) => {
     setSavingPacing(true);
-    try { return await onSaveSettings({ ...settings, pacing: next }); } finally { setSavingPacing(false); }
+    try {
+      return await onSaveSettings((latest) => ({
+        ...latest,
+        pacing: updater(latest.pacing ?? defaultPacing),
+      }));
+    } finally {
+      setSavingPacing(false);
+    }
   };
 
   const handleAddDomainRule = async () => {
     const trimmed = newRuleDomain.trim();
     if (!trimmed) return onNotify("warning", "Укажите домен сайта", "Например: instagram.com или suno.com");
-    if (await savePacing({ ...pacing, domain_rules: [...pacing.domain_rules, { domain: trimmed, mode: newRuleMode }] })) setNewRuleDomain("");
+    const ok = await updatePacing((cur) => {
+      const exists = cur.domain_rules.some((r) => r.domain.toLowerCase() === trimmed.toLowerCase());
+      const domain_rules = exists
+        ? cur.domain_rules.map((r) => (r.domain.toLowerCase() === trimmed.toLowerCase() ? { ...r, mode: newRuleMode } : r))
+        : [...cur.domain_rules, { domain: trimmed, mode: newRuleMode }];
+      return { ...cur, domain_rules };
+    });
+    if (ok) setNewRuleDomain("");
   };
 
   const progressPct = downloadProgress?.total_bytes
@@ -244,7 +259,7 @@ export function SettingsModal({
                     key={rt.id}
                     type="button"
                     data-active={active ? "true" : "false"}
-                    onClick={() => void onSaveSettings({ ...settings, active_runtime_id: rt.id })}
+                    onClick={() => void onSaveSettings({ active_runtime_id: rt.id })}
                     className="lg-option-card w-full text-left rounded-[12px] p-3.5 space-y-2 hig-transition cursor-pointer"
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -263,7 +278,6 @@ export function SettingsModal({
                     <div className="flex items-center flex-wrap gap-1.5 text-[10.5px]">
                       {rt.capabilities.supports_load_extension && <span className="px-2 py-0.5 rounded-md font-medium bg-[var(--bg-card)] text-[var(--text-secondary)]">--load-extension</span>}
                       {rt.capabilities.supports_native_fingerprint_flags && <span className="px-2 py-0.5 rounded-md font-semibold bg-[var(--success-soft)] text-[var(--success-text)]">C++ Fingerprint</span>}
-                      {rt.capabilities.supports_native_webrtc_ip && <span className="px-2 py-0.5 rounded-md font-semibold bg-[var(--success-soft)] text-[var(--success-text)]">Native WebRTC IP</span>}
                       {rt.managed && <span className="px-2 py-0.5 rounded-md bg-[var(--bg-card)] text-[var(--text-tertiary)]">Управляемый</span>}
                     </div>
                   </button>
@@ -348,7 +362,7 @@ export function SettingsModal({
                       type="button"
                       disabled={savingPacing}
                       data-active={pacing.default_mode === ch.id ? "true" : "false"}
-                      onClick={() => ch.id !== pacing.default_mode && void savePacing({ ...pacing, default_mode: ch.id })}
+                      onClick={() => ch.id !== pacing.default_mode && void updatePacing((cur) => ({ ...cur, default_mode: ch.id }))}
                       className="lg-segmented-item h-full inline-flex items-center justify-center px-2 text-[12px] whitespace-nowrap"
                     >
                       {ch.label}
@@ -377,7 +391,10 @@ export function SettingsModal({
                             aria-label={`Темп для ${rule.domain}`}
                             disabled={savingPacing}
                             value={rule.mode}
-                            onChange={(e) => void savePacing({ ...pacing, domain_rules: pacing.domain_rules.map((r) => (r.domain === rule.domain ? { ...r, mode: e.target.value as T.PacingMode } : r)) })}
+                            onChange={(e) => {
+                              const mode = e.target.value as T.PacingMode;
+                              void updatePacing((cur) => ({ ...cur, domain_rules: cur.domain_rules.map((r) => (r.domain === rule.domain ? { ...r, mode } : r)) }));
+                            }}
                             className="hig-input rounded-full px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
                           >
                             <option value="careful">Осторожный</option>
@@ -387,7 +404,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             disabled={savingPacing}
-                            onClick={() => void savePacing({ ...pacing, domain_rules: pacing.domain_rules.filter((r) => r.domain !== rule.domain) })}
+                            onClick={() => void updatePacing((cur) => ({ ...cur, domain_rules: cur.domain_rules.filter((r) => r.domain !== rule.domain) }))}
                             aria-label={`Удалить правило для ${rule.domain}`}
                             title="Удалить правило"
                             className="lg-btn-icon lg-btn-icon-danger"
@@ -502,7 +519,7 @@ export function SettingsModal({
                 <button
                   key={id}
                   type="button"
-                  onClick={() => void onSaveSettings({ ...settings, theme: id })}
+                  onClick={() => void onSaveSettings({ theme: id })}
                   data-active={settings.theme === id ? "true" : "false"}
                   className="lg-segmented-item h-full inline-flex items-center justify-center gap-1.5 text-[12.5px]"
                 >
@@ -517,7 +534,7 @@ export function SettingsModal({
               label="Автозапуск постоянных профилей (Keep Open)"
               hint="При открытии AntiDebrowser автоматически поднимать профили с включённым Keep Open."
               checked={settings.auto_start_keep_open}
-              onChange={(v) => void onSaveSettings({ ...settings, auto_start_keep_open: v })}
+              onChange={(v) => void onSaveSettings({ auto_start_keep_open: v })}
             />
           </div>
 
@@ -525,7 +542,7 @@ export function SettingsModal({
             <label className="text-[12px] font-semibold text-[var(--text-secondary)]">Политика WebRTC по умолчанию для новых профилей</label>
             <select
               value={settings.default_webrtc_policy}
-              onChange={(e) => void onSaveSettings({ ...settings, default_webrtc_policy: e.target.value as T.WebRtcPolicy })}
+              onChange={(e) => void onSaveSettings({ default_webrtc_policy: e.target.value as T.WebRtcPolicy })}
               className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px]"
             >
               <option value="disable_non_proxied_udp">{webrtcFullLabel("disable_non_proxied_udp")}</option>

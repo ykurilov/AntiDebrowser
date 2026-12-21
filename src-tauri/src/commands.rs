@@ -12,8 +12,8 @@ use antidebrowser_core::locale;
 use antidebrowser_core::models::{
     AppSettings, CloneMode, CredentialCreateInput, CredentialSummary, CredentialUpdateInput,
     ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord, ObservedFingerprint,
-    PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState, ProfileRuntimeView,
-    ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
+    PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView, ProfileUpdateInput,
+    ProxyCheckResult, ProxyScheme, ProxySpec, ProxyStatus, RuntimeInfo,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
@@ -275,11 +275,13 @@ pub(crate) async fn install_extension_from_webstore_impl(
     Ok(record)
 }
 
+#[cfg(test)]
 pub(crate) fn ensure_extension_not_in_use(
     profiles: &[Profile],
     runtime_views: &[ProfileRuntimeView],
     extension_id: &str,
 ) -> Result<(), CommandError> {
+    use antidebrowser_core::models::ProfileLifecycleState;
     let in_use = runtime_views.iter().any(|v| {
         matches!(v.state, ProfileLifecycleState::Running | ProfileLifecycleState::Starting | ProfileLifecycleState::Stopping)
             && profiles.iter().any(|p| p.id == v.profile_id && p.extensions.iter().any(|id| id == extension_id))
@@ -291,8 +293,43 @@ pub(crate) fn ensure_extension_not_in_use(
 }
 
 pub(crate) async fn delete_extension_impl(state: &AppState, id: &str) -> Result<(), CommandError> {
-    let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
-    ensure_extension_not_in_use(&profiles, &state.launcher.runtime_views().await, id)?;
+    let mut locked_ids: Vec<String> = Vec::new();
+    let mut guards = Vec::new();
+
+    loop {
+        let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
+        let mut referencing: Vec<String> = profiles
+            .into_iter()
+            .filter(|p| p.extensions.iter().any(|ext_id| ext_id == id))
+            .map(|p| p.id)
+            .collect();
+        referencing.sort();
+        referencing.dedup();
+
+        if referencing.iter().all(|pid| locked_ids.binary_search(pid).is_ok()) {
+            for pid in &referencing {
+                if state.launcher.is_profile_busy(pid).await {
+                    return Err(CommandError::msg(
+                        "Сначала остановите запущенные или запускающиеся профили с этим расширением",
+                    ));
+                }
+            }
+            break;
+        }
+
+        guards.clear();
+        for pid in &referencing {
+            if locked_ids.binary_search(pid).is_err() {
+                locked_ids.push(pid.clone());
+            }
+        }
+        locked_ids.sort();
+        locked_ids.dedup();
+        for pid in &locked_ids {
+            guards.push(state.launcher.get_profile_lock(pid).lock_owned().await);
+        }
+    }
+
     let existing = state.store.list_extensions()?.into_iter().find(|e| e.id == id);
     state.store.delete_extension(id)?;
     if let Some(ext) = existing {
@@ -302,7 +339,48 @@ pub(crate) async fn delete_extension_impl(state: &AppState, id: &str) -> Result<
             let _ = std::fs::remove_dir_all(&load_dir);
         }
     }
+    drop(guards);
     Ok(())
+}
+
+fn proxy_specs_match(a: &ProxySpec, b: &ProxySpec) -> bool {
+    a.scheme == b.scheme
+        && a.host.eq_ignore_ascii_case(&b.host)
+        && a.port == b.port
+        && a.username == b.username
+        && a.password == b.password
+}
+
+pub(crate) fn persist_proxy_check_if_unchanged(
+    state: &AppState,
+    profile_id: &str,
+    checked_proxy: &ProxySpec,
+    result: &ProxyCheckResult,
+) -> Result<bool, CommandError> {
+    let Some(current) = state.store.get_profile(profile_id)? else {
+        return Ok(false);
+    };
+    if current.trashed_at > 0 {
+        return Ok(false);
+    }
+    let Some(ref current_proxy) = current.proxy else {
+        return Ok(false);
+    };
+    if !proxy_specs_match(current_proxy, checked_proxy) {
+        return Ok(false);
+    }
+    let patch = ProfileUpdateInput {
+        last_proxy_check: Some(result.clone()),
+        proxy_error: if result.status == ProxyStatus::Failed {
+            Some(result.diagnostic_message.clone())
+        } else {
+            None
+        },
+        clear_proxy_error: result.status != ProxyStatus::Failed,
+        ..Default::default()
+    };
+    state.store.update_profile(profile_id, patch)?;
+    Ok(true)
 }
 
 pub(crate) fn save_settings_impl(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, CommandError> {
@@ -454,7 +532,7 @@ pub async fn check_proxy_spec(state: State<'_, AppState>, proxy: ProxySpec, prof
         );
     }
     if let Some(pid) = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        state.store.save_proxy_check(pid, &result)?;
+        let _ = persist_proxy_check_if_unchanged(&state, pid, &proxy, &result)?;
     }
     Ok(result)
 }

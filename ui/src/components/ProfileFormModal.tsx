@@ -129,12 +129,55 @@ export function ProfileFormModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pendingDefaultRetry, setPendingDefaultRetry] = useState(false);
+  const [confirmOpenExtensions, setConfirmOpenExtensions] = useState(false);
   const parseSeqRef = useRef(0);
   const checkSeqRef = useRef(0);
   const parsedKeyRef = useRef<string | null>(editingProfile?.proxy ? proxyInputKey(initialProxyRaw.current, editingProfile.proxy.scheme) : null);
   const checkedKeyRef = useRef<string | null>(null);
   const fpSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const createdProfileIdRef = useRef<string | null>(null);
+  const instanceKey = editingProfile?.id ?? "create-new";
+  const instanceKeyRef = useRef(instanceKey);
+  instanceKeyRef.current = instanceKey;
+
+  interface EditBaseline {
+    profileId: string;
+    name: string;
+    group_name: string;
+    tags: string[];
+    notes: string;
+    proxy: T.ProxySpec | null;
+    fingerprint: T.FingerprintConfig;
+    webrtc_policy: T.WebRtcPolicy;
+    keep_open: boolean;
+    block_agent_access: boolean;
+    close_cleanup: T.CloseCleanupPolicy;
+    extensions: string[];
+    wasDefaultAgent: boolean;
+  }
+
+  const makeBaseline = (p: T.Profile): EditBaseline => ({
+    profileId: p.id,
+    name: p.name.trim(),
+    group_name: p.group_name,
+    tags: [...p.tags],
+    notes: p.notes.trim(),
+    proxy: p.proxy ? { ...p.proxy } : null,
+    fingerprint: structuredClone(p.fingerprint),
+    webrtc_policy: p.webrtc_policy,
+    keep_open: p.keep_open,
+    block_agent_access: p.block_agent_access,
+    close_cleanup: { ...DEFAULT_CLEANUP, ...p.close_cleanup },
+    extensions: [...p.extensions],
+    wasDefaultAgent: defaultAgentProfileId === p.id && !p.block_agent_access,
+  });
+
+  const editBaselineRef = useRef<EditBaseline | null>(editingProfile ? makeBaseline(editingProfile) : null);
+  if (editingProfile && editBaselineRef.current?.profileId !== editingProfile.id) {
+    editBaselineRef.current = makeBaseline(editingProfile);
+  }
 
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
@@ -195,9 +238,10 @@ export function ProfileFormModal({
       return;
     }
     const key = proxyInputKey(trimmed, defaultScheme);
-    if (editingProfile?.proxy && trimmed === initialProxyRaw.current && defaultScheme === editingProfile.proxy.scheme) {
+    const baselineProxy = editBaselineRef.current?.proxy ?? null;
+    if (baselineProxy && trimmed === initialProxyRaw.current && defaultScheme === baselineProxy.scheme) {
       parseSeqRef.current += 1; parsedKeyRef.current = key;
-      setParsedProxy(editingProfile.proxy); setProxyParseErr(null);
+      setParsedProxy(baselineProxy); setProxyParseErr(null);
       return;
     }
     const seq = ++parseSeqRef.current;
@@ -256,6 +300,13 @@ export function ProfileFormModal({
       const res = await api.checkProxySpec(spec, isSaved ? (editingProfile?.id ?? null) : null);
       if (seq !== checkSeqRef.current || !mountedRef.current) return;
       checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
+      if (isSaved && editingProfile) {
+        onProfileReplaced?.({
+          ...editingProfile,
+          last_proxy_check: res,
+          proxy_error: res.status === "failed" ? res.diagnostic_message : null,
+        });
+      }
     } catch (err) {
       if (seq === checkSeqRef.current && mountedRef.current) setProxyParseErr(formatError(err));
     } finally {
@@ -322,6 +373,7 @@ export function ProfileFormModal({
         onNotify?.("success", "Доступ сохранён", c.label);
       }
       setCredForm(EMPTY_CRED);
+      setSubmitError(null);
     } catch (err) {
       if (mountedRef.current) setCredForm((f) => ({ ...f, saving: false, error: formatError(err) }));
     }
@@ -343,11 +395,62 @@ export function ProfileFormModal({
     }
   };
 
+  const hasUnsavedCredDraft = (() => {
+    if (!credForm.open) return false;
+    if (!credForm.editingId) {
+      return Boolean(
+        credForm.label.trim() ||
+        credForm.origin.trim() ||
+        credForm.username.trim() ||
+        credForm.password.length > 0 ||
+        credForm.notes.trim(),
+      );
+    }
+    const orig = credentials.find((c) => c.id === credForm.editingId);
+    if (!orig) return true;
+    return (
+      credForm.password.length > 0 ||
+      credForm.label !== orig.label ||
+      credForm.origin !== orig.origin_pattern ||
+      credForm.username !== orig.username ||
+      credForm.notes !== orig.notes
+    );
+  })();
+
+  const isBusy = submitting || credForm.saving;
+
+  useEffect(() => {
+    if (!isBusy) return;
+    const blockEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("keydown", blockEscape, true);
+    return () => window.removeEventListener("keydown", blockEscape, true);
+  }, [isBusy]);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (loadingFp) return;
+    if (submitting || loadingFp) return;
+    if (credForm.saving) {
+      setSubmitError("Дождитесь завершения сохранения доступа на вкладке «Пароли»");
+      setActiveTab("credentials");
+      return;
+    }
+    if (hasUnsavedCredDraft) {
+      setSubmitError("На вкладке «Пароли» есть несохранённый доступ. Сначала сохраните или отмените его в форме доступа.");
+      setActiveTab("credentials");
+      return;
+    }
     const cleanName = name.trim();
     if (!cleanName) { setSubmitError("Укажите название профиля"); setActiveTab("general"); return; }
+
+    const submitInstanceKey = instanceKeyRef.current;
+    const isSameInstance = () => mountedRef.current && instanceKeyRef.current === submitInstanceKey;
+
+    setConfirmOpenExtensions(false);
     setSubmitting(true); setSubmitError(null);
     try {
       const proxyToSave = await resolveProxy();
@@ -358,46 +461,100 @@ export function ProfileFormModal({
       const finalTags = pendingTag && !tags.includes(pendingTag) ? [...tags, pendingTag] : tags;
 
       if (editingProfile && onUpdate) {
-        const patch: T.ProfileUpdateInput = {
-          name: cleanName, group_name: groupName, tags: finalTags, notes: notes.trim(),
-          webrtc_policy: webrtcPolicy, keep_open: keepOpen, block_agent_access: blockAgentAccess,
-          close_cleanup: closeCleanup, extensions: selectedExts,
-        };
+        const base = editBaselineRef.current ?? makeBaseline(editingProfile);
+        const patch: T.ProfileUpdateInput = {};
+        if (cleanName !== base.name) patch.name = cleanName;
+        if (groupName !== base.group_name) patch.group_name = groupName;
+        if (!arraysEqual(finalTags, base.tags)) patch.tags = finalTags;
+        if (notes.trim() !== base.notes) patch.notes = notes.trim();
+        if (webrtcPolicy !== base.webrtc_policy) patch.webrtc_policy = webrtcPolicy;
+        if (keepOpen !== base.keep_open) patch.keep_open = keepOpen;
+        if (blockAgentAccess !== base.block_agent_access) patch.block_agent_access = blockAgentAccess;
+        if (JSON.stringify(closeCleanup) !== JSON.stringify(base.close_cleanup)) patch.close_cleanup = closeCleanup;
+        if (!arraysEqual(selectedExts, base.extensions)) patch.extensions = selectedExts;
+
         let proxyChanged = false;
         if (!proxyToSave) {
-          if (editingProfile.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
+          if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
         } else {
-          proxyChanged = !proxiesEqual(proxyToSave, editingProfile.proxy);
+          proxyChanged = !proxiesEqual(proxyToSave, base.proxy);
           if (proxyChanged || checkedResult) {
             patch.proxy = proxyToSave;
             if (checkedResult) Object.assign(patch, proxyCheckPersistence(checkedResult));
             else patch.clear_proxy_error = true;
           }
         }
-        const fpChanged = Boolean(fingerprint && JSON.stringify(fingerprint) !== JSON.stringify(editingProfile.fingerprint));
+        const fpChanged = Boolean(fingerprint && JSON.stringify(fingerprint) !== JSON.stringify(base.fingerprint));
         if (fpChanged && fingerprint) patch.fingerprint = fingerprint;
-        const personaChanged = proxyChanged || fpChanged || webrtcPolicy !== editingProfile.webrtc_policy || !arraysEqual(selectedExts, editingProfile.extensions);
 
-        await onUpdate(editingProfile.id, patch, { personaChanged, checkedProxyResult: checkedResult ?? undefined });
+        const hasPatchFields = Object.keys(patch).length > 0;
         const wantDefault = isDefaultAgent && !blockAgentAccess;
-        const wasDefault = defaultAgentProfileId === editingProfile.id;
-        if (wantDefault && !wasDefault) await onSetDefaultAgentProfile?.(editingProfile.id);
-        else if (!wantDefault && wasDefault && !blockAgentAccess) await onSetDefaultAgentProfile?.(null);
-        onClose();
+        const defaultChanged = wantDefault !== base.wasDefaultAgent;
+
+        if (!hasPatchFields && !defaultChanged) {
+          if (isSameInstance()) onClose();
+          return;
+        }
+
+        const personaChanged = proxyChanged || fpChanged || patch.webrtc_policy !== undefined || patch.extensions !== undefined;
+        if (hasPatchFields) {
+          await onUpdate(editingProfile.id, patch, { personaChanged, checkedProxyResult: checkedResult ?? undefined });
+          if (isSameInstance()) {
+            editBaselineRef.current = {
+              ...base,
+              name: cleanName,
+              group_name: groupName,
+              tags: [...finalTags],
+              notes: notes.trim(),
+              proxy: proxyToSave ? { ...proxyToSave } : null,
+              fingerprint: fingerprint ? structuredClone(fingerprint) : base.fingerprint,
+              webrtc_policy: webrtcPolicy,
+              keep_open: keepOpen,
+              block_agent_access: blockAgentAccess,
+              close_cleanup: { ...closeCleanup },
+              extensions: [...selectedExts],
+            };
+          }
+        }
+        if (wantDefault && !base.wasDefaultAgent) await onSetDefaultAgentProfile?.(editingProfile.id);
+        else if (!wantDefault && base.wasDefaultAgent && !blockAgentAccess) await onSetDefaultAgentProfile?.(null);
+        if (isSameInstance()) onClose();
       } else if (onCreate) {
-        const created = await onCreate({
-          name: cleanName, group_name: groupName, tags: finalTags, notes: notes.trim(),
-          proxy: proxyToSave, last_proxy_check: checkedResult, platform_os: platformOs, fingerprint,
-          webrtc_policy: webrtcPolicy, keep_open: keepOpen, block_agent_access: blockAgentAccess,
-          close_cleanup: closeCleanup, extensions: selectedExts,
-        });
-        if (created && isDefaultAgent && !blockAgentAccess) await onSetDefaultAgentProfile?.(created.id);
-        onClose();
+        let createdId = createdProfileIdRef.current;
+        if (!createdId) {
+          const created = await onCreate({
+            name: cleanName, group_name: groupName, tags: finalTags, notes: notes.trim(),
+            proxy: proxyToSave, last_proxy_check: checkedResult, platform_os: platformOs, fingerprint,
+            webrtc_policy: webrtcPolicy, keep_open: keepOpen, block_agent_access: blockAgentAccess,
+            close_cleanup: closeCleanup, extensions: selectedExts,
+          });
+          if (!created) {
+            if (isSameInstance()) onClose();
+            return;
+          }
+          createdId = created.id;
+          createdProfileIdRef.current = createdId;
+        }
+        if (isDefaultAgent && !blockAgentAccess) {
+          try {
+            await onSetDefaultAgentProfile?.(createdId);
+          } catch (err) {
+            if (isSameInstance()) {
+              setPendingDefaultRetry(true);
+              setSubmitError(`Профиль создан, но не удалось назначить его профилем по умолчанию: ${formatError(err)}`);
+            }
+            return;
+          }
+        }
+        if (isSameInstance()) {
+          setPendingDefaultRetry(false);
+          onClose();
+        }
       }
     } catch (err) {
-      setSubmitError(formatError(err));
+      if (isSameInstance()) setSubmitError(formatError(err));
     } finally {
-      setSubmitting(false);
+      if (isSameInstance()) setSubmitting(false);
     }
   };
 
@@ -445,7 +602,24 @@ export function ProfileFormModal({
   });
   const initSnapRef = useRef<string | null>(null);
   if (initSnapRef.current === null) initSnapRef.current = formSnapshot;
-  const isDirty = formSnapshot !== initSnapRef.current;
+  const isDirty = formSnapshot !== initSnapRef.current || hasUnsavedCredDraft || credForm.saving;
+
+  useEffect(() => {
+    if (!isDirty && confirmOpenExtensions) setConfirmOpenExtensions(false);
+  }, [isDirty, confirmOpenExtensions]);
+
+  const handleSafeClose = () => {
+    if (!isBusy) onClose();
+  };
+
+  const handleOpenExtensionsClick = () => {
+    if (isBusy || !onOpenExtensionsWorkspace) return;
+    if (isDirty) {
+      setConfirmOpenExtensions(true);
+      return;
+    }
+    onOpenExtensionsWorkspace();
+  };
 
   const statusColor = isRunning ? "var(--success-text)" : runtimeState === "error" ? "var(--danger-text)" : "var(--text-secondary)";
   const statusDot = isRunning ? "var(--success)" : runtimeState === "error" ? "var(--danger)" : "var(--text-tertiary)";
@@ -470,8 +644,9 @@ export function ProfileFormModal({
       closeLabel="Закрыть окно"
       sheetClassName="h-[min(640px,84vh)] max-h-[84vh]"
       bodyClassName="px-5 py-4 space-y-4"
-      onClose={onClose}
-      onBackdropClick={() => !isDirty && onClose()}
+      onClose={handleSafeClose}
+      closeDisabled={isBusy}
+      onBackdropClick={() => !isBusy && !isDirty && onClose()}
       onSubmit={(e) => void handleSubmit(e)}
       headerExtra={
         <div className="lg-segmented grid grid-cols-5 gap-0.5 h-[32px]" role="tablist" aria-label="Разделы настроек профиля">
@@ -499,10 +674,10 @@ export function ProfileFormModal({
       }
       footer={
         <>
-          <button type="button" onClick={onClose} className="lg-btn lg-btn-md">Отмена</button>
+          <button type="button" onClick={handleSafeClose} disabled={isBusy} className="lg-btn lg-btn-md">Отмена</button>
           <button type="submit" disabled={submitting || loadingFp} className="lg-btn-primary lg-btn-md">
             {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isEdit ? <Check className="w-3.5 h-3.5 stroke-[2.4]" /> : <Plus className="w-3.5 h-3.5 stroke-[2.4]" />}
-            {isEdit ? "Сохранить" : "Создать профиль"}
+            {isEdit ? "Сохранить" : pendingDefaultRetry ? "Повторить" : "Создать профиль"}
           </button>
         </>
       }
@@ -607,11 +782,26 @@ export function ProfileFormModal({
                 {extensions.length > 0 && <span className="text-[11px] font-medium tabular-nums text-[var(--text-tertiary)]">({selectedExts.length} из {extensions.length})</span>}
               </div>
               {onOpenExtensionsWorkspace && (
-                <button type="button" onClick={onOpenExtensionsWorkspace} className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer shrink-0">
+                <button type="button" disabled={isBusy} onClick={handleOpenExtensionsClick} className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer shrink-0 disabled:opacity-50">
                   <Plus className="w-3 h-3" />Установить расширение…
                 </button>
               )}
             </div>
+            {confirmOpenExtensions && onOpenExtensionsWorkspace && (
+              <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                <div className="space-y-2">
+                  <p>В форме есть несохранённые изменения. Если перейти к установке расширений сейчас, они пропадут.</p>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => { setConfirmOpenExtensions(false); onOpenExtensionsWorkspace(); }} className="lg-btn-danger">
+                      Перейти без сохранения
+                    </button>
+                    <button type="button" onClick={() => setConfirmOpenExtensions(false)} className="lg-btn">
+                      Остаться
+                    </button>
+                  </div>
+                </div>
+              </Callout>
+            )}
             {extensions.length === 0 ? (
               <div className="lg-section-group px-3.5 py-3 text-[12px] text-[var(--text-tertiary)]">
                 Установленных расширений нет. Нажмите «Установить расширение…», чтобы добавить из Chrome Web Store или файла.
@@ -851,7 +1041,7 @@ export function ProfileFormModal({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{credForm.editingId ? "Редактировать доступ" : "Новый доступ"}</span>
-                <button type="button" onClick={() => setCredForm(EMPTY_CRED)} aria-label="Закрыть форму доступа" className="lg-btn-icon"><X className="w-3 h-3" /></button>
+                <button type="button" onClick={() => { setCredForm(EMPTY_CRED); setSubmitError(null); }} disabled={credForm.saving} aria-label="Закрыть форму доступа" className="lg-btn-icon"><X className="w-3 h-3" /></button>
               </div>
               {credForm.error && <Callout tone="danger" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px] font-medium">{credForm.error}</Callout>}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -904,7 +1094,7 @@ export function ProfileFormModal({
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-0.5">
-                <button type="button" onClick={() => setCredForm(EMPTY_CRED)} disabled={credForm.saving} className="lg-btn">Отмена</button>
+                <button type="button" onClick={() => { setCredForm(EMPTY_CRED); setSubmitError(null); }} disabled={credForm.saving} className="lg-btn">Отмена</button>
                 <button type="button" onClick={() => void handleSaveCredential()} disabled={credForm.saving} className="lg-btn-primary">
                   {credForm.saving ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3 stroke-[2.4]" />}
                   {credForm.editingId ? "Сохранить доступ" : "Добавить"}
