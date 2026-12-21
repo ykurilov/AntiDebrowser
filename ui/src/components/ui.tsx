@@ -16,6 +16,7 @@ interface ModalShellProps {
   banner?: ReactNode;
   footer?: ReactNode;
   onClose: () => void;
+  closeDisabled?: boolean;
   onBackdropClick?: () => void;
   onSubmit?: (e: FormEvent) => void;
   children: ReactNode;
@@ -24,7 +25,7 @@ interface ModalShellProps {
 export function ModalShell({
   title, subtitle, closeLabel = "Закрыть", maxWidthClass = "max-w-[640px]",
   sheetClassName = "", bodyClassName = "p-5 space-y-4", headerExtra, banner, footer,
-  onClose, onBackdropClick, onSubmit, children,
+  onClose, closeDisabled = false, onBackdropClick, onSubmit, children,
 }: ModalShellProps) {
   const inner = (
     <>
@@ -34,7 +35,7 @@ export function ModalShell({
             <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">{title}</h2>
             {typeof subtitle === "string" ? <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 truncate">{subtitle}</p> : subtitle}
           </div>
-          <button type="button" onClick={onClose} aria-label={closeLabel} className="lg-btn-icon shrink-0">
+          <button type="button" onClick={onClose} disabled={closeDisabled} aria-label={closeLabel} className="lg-btn-icon shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
