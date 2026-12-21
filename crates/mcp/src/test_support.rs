@@ -176,6 +176,14 @@ pub struct FakeCdpOptions {
     pub hang_wait_checks: bool,
     pub stay_complete_during_nav: bool,
     pub shadow_only_file_input: bool,
+    pub dialog_on_navigate: bool,
+    pub never_fire_load_event: bool,
+    pub dom_content_only: bool,
+    pub iframe_stopped_loading_first: bool,
+    pub wait_returns_false: bool,
+    pub spa_history_back: bool,
+    pub one_shot_console_replay: bool,
+    pub radio_fill_returns_unchecked: bool,
 }
 
 struct FakePageState {
@@ -185,6 +193,11 @@ struct FakePageState {
     next_target_num: usize,
     closed_targets: Vec<String>,
     dead_targets: std::collections::HashMap<String, String>,
+    dialog_open: bool,
+    history: Vec<(i64, String)>,
+    history_index: usize,
+    console_discarded: bool,
+    console_replayed_once: bool,
 }
 
 pub struct FakeCdp {
@@ -212,6 +225,11 @@ impl FakeCdp {
             targets: vec![("T1".into(), "Fake".into(), "https://fake.test/".into())],
             next_target_num: 2, closed_targets: Vec::new(),
             dead_targets: std::collections::HashMap::new(),
+            dialog_open: false,
+            history: vec![(1, "https://fake.test/".into())],
+            history_index: 0,
+            console_discarded: false,
+            console_replayed_once: false,
         }));
 
         let (m, cmds, c, d, p, ev_tx) = (methods.clone(), commands.clone(), connections.clone(), drop_all.clone(), page.clone(), event_tx.clone());
@@ -241,6 +259,11 @@ impl FakeCdp {
         if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == target_id) {
             e.2 = url.to_owned();
         }
+    }
+    pub fn set_history(&self, entries: Vec<(i64, String)>, current_index: usize) {
+        let mut st = self.page.lock().unwrap();
+        st.history = entries;
+        st.history_index = current_index;
     }
 }
 
@@ -335,6 +358,16 @@ fn fake_cdp_replies(
             vec![ok(json!({ "node": { "nodeId": nid, "nodeName": "INPUT", "attributes": ["type", "file"] } }))]
         }
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
+        "Page.getFrameTree" => vec![ok(json!({ "frameTree": { "frame": { "id": "F1" } } }))],
+        "Page.getNavigationHistory" => {
+            let st = page.lock().unwrap();
+            let entries: Vec<Value> = st.history.iter().map(|(id, url)| json!({ "id": id, "url": url })).collect();
+            vec![ok(json!({ "currentIndex": st.history_index, "entries": entries }))]
+        }
+        "Page.handleJavaScriptDialog" => {
+            page.lock().unwrap().dialog_open = false;
+            vec![ok(json!({}))]
+        }
         "Page.enable" => {
             let mut out = Vec::new();
             if options.stale_load_event_on_page_enable {
@@ -343,13 +376,73 @@ fn fake_cdp_replies(
             out.push(ok(json!({})));
             out
         }
-        "Runtime.enable" => vec![
-            json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": { "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }] } }),
-            ok(json!({})),
-        ],
+        "Runtime.discardConsoleEntries" => {
+            page.lock().unwrap().console_discarded = true;
+            vec![ok(json!({}))]
+        }
+        "Runtime.enable" => {
+            let mut st = page.lock().unwrap();
+            let should_replay = !st.console_discarded && !(options.one_shot_console_replay && st.console_replayed_once);
+            if should_replay {
+                st.console_replayed_once = true;
+                vec![
+                    json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": { "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }] } }),
+                    ok(json!({})),
+                ]
+            } else {
+                vec![ok(json!({}))]
+            }
+        }
+        "Page.navigateToHistoryEntry" => {
+            let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
+            let entry_id = cmd.pointer("/params/entryId").and_then(Value::as_i64).unwrap_or(0);
+            let target_url = {
+                let mut st = page.lock().unwrap();
+                let found = st.history.iter().enumerate().find(|(_, (id, _))| *id == entry_id).map(|(i, (_, u))| (i, u.clone()));
+                if let Some((idx, ref url)) = found {
+                    st.history_index = idx;
+                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = url.clone(); }
+                }
+                if !options.spa_history_back && !options.stay_complete_during_nav {
+                    st.loaded = false;
+                }
+                found.map(|(_, u)| u).unwrap_or_default()
+            };
+            let (page_bg, out_bg, delay) = (page.clone(), out_tx.clone(), options.navigation_delay_ms);
+            if options.dialog_on_navigate {
+                page.lock().unwrap().dialog_open = true;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({
+                        "method": "Page.javascriptDialogOpening", "sessionId": sid_owned,
+                        "params": { "url": target_url, "message": "Leave page?", "type": "beforeunload", "defaultPrompt": "", "hasBrowserHandler": true }
+                    }));
+                });
+            } else if options.spa_history_back {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "SPA Back".into(); }
+                    let _ = out_bg.send(json!({
+                        "method": "Page.navigatedWithinDocument", "sessionId": sid_owned,
+                        "params": { "frameId": "F1", "url": target_url }
+                    }));
+                });
+            } else if !options.never_fire_load_event {
+                tokio::spawn(async move {
+                    if options.iframe_stopped_loading_first {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "IFRAME_99" } }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "Back".into(); }
+                    let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "F1" } }));
+                });
+            }
+            vec![ok(json!({}))]
+        }
         "Page.navigate" => {
             let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
-            let new_url = cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+            let new_url = cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("").to_owned();
             let is_hash_only = {
                 let mut st = page.lock().unwrap();
                 let cur_url = st.targets.iter().find(|(t, _, _)| t == &tid).map(|(_, _, u)| u.clone()).unwrap_or_default();
@@ -360,7 +453,7 @@ fn fake_cdp_replies(
                     st.loaded = false;
                 }
                 if !new_url.is_empty() {
-                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = new_url.into(); }
+                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = new_url.clone(); }
                 }
                 hash_only
             };
@@ -368,16 +461,50 @@ fn fake_cdp_replies(
                 return vec![ok(json!({ "frameId": "F1" }))];
             }
             let (page_bg, out_bg, delay) = (page.clone(), out_tx.clone(), options.navigation_delay_ms);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
-                let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
-            });
+            if options.dialog_on_navigate {
+                page.lock().unwrap().dialog_open = true;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({
+                        "method": "Page.javascriptDialogOpening", "sessionId": sid_owned,
+                        "params": { "url": new_url, "message": "Alert on load!", "type": "alert", "defaultPrompt": "", "hasBrowserHandler": true }
+                    }));
+                });
+            } else if options.dom_content_only {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({ "method": "Page.domContentEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.5 } }));
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
+                        let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
+                    }
+                });
+            } else if !options.never_fire_load_event {
+                tokio::spawn(async move {
+                    if options.iframe_stopped_loading_first {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "IFRAME_99" } }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
+                    let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
+                });
+            }
             vec![ok(json!({ "frameId": "F1", "loaderId": "L1" }))]
         }
         "Runtime.evaluate" => {
             let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+            if page.lock().unwrap().dialog_open { return Vec::new(); }
             if expr.contains("querySelector(sel)") && options.hang_wait_checks { return Vec::new(); }
+            if expr.contains("querySelectorDeep(sel)") && options.wait_returns_false {
+                return vec![ok(json!({ "result": { "type": "boolean", "value": false } }))];
+            }
+            if options.radio_fill_returns_unchecked && expr.contains("parseBool") {
+                return vec![ok(json!({ "result": { "type": "object", "value": [
+                    { "index": 0, "selector": "input[name=\"tier\"][value=\"0\"]", "kind": "radio", "ok": false, "checked": false, "error": "radio input is not checked" }
+                ] } }))];
+            }
             if options.shadow_only_file_input && expr.contains("input[type=\\\"file\\\"]") {
                 if cmd.pointer("/params/returnByValue").and_then(Value::as_bool) == Some(false) {
                     return vec![ok(json!({ "result": { "type": "object", "objectId": "OBJ_SHADOW_FILE" } }))];
