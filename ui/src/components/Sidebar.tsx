@@ -1,17 +1,5 @@
 import { useState } from "react";
-import {
-  Check,
-  Folder,
-  FolderPlus,
-  Layers,
-  Pencil,
-  Pin,
-  PlayCircle,
-  Puzzle,
-  Tag,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Check, Folder, FolderPlus, Layers, Pencil, Pin, PlayCircle, Puzzle, Tag, Trash2, X } from "lucide-react";
 import type { GroupRecord, NavSection, RuntimeInfo } from "../types";
 import { BrandLogo } from "./BrandLogo";
 
@@ -19,13 +7,7 @@ interface SidebarProps {
   activeSection: NavSection;
   selectedGroup: string | null;
   selectedTag: string | null;
-  counts: {
-    all: number;
-    running: number;
-    keepOpen: number;
-    extensions: number;
-    trash: number;
-  };
+  counts: { all: number; running: number; keepOpen: number; extensions: number; trash: number };
   groups: GroupRecord[];
   groupCounts: Record<string, number>;
   tags: Array<{ name: string; count: number }>;
@@ -40,99 +22,66 @@ interface SidebarProps {
 }
 
 export function Sidebar({
-  activeSection,
-  selectedGroup,
-  selectedTag,
-  counts,
-  groups,
-  groupCounts,
-  tags,
-  activeRuntime,
-  isPreviewMode,
-  onSelectSection,
-  onSelectGroup,
-  onSelectTag,
-  onCreateGroup,
-  onRenameGroup,
-  onDeleteGroup,
+  activeSection, selectedGroup, selectedTag, counts, groups, groupCounts, tags, activeRuntime, isPreviewMode,
+  onSelectSection, onSelectGroup, onSelectTag, onCreateGroup, onRenameGroup, onDeleteGroup,
 }: SidebarProps) {
-  const [creatingGroup, setCreatingGroup] = useState(false);
-  const [newGroupName, setNewGroupName] = useState("");
-  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
+  const [groupEdit, setGroupEdit] = useState<{ mode: "create" | "rename"; oldName?: string; value: string } | null>(null);
 
-  const handleCreateGroupSubmit = async () => {
-    const trimmed = newGroupName.trim();
-    if (!trimmed) {
-      setCreatingGroup(false);
-      return;
+  const submitGroupEdit = async () => {
+    if (!groupEdit) return;
+    const trimmed = groupEdit.value.trim();
+    if (groupEdit.mode === "create" && trimmed) await onCreateGroup(trimmed);
+    if (groupEdit.mode === "rename" && groupEdit.oldName && trimmed && trimmed !== groupEdit.oldName) {
+      await onRenameGroup(groupEdit.oldName, trimmed);
     }
-    await onCreateGroup(trimmed);
-    setNewGroupName("");
-    setCreatingGroup(false);
+    setGroupEdit(null);
   };
 
-  const handleRenameSubmit = async (oldName: string) => {
-    const trimmed = renameValue.trim();
-    if (!trimmed || trimmed === oldName) {
-      setRenamingGroup(null);
-      return;
-    }
-    await onRenameGroup(oldName, trimmed);
-    setRenamingGroup(null);
-  };
-
-  const navItems: Array<{
-    id: NavSection;
-    label: string;
-    count: number;
-    icon: typeof Layers;
-    liveGreen?: boolean;
-  }> = [
+  const navItems: Array<{ id: NavSection; label: string; count: number; icon: typeof Layers; liveGreen?: boolean }> = [
     { id: "all", label: "Все профили", count: counts.all, icon: Layers },
-    {
-      id: "running",
-      label: "Запущенные",
-      count: counts.running,
-      icon: PlayCircle,
-      liveGreen: true,
-    },
+    { id: "running", label: "Запущенные", count: counts.running, icon: PlayCircle, liveGreen: true },
     { id: "keep_open", label: "Постоянные", count: counts.keepOpen, icon: Pin },
-    {
-      id: "extensions",
-      label: "Расширения",
-      count: counts.extensions,
-      icon: Puzzle,
-    },
+    { id: "extensions", label: "Расширения", count: counts.extensions, icon: Puzzle },
     { id: "trash", label: "Корзина", count: counts.trash, icon: Trash2 },
   ];
 
+  const ensureProfileSection = () => {
+    if (activeSection === "trash" || activeSection === "extensions") onSelectSection("all");
+  };
+
+  const renderGroupInput = (withCancel: boolean) => (
+    <div className="px-1.5 py-0.5 flex items-center gap-1">
+      <input
+        autoFocus
+        type="text"
+        value={groupEdit?.value ?? ""}
+        onChange={(e) => setGroupEdit((cur) => (cur ? { ...cur, value: e.target.value } : cur))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") void submitGroupEdit();
+          if (e.key === "Escape") setGroupEdit(null);
+        }}
+        placeholder="Название папки…"
+        className="hig-input w-full rounded-full px-2.5 py-1 text-[12px]"
+      />
+      <button type="button" onClick={() => void submitGroupEdit()} className="lg-btn-tinted !w-6 !h-6 !p-0 shrink-0" aria-label="Сохранить папку">
+        <Check className="w-3 h-3" />
+      </button>
+      {withCancel && (
+        <button type="button" onClick={() => setGroupEdit(null)} className="lg-btn-icon !w-6 !h-6 shrink-0" aria-label="Отмена">
+          <X className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
+
   return (
-    <aside
-      style={{ width: 236 }}
-      className="lg-sidebar m-2 mr-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col select-none overflow-hidden"
-    >
-      {/* Safe top area for native macOS traffic lights + draggable header */}
-      <div
-        data-tauri-drag-region
-        className="pt-[42px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0"
-      >
+    <aside style={{ width: 236 }} className="lg-sidebar m-2 mr-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col select-none overflow-hidden">
+      <div data-tauri-drag-region className="pt-[42px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0">
         <BrandLogo size={28} className="shrink-0 pointer-events-none" />
         <div className="min-w-0 flex-1 pointer-events-none">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
-              AntiDebrowser
-            </span>
-          </div>
+          <div className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">AntiDebrowser</div>
           <div className="flex items-center gap-1.5 mt-0.5">
-            <span
-              className="inline-block w-1.5 h-1.5 rounded-full"
-              style={{
-                backgroundColor: activeRuntime
-                  ? "var(--success)"
-                  : "var(--warning)",
-              }}
-            />
+            <span className="inline-block w-1.5 h-1.5 rounded-full" style={{ backgroundColor: activeRuntime ? "var(--success)" : "var(--warning)" }} />
             <span className="text-[11px] font-medium text-[var(--text-tertiary)] truncate">
               Chromium{isPreviewMode ? " · Preview" : ""}
             </span>
@@ -140,73 +89,31 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Scrollable navigation body */}
       <div className="flex-1 overflow-y-auto mac-scroll px-2 pt-0.5 pb-3.5 space-y-5">
-        {/* Primary Sections */}
         <nav aria-label="Разделы" className="space-y-0.5">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isSelected =
-              activeSection === item.id && !selectedGroup && !selectedTag;
-
+          {navItems.map(({ id, label, count, icon: Icon, liveGreen }) => {
+            const selected = activeSection === id && !selectedGroup && !selectedTag;
             return (
               <button
-                key={item.id}
+                key={id}
                 type="button"
-                onClick={() => {
-                  onSelectGroup(null);
-                  onSelectTag(null);
-                  onSelectSection(item.id);
-                }}
-                style={{
-                  backgroundColor: isSelected
-                    ? "var(--accent-soft)"
-                    : "transparent",
-                  color: isSelected
-                    ? "var(--accent-text)"
-                    : "var(--text-primary)",
-                  boxShadow: isSelected
-                    ? "inset 0 1px 0 rgba(255, 255, 255, 0.25)"
-                    : "none",
-                }}
-                className="w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] active:scale-[0.985] cursor-pointer"
+                data-active={selected ? "true" : "false"}
+                onClick={() => { onSelectGroup(null); onSelectTag(null); onSelectSection(id); }}
+                className="lg-nav-item w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition active:scale-[0.985] cursor-pointer"
               >
                 <Icon
                   className="w-[15px] h-[15px] shrink-0"
-                  style={{
-                    color: isSelected
-                      ? "var(--accent-text)"
-                      : item.liveGreen && item.count > 0
-                        ? "var(--success)"
-                        : "var(--text-secondary)",
-                  }}
+                  style={{ color: selected ? "var(--accent-text)" : liveGreen && count > 0 ? "var(--success)" : "var(--text-secondary)" }}
                 />
-                <span className="flex-1 text-left truncate">{item.label}</span>
-                {item.liveGreen && item.count > 0 ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold tabular-nums"
-                    style={{
-                      color: isSelected
-                        ? "var(--accent-text)"
-                        : "var(--success-text)",
-                    }}
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: "var(--success)" }}
-                    />
-                    {item.count}
+                <span className="flex-1 text-left truncate">{label}</span>
+                {liveGreen && count > 0 ? (
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold tabular-nums" style={{ color: selected ? "var(--accent-text)" : "var(--success-text)" }}>
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
+                    {count}
                   </span>
                 ) : (
-                  <span
-                    className="text-[11.5px] font-medium tabular-nums"
-                    style={{
-                      color: isSelected
-                        ? "var(--accent-text)"
-                        : "var(--text-tertiary)",
-                    }}
-                  >
-                    {item.count}
+                  <span className="text-[11.5px] font-medium tabular-nums" style={{ color: selected ? "var(--accent-text)" : "var(--text-tertiary)" }}>
+                    {count}
                   </span>
                 )}
               </button>
@@ -214,18 +121,12 @@ export function Sidebar({
           })}
         </nav>
 
-        {/* Folders / Groups */}
         <div>
           <div className="flex items-center justify-between px-2.5 mb-1.5">
-            <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
-              Папки
-            </span>
+            <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">Папки</span>
             <button
               type="button"
-              onClick={() => {
-                setCreatingGroup(true);
-                setNewGroupName("");
-              }}
+              onClick={() => setGroupEdit({ mode: "create", value: "" })}
               title="Создать папку"
               className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] hig-transition cursor-pointer active:scale-[0.94]"
             >
@@ -233,135 +134,36 @@ export function Sidebar({
             </button>
           </div>
 
-          {creatingGroup && (
-            <div className="px-1.5 mb-1.5">
-              <div className="flex items-center gap-1">
-                <input
-                  autoFocus
-                  type="text"
-                  value={newGroupName}
-                  onChange={(e) => setNewGroupName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleCreateGroupSubmit();
-                    if (e.key === "Escape") setCreatingGroup(false);
-                  }}
-                  placeholder="Название папки…"
-                  className="hig-input w-full rounded-full px-2.5 py-1 text-[12px]"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleCreateGroupSubmit()}
-                  className="lg-btn-tinted !w-6 !h-6 !p-0 shrink-0"
-                  aria-label="Сохранить папку"
-                >
-                  <Check className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreatingGroup(false)}
-                  className="lg-btn-icon !w-6 !h-6 shrink-0"
-                  aria-label="Отмена"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            </div>
-          )}
+          {groupEdit?.mode === "create" && <div className="mb-1.5">{renderGroupInput(true)}</div>}
 
           <div className="space-y-0.5">
-            {groups.length === 0 && !creatingGroup && (
-              <p className="px-2.5 py-1.5 text-[12px] text-[var(--text-tertiary)]">
-                Папок пока нет
-              </p>
+            {groups.length === 0 && groupEdit?.mode !== "create" && (
+              <p className="px-2.5 py-1.5 text-[12px] text-[var(--text-tertiary)]">Папок пока нет</p>
             )}
             {groups.map((group) => {
-              const isSelected = selectedGroup === group.name;
-              const count = groupCounts[group.name] ?? 0;
-
-              if (renamingGroup === group.name) {
-                return (
-                  <div
-                    key={group.name}
-                    className="px-1.5 py-0.5 flex items-center gap-1"
-                  >
-                    <input
-                      autoFocus
-                      type="text"
-                      value={renameValue}
-                      onChange={(e) => setRenameValue(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void handleRenameSubmit(group.name);
-                        if (e.key === "Escape") setRenamingGroup(null);
-                      }}
-                      className="hig-input w-full rounded-full px-2.5 py-1 text-[12px]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleRenameSubmit(group.name)}
-                      className="lg-btn-tinted !w-6 !h-6 !p-0 shrink-0"
-                    >
-                      <Check className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
+              if (groupEdit?.mode === "rename" && groupEdit.oldName === group.name) {
+                return <div key={group.name}>{renderGroupInput(false)}</div>;
               }
-
+              const selected = selectedGroup === group.name;
               return (
-                <div
-                  key={group.name}
-                  className="group/row relative flex items-center"
-                >
+                <div key={group.name} className="group/row relative flex items-center">
                   <button
                     type="button"
-                    onClick={() => {
-                      onSelectTag(null);
-                      if (
-                        activeSection === "trash" ||
-                        activeSection === "extensions"
-                      ) {
-                        onSelectSection("all");
-                      }
-                      onSelectGroup(isSelected ? null : group.name);
-                    }}
-                    style={{
-                      backgroundColor: isSelected
-                        ? "var(--accent-soft)"
-                        : "transparent",
-                      color: isSelected
-                        ? "var(--accent-text)"
-                        : "var(--text-primary)",
-                      boxShadow: isSelected
-                        ? "inset 0 1px 0 rgba(255, 255, 255, 0.25)"
-                        : "none",
-                    }}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+                    data-active={selected ? "true" : "false"}
+                    onClick={() => { onSelectTag(null); ensureProfileSection(); onSelectGroup(selected ? null : group.name); }}
+                    className="lg-nav-item w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition cursor-pointer"
                   >
-                    <Folder
-                      className="w-[14.5px] h-[14.5px] shrink-0"
-                      style={{
-                        color: isSelected
-                          ? "var(--accent-text)"
-                          : "var(--text-secondary)",
-                      }}
-                    />
-                    <span className="flex-1 text-left truncate">
-                      {group.name}
-                    </span>
+                    <Folder className="w-[14.5px] h-[14.5px] shrink-0" style={{ color: selected ? "var(--accent-text)" : "var(--text-secondary)" }} />
+                    <span className="flex-1 text-left truncate">{group.name}</span>
                     <span className="text-[11.5px] tabular-nums text-[var(--text-tertiary)] group-hover/row:opacity-0 hig-transition">
-                      {count}
+                      {groupCounts[group.name] ?? 0}
                     </span>
                   </button>
-
-                  {/* Hover contextual rename/delete */}
                   <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 group-hover/row:opacity-100 hig-transition">
                     <button
                       type="button"
                       title="Переименовать папку"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRenamingGroup(group.name);
-                        setRenameValue(group.name);
-                      }}
+                      onClick={(e) => { e.stopPropagation(); setGroupEdit({ mode: "rename", oldName: group.name, value: group.name }); }}
                       className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active-subtle)] cursor-pointer"
                     >
                       <Pencil className="w-3 h-3" />
@@ -369,10 +171,7 @@ export function Sidebar({
                     <button
                       type="button"
                       title="Удалить папку"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onDeleteGroup(group.name);
-                      }}
+                      onClick={(e) => { e.stopPropagation(); void onDeleteGroup(group.name); }}
                       className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -384,19 +183,12 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Clickable Tags */}
         {tags.length > 0 && (
           <div>
             <div className="flex items-center justify-between px-2.5 mb-2">
-              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
-                Теги
-              </span>
+              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">Теги</span>
               {selectedTag && (
-                <button
-                  type="button"
-                  onClick={() => onSelectTag(null)}
-                  className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
-                >
+                <button type="button" onClick={() => onSelectTag(null)} className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer">
                   Сбросить
                 </button>
               )}
@@ -408,33 +200,14 @@ export function Sidebar({
                   <button
                     key={t.name}
                     type="button"
-                    onClick={() => {
-                      if (
-                        activeSection === "trash" ||
-                        activeSection === "extensions"
-                      ) {
-                        onSelectSection("all");
-                      }
-                      onSelectTag(active ? null : t.name);
-                    }}
-                    style={{
-                      backgroundColor: active
-                        ? "var(--accent-soft)"
-                        : "var(--bg-hover-subtle)",
-                      color: active
-                        ? "var(--accent-text)"
-                        : "var(--text-secondary)",
-                      border: active
-                        ? "1px solid var(--accent-border)"
-                        : "1px solid var(--border-hairline)",
-                    }}
-                    className="inline-flex items-center gap-1 h-[23px] px-2 rounded-full text-[11px] font-medium hig-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] active:scale-[0.96] cursor-pointer"
+                    onClick={() => { ensureProfileSection(); onSelectTag(active ? null : t.name); }}
+                    className={`inline-flex items-center gap-1 h-[23px] px-2 rounded-full text-[11px] font-medium hig-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] active:scale-[0.96] cursor-pointer ${
+                      active ? "lg-tone-accent" : "bg-[var(--bg-hover-subtle)] text-[var(--text-secondary)] border border-[var(--border-hairline)]"
+                    }`}
                   >
                     <Tag className="w-2.5 h-2.5 opacity-70" />
                     <span>{t.name}</span>
-                    <span className="tabular-nums opacity-60 text-[10px]">
-                      {t.count}
-                    </span>
+                    <span className="tabular-nums opacity-60 text-[10px]">{t.count}</span>
                   </button>
                 );
               })}

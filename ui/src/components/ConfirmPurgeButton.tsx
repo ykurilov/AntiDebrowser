@@ -3,19 +3,13 @@ import { Trash2 } from "lucide-react";
 
 const CONFIRM_WINDOW_MS = 4000;
 
-interface ConfirmPurgeButtonProps {
-  onConfirm: () => void;
-  className?: string;
-}
-
-/**
- * Two-step destructive button: the first click arms it for four seconds,
- * the second click inside that window performs the irreversible purge.
- */
 export function ConfirmPurgeButton({
   onConfirm,
   className = "",
-}: ConfirmPurgeButtonProps) {
+}: {
+  onConfirm: () => void;
+  className?: string;
+}) {
   const [armed, setArmed] = useState(false);
 
   useEffect(() => {
@@ -24,19 +18,14 @@ export function ConfirmPurgeButton({
     return () => window.clearTimeout(timer);
   }, [armed]);
 
-  const handleClick = () => {
-    if (!armed) {
-      setArmed(true);
-      return;
-    }
-    setArmed(false);
-    onConfirm();
-  };
-
   return (
     <button
       type="button"
-      onClick={handleClick}
+      onClick={() => {
+        if (!armed) return setArmed(true);
+        setArmed(false);
+        onConfirm();
+      }}
       onBlur={() => setArmed(false)}
       className={`${armed ? "lg-btn-danger-solid" : "lg-btn-danger"} ${className}`.trim()}
     >
