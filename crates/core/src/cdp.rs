@@ -342,21 +342,56 @@ pub async fn fill_credential_via_cdp(
 
     let attached = conn.call("Target.attachToTarget", json!({ "targetId": resolved_id, "flatten": true }), None, deadline).await?;
     let sid = req_str(&attached, "sessionId", "Target.attachToTarget")?;
-    let res = fill_credential_in_session(&mut conn, &sid, credential, username_selector, password_selector, submit, deadline).await;
+    let res = fill_credential_in_session(&mut conn, &sid, &resolved_id, credential, username_selector, password_selector, submit, deadline).await;
     let _ = conn.send_command("Target.detachFromTarget", json!({ "sessionId": sid }), None, Duration::from_secs(2)).await;
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fill_credential_in_session(
     conn: &mut CdpConnection,
     sid: &str,
+    target_id: &str,
     credential: &CredentialRecord,
     username_selector: Option<&str>,
     password_selector: Option<&str>,
     submit: bool,
     deadline: Instant,
 ) -> Result<CredentialFillResult, CdpError> {
-    let href_eval = conn.call("Runtime.evaluate", json!({ "expression": "String(window.location.href || '')", "returnByValue": true }), Some(sid), deadline).await?;
+    let frame_id = match conn.call("Page.getFrameTree", json!({}), Some(sid), deadline).await {
+        Ok(tree) => tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| target_id.to_owned()),
+        Err(_) => target_id.to_owned(),
+    };
+    let world = conn
+        .call(
+            "Page.createIsolatedWorld",
+            json!({
+                "frameId": frame_id,
+                "worldName": "antidebrowser_cred_fill",
+                "grantUniveralAccess": false,
+            }),
+            Some(sid),
+            deadline,
+        )
+        .await?;
+    let context_id = world
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| CdpError::InvalidResponse("Page.createIsolatedWorld missing executionContextId".into()))?;
+
+    let href_eval = conn
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "String(window.location.href || '')", "contextId": context_id, "returnByValue": true }),
+            Some(sid),
+            deadline,
+        )
+        .await?;
     if let Some(exc) = href_eval.get("exceptionDetails") {
         return Err(CdpError::Protocol { method: "Runtime.evaluate".into(), message: exc.to_string() });
     }
@@ -367,7 +402,14 @@ async fn fill_credential_in_session(
     let origin = url::Url::parse(&actual_url).ok().map(|u| u.origin().ascii_serialization()).filter(|s| !s.is_empty() && s != "null").unwrap_or(actual_url);
 
     let expr = build_credential_fill_js(credential, username_selector, password_selector, submit)?;
-    let fill_eval = conn.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), Some(sid), deadline).await?;
+    let fill_eval = conn
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "contextId": context_id, "returnByValue": true }),
+            Some(sid),
+            deadline,
+        )
+        .await?;
     if let Some(exc) = fill_eval.get("exceptionDetails") {
         let msg = exc.pointer("/exception/description").or_else(|| exc.get("text")).and_then(Value::as_str).unwrap_or("credential fill script threw");
         return Err(CdpError::Protocol { method: "Runtime.evaluate".into(), message: msg.into() });
@@ -438,9 +480,10 @@ fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel:
     if (originSpec.requiredScheme && scheme !== originSpec.requiredScheme) return {{ status: 'origin_mismatch', actualUrl: href }};
     const port = parsedUrl.port ? Number(parsedUrl.port) : (scheme === 'https' ? 443 : 80);
     if (originSpec.requiredPort != null && port !== originSpec.requiredPort) return {{ status: 'origin_mismatch', actualUrl: href }};
-    const host = String(parsedUrl.hostname || '').replace(/\.+$/, '').toLowerCase();
-    if (!host) return {{ status: 'origin_mismatch', actualUrl: href }};
-    const hostOk = originSpec.isIp ? (host === originSpec.host) : (host === originSpec.host || host.endsWith('.' + originSpec.host));
+    const host = String(parsedUrl.hostname || '').replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+    const expectedHost = String(originSpec.host || '').replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+    if (!host || !expectedHost) return {{ status: 'origin_mismatch', actualUrl: href }};
+    const hostOk = originSpec.isIp ? (host === expectedHost) : (host === expectedHost || host.endsWith('.' + expectedHost));
     if (!hostOk) return {{ status: 'origin_mismatch', actualUrl: href }};
 
     const roots = [document], seen = new Set([document]);
@@ -768,6 +811,8 @@ mod tests {
                         let result = match method {
                             "Target.getTargets" => json!({ "targetInfos": [{ "targetId": "page-1", "type": "page", "url": target_url }] }),
                             "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-1" } } }),
+                            "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
                             "Runtime.evaluate" => {
                                 let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
                                 json!({ "result": { "value": if expr == "String(window.location.href || '')" { json!(live_href) } else { fill_resp.clone() } } })
@@ -843,6 +888,36 @@ mod tests {
         match fill_credential_via_cdp(p_nonpw, Some("page-1"), &cred2, None, Some("#text-input"), false, Duration::from_secs(5)).await {
             Err(CdpError::Protocol { message, .. }) => assert!(message.contains("password_not_found")),
             other => panic!("expected Protocol(password_not_found), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit3_isolated_world_context_id_and_ipv6_host_normalization() {
+        let cred = CredentialRecord {
+            id: "c_ipv600000001".into(), profile_id: "p_0123456789ab".into(), label: "LocalIPv6".into(),
+            origin_pattern: "http://[::1]:8080".into(), username: "admin".into(),
+            password: crate::models::RedactedString::new("IPV6_SECRET_PW"), notes: String::new(), created_at: 1, updated_at: 1,
+        };
+        let js = build_credential_fill_js(&cred, None, None, false).unwrap();
+        assert!(js.contains("\"host\":\"::1\""), "originSpec.host must be bracket-stripped IPv6: {js}");
+        assert!(js.contains("replace(/^\\[|\\]$/g"), "JS must strip brackets from parsedUrl.hostname");
+
+        let (port, rx) = spawn_mock_cdp(
+            "http://[::1]:8080/login",
+            "http://[::1]:8080/login",
+            json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "http://[::1]:8080" }),
+        ).await;
+        let res = fill_credential_via_cdp(port, Some("page-1"), &cred, None, None, false, Duration::from_secs(5)).await.unwrap();
+        assert!(res.filled && res.password_filled);
+        let sent = rx.await.unwrap();
+        assert!(sent.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"") && m.contains("\"antidebrowser_cred_fill\"") && m.contains("\"grantUniveralAccess\":false")));
+        let eval_msgs: Vec<Value> = sent.iter()
+            .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("Runtime.evaluate"))
+            .collect();
+        assert_eq!(eval_msgs.len(), 2, "expected href check + fill eval");
+        for ev in eval_msgs {
+            assert!(ev.pointer("/params/contextId").and_then(Value::as_i64).is_some(), "Runtime.evaluate must pass isolated contextId: {ev}");
         }
     }
 }

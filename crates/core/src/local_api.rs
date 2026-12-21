@@ -277,7 +277,11 @@ impl LocalApiState {
     fn notify_profiles_changed(&self) { let _ = self.profiles_changed.send(()); }
     fn data_dir_str(&self) -> String { self.data_dir.to_string_lossy().into_owned() }
     fn default_agent_profile_id(&self) -> Option<String> {
-        self.store.get_settings(&self.data_dir_str()).ok().and_then(|s| s.default_agent_profile_id)
+        let id = self.store.get_settings(&self.data_dir_str()).ok().and_then(|s| s.default_agent_profile_id)?;
+        match self.store.get_profile(&id).ok().flatten() {
+            Some(p) if p.trashed_at == 0 && !p.block_agent_access => Some(p.id),
+            _ => None,
+        }
     }
     async fn resolve_ws_url(&self, id: &str, launch: Option<&LaunchRecord>) -> Option<String> {
         match self.launcher.ws_url(id).await {
@@ -625,7 +629,7 @@ fn resolve_profile_identifier(state: &LocalApiState, raw: &str) -> Result<Profil
     if identifier.is_empty() {
         return Err(json_err(404, "not_found", "profile identifier must not be empty"));
     }
-    if identifier == "default" {
+    if identifier.eq_ignore_ascii_case("default") {
         let default_id = state.default_agent_profile_id()
             .ok_or_else(|| json_err(404, "default_profile_not_configured", "default_profile_not_configured"))?;
         let profile = match state.store.get_profile(&default_id).map_err(map_store_error)? {
@@ -673,7 +677,7 @@ async fn handle_health(state: &LocalApiState) -> ApiResult {
         .filter(|v| !state.store.get_profile(&v.profile_id).ok().flatten().is_some_and(|p| p.block_agent_access))
         .count();
     let settings = state.store.get_settings(&state.data_dir_str()).ok();
-    let default_id = settings.as_ref().and_then(|s| s.default_agent_profile_id.clone());
+    let default_id = state.default_agent_profile_id();
     let pacing = settings.map(|s| s.pacing).unwrap_or_default();
     Ok(json_ok(&json!({
         "ok": true, "app_version": state.app_version, "pid": state.pid, "generation": state.generation,
@@ -815,13 +819,19 @@ async fn handle_profile_status(raw_id: &str, state: &LocalApiState) -> ApiResult
     let profile = resolve_profile_identifier(state, raw_id)?;
     let view = state.launcher.runtime_view(&profile.id).await;
     let launch = state.store.get_launch(&profile.id).ok().flatten();
-    let (st, port, ws, pid, headless) = match view {
-        Some(v) => (v.state, v.debug_port, state.resolve_ws_url(&profile.id, launch.as_ref()).await, v.pid, launch.map(|l| l.headless)),
-        None => (ProfileLifecycleState::Stopped, None, None, None, None),
+    let (st, port, ws, pid, headless, started_at) = match view {
+        Some(v) => {
+            let started_at = v.started_at.or_else(|| launch.as_ref().map(|l| l.started_at));
+            let ws = state.resolve_ws_url(&profile.id, launch.as_ref()).await;
+            let headless = launch.map(|l| l.headless);
+            (v.state, v.debug_port, ws, v.pid, headless, started_at)
+        }
+        None => (ProfileLifecycleState::Stopped, None, None, None, None, None),
     };
     Ok(json_ok(&json!({
         "profile_id": profile.id, "name": profile.name, "state": st, "debug_port": port,
         "ws_url": ws, "keep_open": profile.keep_open, "pid": pid, "headless": headless,
+        "started_at": started_at,
     })))
 }
 
@@ -861,6 +871,7 @@ fn map_store_error(err: StoreError) -> HttpResponse {
         StoreError::NotFound(msg) => json_err(404, "not_found", msg),
         StoreError::AlreadyExists(id) => json_err(409, "already_exists", format!("profile '{id}' already exists")),
         StoreError::ProfileTrashed(msg) => json_err(409, "profile_trashed", msg),
+        StoreError::NotTrashed(id) => json_err(409, "profile_not_trashed", format!("profile '{id}' is not in trash")),
         StoreError::ProfileBusy(msg) => json_err(409, "profile_busy", msg),
         StoreError::InvalidInput(msg) => json_err(400, "invalid_input", msg),
         StoreError::CannotWeakenPacingRule { .. } => json_err(403, "cannot_weaken_pacing_rule", err.to_string()),
@@ -925,6 +936,7 @@ mod tests {
     struct TestApi {
         dir: PathBuf,
         store: Arc<Store>,
+        launcher: Arc<Launcher>,
         api: Option<LocalApiHandle>,
         client: reqwest::Client,
         base: String,
@@ -937,10 +949,10 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let store = Arc::new(Store::open(&dir.join("antidebrowser.sqlite")).unwrap());
             let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
-            let api = LocalApiHandle::start(store.clone(), launcher, dir.clone(), "0.1.0-test".into()).await.unwrap();
+            let api = LocalApiHandle::start(store.clone(), launcher.clone(), dir.clone(), "0.1.0-test".into()).await.unwrap();
             let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
             let (base, auth) = (format!("http://127.0.0.1:{}", api.port()), format!("Bearer {}", api.nonce()));
-            Self { dir, store, api: Some(api), client, base, auth }
+            Self { dir, store, launcher, api: Some(api), client, base, auth }
         }
         fn handle(&self) -> &LocalApiHandle { self.api.as_ref().unwrap() }
         async fn req(&self, method: Method, path: &str, body: Option<&Value>) -> reqwest::Response {
@@ -1164,6 +1176,41 @@ mod tests {
         assert_eq!((st, &conflict["code"]), (409, &json!("ambiguous_profile_name")));
         let cids: Vec<&str> = conflict["profile_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(cids.contains(&vis.id.as_str()) && !cids.contains(&blk.id.as_str()), "must not leak blocked profile id");
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit3_status_returns_started_at_and_health_filters_blocked_default() {
+        let t = TestApi::start("audit3-status-health").await;
+        let p = mk_profile(&t.store, "StatusProfile", false);
+        t.store.set_default_agent_profile_id(Some(&p.id)).unwrap();
+
+        // Stopped profile status must explicitly include started_at: null
+        let (st, stopped_status) = t.json(Method::GET, &format!("/v1/profiles/{}/status", p.id), None).await;
+        assert_eq!(st, 200);
+        assert!(stopped_status.as_object().unwrap().contains_key("started_at"), "status must include started_at key");
+        assert!(stopped_status["started_at"].is_null());
+
+        // Running profile status must include started_at timestamp
+        t.store.upsert_launch(&LaunchRecord {
+            profile_id: p.id.clone(), pid: 4242, debug_port: 9556, relay_port: None,
+            ws_url: "ws://127.0.0.1:9556/devtools/browser/test".into(), started_at: 1_760_123_456_789,
+            binary_path: "/fake/chromium".into(), binary_sha256: "abc".into(), user_data_dir: "/fake/dir".into(),
+            persona_digest: "d".into(), persona_json: "{}".into(), headless: false,
+        }).unwrap();
+        // Inject running view via starting/running helper
+        t.launcher.insert_test_running_handle(&p, 1_760_123_456_789).await;
+        let (st2, run_status) = t.json(Method::GET, &format!("/v1/profiles/{}/status", p.id), None).await;
+        assert_eq!(st2, 200);
+        assert_eq!(run_status["started_at"], json!(1_760_123_456_789_i64));
+
+        // Force block_agent_access directly in DB (bypassing update_profile cleanup) -> health & list must return null
+        t.store.force_block_agent_access_for_test(&p.id);
+        let (_, health) = t.json(Method::GET, "/v1/health", None).await;
+        assert!(health["default_agent_profile_id"].is_null(), "handle_health must not return blocked default profile id: {health}");
+        let (_, list) = t.json(Method::GET, "/v1/profiles", None).await;
+        assert!(list["default_agent_profile_id"].is_null(), "handle_list_profiles must not return blocked default profile id: {list}");
 
         t.shutdown().await;
     }
