@@ -15,7 +15,7 @@ use crate::fingerprint::{
     fnv1a_32, generate_fingerprint, geolocation_for_timezone, regenerate_fingerprint_with_seed,
 };
 use crate::models::{
-    AppSettings, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
+    AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
     CredentialUpdateInput, DomainPacingRule, ExtensionRecord, FingerprintVerdict, GroupRecord,
     LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode, Profile, ProfileCreateInput,
     ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus, RedactedString, WebRtcPolicy,
@@ -53,6 +53,8 @@ pub enum StoreError {
     AlreadyExists(String),
     #[error("profile '{0}' is in trash and must be restored before modification")]
     ProfileTrashed(String),
+    #[error("profile '{0}' is not in trash and cannot be purged")]
+    NotTrashed(String),
     #[error("profile '{0}' is currently busy or running")]
     ProfileBusy(String),
     #[error("group '{0}' has child subgroups and cannot be deleted")]
@@ -86,7 +88,6 @@ impl Store {
         if let Some(dir) = parent {
             std::fs::create_dir_all(dir)?;
             enforce_dir_mode_0700(dir);
-            cleanup_orphaned_deleting_dirs(&dir.join("profiles"));
         }
         precreate_file_mode_0600(db_path);
         let store = Self::init(
@@ -94,6 +95,9 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
         )?;
         enforce_sqlite_permissions(db_path);
+        if let Some(dir) = parent {
+            store.cleanup_orphaned_deleting_dirs(&dir.join("profiles"));
+        }
         Ok(store)
     }
 
@@ -143,6 +147,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_profiles_trashed_group ON profiles(trashed_at, group_name);
             CREATE INDEX IF NOT EXISTS idx_profiles_keep_open ON profiles(keep_open, trashed_at);
             CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name);
+            CREATE INDEX IF NOT EXISTS idx_profiles_id_lower ON profiles(LOWER(id));
             CREATE TABLE IF NOT EXISTS launches (
                 profile_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, debug_port INTEGER NOT NULL,
                 relay_port INTEGER, ws_url TEXT NOT NULL, started_at INTEGER NOT NULL,
@@ -166,6 +171,10 @@ impl Store {
         )?;
         ensure_column(&conn, "profiles", "close_cleanup_json", "TEXT NOT NULL DEFAULT '{}'")?;
         ensure_column(&conn, "profiles", "block_agent_access", "INTEGER NOT NULL DEFAULT 0")?;
+        let collisions = find_case_insensitive_id_collisions_with_conn(&conn)?;
+        if !collisions.is_empty() {
+            tracing::error!(?collisions, "detected case-insensitive profile ID collisions in database; affected profiles will be blocked from launch and deletion");
+        }
         Ok(())
     }
 
@@ -196,7 +205,7 @@ impl Store {
         let now = now_ms();
 
         let conn = self.lock()?;
-        if conn.query_row("SELECT 1 FROM profiles WHERE id = ?1", params![&id], |_| Ok(())).optional()?.is_some() {
+        if conn.query_row("SELECT 1 FROM profiles WHERE LOWER(id) = LOWER(?1)", params![&id], |_| Ok(())).optional()?.is_some() {
             return Err(StoreError::AlreadyExists(id));
         }
         if !group_name.is_empty() {
@@ -306,6 +315,8 @@ impl Store {
             if patch.fingerprint.is_none() && !p.fingerprint.timezone_manual {
                 let sys_tz = crate::locale::system_timezone();
                 p.fingerprint.timezone = sys_tz.clone();
+                p.fingerprint.locale = crate::locale::locale_for_country_or_tz(None, Some(&sys_tz));
+                p.fingerprint.languages = crate::locale::languages_for_locale(&p.fingerprint.locale);
                 if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
                     p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
                 }
@@ -390,13 +401,47 @@ impl Store {
         require_profile(&conn, id)
     }
 
+    pub fn purge_trashed_profile(&self, id: &str, profiles_root: &Path, is_blocked: bool) -> Result<(), StoreError> {
+        self.purge_profile_inner(id, profiles_root, is_blocked, true)
+    }
+
+    pub fn conflicting_profile_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        conflicting_profile_ids_with_conn(&conn, id)
+    }
+
+    pub fn find_case_insensitive_id_collisions(&self) -> Result<Vec<Vec<String>>, StoreError> {
+        let conn = self.lock()?;
+        find_case_insensitive_id_collisions_with_conn(&conn)
+    }
+
     pub fn purge_profile(&self, id: &str, profiles_root: &Path, is_blocked: bool) -> Result<(), StoreError> {
+        self.purge_profile_inner(id, profiles_root, is_blocked, false)
+    }
+
+    fn purge_profile_inner(
+        &self,
+        id: &str,
+        profiles_root: &Path,
+        is_blocked: bool,
+        require_trashed: bool,
+    ) -> Result<(), StoreError> {
         if is_blocked {
             return Err(StoreError::ProfileBusy(id.to_owned()));
         }
         let dir = resolve_profile_dir(profiles_root, id)?;
         let mut conn = self.lock()?;
-        require_profile(&conn, id)?;
+        let profile = require_profile(&conn, id)?;
+        if require_trashed && profile.trashed_at <= 0 {
+            return Err(StoreError::NotTrashed(id.to_owned()));
+        }
+        let conflicts = conflicting_profile_ids_with_conn(&conn, id)?;
+        if !conflicts.is_empty() {
+            return Err(StoreError::InvalidInput(format!(
+                "profile '{id}' shares a case-insensitive directory name with existing profile(s) {}; resolve the ID collision before deleting",
+                conflicts.join(", ")
+            )));
+        }
 
         let doomed = dir.with_file_name(format!("{id}.deleting-{}", Uuid::new_v4().simple()));
         let has_dir = std::fs::symlink_metadata(&dir).is_ok();
@@ -776,6 +821,78 @@ impl Store {
         self.update_settings(settings)
     }
 
+    pub fn patch_settings(&self, default_data_dir: &str, patch: &AppSettingsPatch) -> Result<AppSettings, StoreError> {
+        let mut conn = self.lock()?;
+        let mut settings = read_settings_with_conn(&conn, default_data_dir)?;
+        if let Some(theme) = patch.theme { settings.theme = theme; }
+        if let Some(ref rt) = patch.active_runtime_id { settings.active_runtime_id = clean_opt_string(rt.clone()); }
+        if let Some(ref cp) = patch.custom_chromium_path { settings.custom_chromium_path = clean_opt_string(cp.clone()); }
+        if let Some(auto) = patch.auto_start_keep_open { settings.auto_start_keep_open = auto; }
+        if let Some(webrtc) = patch.default_webrtc_policy { settings.default_webrtc_policy = webrtc; }
+        if let Some(ref dd) = patch.data_dir { settings.data_dir = dd.clone(); }
+        if let Some(ref dp) = patch.default_agent_profile_id {
+            let normalized = clean_opt_string(dp.clone());
+            if let Some(ref pid) = normalized {
+                validate_default_agent_profile(&conn, pid)?;
+            }
+            settings.default_agent_profile_id = normalized;
+        }
+        if let Some(ref pacing) = patch.pacing {
+            settings.pacing = normalize_pacing_config(pacing)?;
+        }
+        let tx = conn.transaction()?;
+        set_setting_json(&tx, SETTINGS_KEY_APP, &settings)?;
+        write_default_agent_profile_key(&tx, settings.default_agent_profile_id.as_deref())?;
+        set_setting_json(&tx, SETTINGS_KEY_PACING, &settings.pacing)?;
+        tx.commit()?;
+        Ok(settings)
+    }
+
+    fn cleanup_orphaned_deleting_dirs(&self, profiles_root: &Path) {
+        let Ok(entries) = std::fs::read_dir(profiles_root) else { return };
+        let Ok(conn) = self.lock() else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            let profile_id = if let Some((id, _)) = s.split_once(".deleting-") {
+                id
+            } else if let Some(id) = s.strip_suffix(".deleting") {
+                id
+            } else {
+                continue;
+            };
+            if profile_id.is_empty() || validate_profile_id(profile_id).is_err() {
+                continue;
+            }
+            let exists_in_db = match conn
+                .query_row("SELECT 1 FROM profiles WHERE LOWER(id) = LOWER(?1)", params![profile_id], |_| Ok(()))
+                .optional()
+            {
+                Ok(Some(())) => true,
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::warn!(profile_id, error = %err, "skipping .deleting dir recovery due to DB error");
+                    continue;
+                }
+            };
+            if exists_in_db {
+                if let Ok(orig_dir) = resolve_profile_dir(profiles_root, profile_id) {
+                    if std::fs::symlink_metadata(&orig_dir).is_err() {
+                        if let Err(err) = std::fs::rename(entry.path(), &orig_dir) {
+                            tracing::warn!(src = %entry.path().display(), dst = %orig_dir.display(), error = %err, "failed to restore interrupted purge dir");
+                        } else {
+                            tracing::warn!(profile_id, dst = %orig_dir.display(), "restored profile directory after interrupted purge");
+                        }
+                    } else {
+                        tracing::warn!(path = %entry.path().display(), profile_id, "leaving .deleting dir intact because active profile directory also exists");
+                    }
+                }
+            } else if let Err(err) = remove_path_any(&entry.path()) {
+                tracing::warn!(path = %entry.path().display(), error = %err, "failed to clean orphaned .deleting dir");
+            }
+        }
+    }
+
     pub fn update_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
         let normalized_default = clean_opt_string(settings.default_agent_profile_id.clone());
         let normalized_pacing = normalize_pacing_config(&settings.pacing)?;
@@ -844,6 +961,22 @@ impl Store {
         })?;
         tx.commit()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_block_agent_access_for_test(&self, profile_id: &str) {
+        let conn = self.lock().unwrap();
+        conn.execute("UPDATE profiles SET block_agent_access = 1 WHERE id = ?1", params![profile_id]).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_profile_for_collision_test(&self, id: &str) {
+        let fp = generate_fingerprint(id, crate::models::PlatformOs::MacOs, 136, 8, None, None);
+        let conn = self.lock().unwrap();
+        conn.execute(
+            "INSERT INTO profiles (id, name, fingerprint_seed, platform_os, screen_width, screen_height, hardware_concurrency, locale, timezone, fingerprint_json, created_at, updated_at) VALUES (?1, 'Collision', ?2, 'macos', 1440, 900, 8, 'en-US', 'UTC', ?3, 1, 1)",
+            params![id, i64::from(fp.seed), serde_json::to_string(&fp).unwrap()],
+        ).unwrap();
     }
 }
 
@@ -1118,17 +1251,35 @@ fn proxy_error_from_check(result: &ProxyCheckResult) -> Option<String> {
     }
 }
 
-fn cleanup_orphaned_deleting_dirs(profiles_root: &Path) {
-    let Ok(entries) = std::fs::read_dir(profiles_root) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        if s.ends_with(".deleting") || s.contains(".deleting-") {
-            if let Err(err) = remove_path_any(&entry.path()) {
-                tracing::warn!(path = %entry.path().display(), error = %err, "failed to clean orphaned .deleting dir");
-            }
+fn conflicting_profile_ids_with_conn(conn: &Connection, id: &str) -> Result<Vec<String>, StoreError> {
+    query_all(
+        conn,
+        "SELECT id FROM profiles WHERE LOWER(id) = LOWER(?1) AND id != ?1 ORDER BY rowid ASC",
+        params![id],
+        |r| r.get::<_, String>(0),
+    )
+}
+
+fn find_case_insensitive_id_collisions_with_conn(conn: &Connection) -> Result<Vec<Vec<String>>, StoreError> {
+    let lowers = query_all(
+        conn,
+        "SELECT LOWER(id) FROM profiles GROUP BY LOWER(id) HAVING COUNT(*) > 1 ORDER BY LOWER(id) ASC",
+        [],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut groups = Vec::with_capacity(lowers.len());
+    for lower in lowers {
+        let ids = query_all(
+            conn,
+            "SELECT id FROM profiles WHERE LOWER(id) = ?1 ORDER BY rowid ASC",
+            params![lower],
+            |r| r.get::<_, String>(0),
+        )?;
+        if ids.len() > 1 {
+            groups.push(ids);
         }
     }
+    Ok(groups)
 }
 
 fn enforce_dir_mode_0700(dir: &Path) {
@@ -1617,5 +1768,97 @@ mod tests {
             assert!(purge_res.is_ok(), "purge_profile must succeed after DB commit even if remove_dir_all fails: {purge_res:?}");
             assert!(store.get_profile(&locked_p.id).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn audit3_case_insensitive_ids_safe_purge_crash_recovery_locale_reset_and_patch_settings() {
+        let tmp = TempDirGuard::new("audit3-store");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("antidebrowser.sqlite");
+        let root = data_dir.join("profiles");
+        let store = Store::open(&db_path).unwrap();
+
+        // 1. Reserved "default" rejected; case-insensitive duplicate rejected
+        assert!(matches!(
+            store.create_profile(ProfileCreateInput { id: Some("default".into()), name: "Def".into(), ..Default::default() }, 136, 8),
+            Err(StoreError::ProfileId(ProfileIdError::ReservedId(_)))
+        ));
+        assert!(matches!(
+            store.create_profile(ProfileCreateInput { id: Some("DEFAULT".into()), name: "Def2".into(), ..Default::default() }, 136, 8),
+            Err(StoreError::ProfileId(ProfileIdError::ReservedId(_)))
+        ));
+        store.create_profile(ProfileCreateInput { id: Some("abc".into()), name: "Lower".into(), ..Default::default() }, 136, 8).unwrap();
+        assert!(matches!(
+            store.create_profile(ProfileCreateInput { id: Some("AbC".into()), name: "Mixed".into(), ..Default::default() }, 136, 8),
+            Err(StoreError::AlreadyExists(_))
+        ));
+
+        // Legacy collision injected directly in SQLite: detected and purge blocked
+        let fp_col = generate_fingerprint("AbC", PlatformOs::MacOs, 136, 8, None, None);
+        store.lock().unwrap().execute(
+            "INSERT INTO profiles (id, name, fingerprint_seed, platform_os, screen_width, screen_height, hardware_concurrency, locale, timezone, fingerprint_json, created_at, updated_at) VALUES ('AbC', 'LegacyCol', ?1, 'macos', 1440, 900, 8, 'en-US', 'UTC', ?2, 1, 1)",
+            params![i64::from(fp_col.seed), serde_json::to_string(&fp_col).unwrap()],
+        ).unwrap();
+        assert_eq!(store.conflicting_profile_ids("abc").unwrap(), vec!["AbC".to_owned()]);
+        assert!(!store.find_case_insensitive_id_collisions().unwrap().is_empty());
+        assert!(matches!(store.purge_profile("abc", &root, false), Err(StoreError::InvalidInput(_))));
+        store.lock().unwrap().execute("DELETE FROM profiles WHERE id = 'AbC'", []).unwrap();
+
+        // 4a. purge_trashed_profile rejects restored/active profile without touching disk
+        let p_safe = mk_profile(&store, "RestoredSafe");
+        let p_safe_dir = resolve_profile_dir(&root, &p_safe.id).unwrap();
+        std::fs::create_dir_all(&p_safe_dir).unwrap();
+        std::fs::write(p_safe_dir.join("keep.txt"), b"ok").unwrap();
+        store.trash_profile(&p_safe.id).unwrap();
+        store.restore_profile(&p_safe.id).unwrap();
+        assert!(matches!(store.purge_trashed_profile(&p_safe.id, &root, false), Err(StoreError::NotTrashed(_))));
+        assert!(store.get_profile(&p_safe.id).unwrap().is_some());
+        assert!(p_safe_dir.join("keep.txt").is_file());
+        store.trash_profile(&p_safe.id).unwrap();
+        store.purge_trashed_profile(&p_safe.id, &root, false).unwrap();
+        assert!(store.get_profile(&p_safe.id).unwrap().is_none() && !p_safe_dir.exists());
+
+        // 4b. Crash recovery: .deleting-* dir for a profile still in DB is restored on Store::open
+        let p_rec = mk_profile(&store, "CrashRecover");
+        let doomed_dir = root.join(format!("{}.deleting-crash999", p_rec.id));
+        std::fs::create_dir_all(doomed_dir.join("Default/Network")).unwrap();
+        std::fs::write(doomed_dir.join("Default/Network/Cookies"), b"precious").unwrap();
+        drop(store);
+        let store = Store::open(&db_path).unwrap();
+        let restored_dir = resolve_profile_dir(&root, &p_rec.id).unwrap();
+        assert!(!doomed_dir.exists(), "doomed dir should have been moved back");
+        assert_eq!(std::fs::read(restored_dir.join("Default/Network/Cookies")).unwrap(), b"precious");
+
+        // 8a. clear_proxy = true resets locale & languages alongside timezone when !timezone_manual
+        let sys_tz = crate::locale::system_timezone();
+        let exp_locale = crate::locale::locale_for_country_or_tz(None, Some(&sys_tz));
+        let exp_langs = crate::locale::languages_for_locale(&exp_locale);
+        let (foreign_tz, foreign_loc) = if exp_locale == "ja-JP" { ("Europe/Berlin", "de-DE") } else { ("Asia/Tokyo", "ja-JP") };
+        let mut fp_auto = generate_fingerprint("p_loc_reset_auto", PlatformOs::MacOs, 136, 8, Some(foreign_tz), Some(foreign_loc));
+        fp_auto.timezone_manual = false;
+        let p_auto = store.create_profile(ProfileCreateInput {
+            name: "AutoLoc".into(), proxy: Some(sample_proxy()), fingerprint: Some(fp_auto), ..Default::default()
+        }, 136, 8).unwrap();
+        let cleared = store.update_profile(&p_auto.id, ProfileUpdateInput { clear_proxy: true, ..Default::default() }).unwrap();
+        assert_eq!(cleared.fingerprint.timezone, sys_tz);
+        assert_eq!(cleared.fingerprint.locale, exp_locale);
+        assert_eq!(cleared.fingerprint.languages, exp_langs);
+
+        // 8b. patch_settings updates only specified fields atomically without clobbering pacing
+        let p_def = mk_profile(&store, "PatchDefault");
+        store.set_default_agent_profile_id(Some(&p_def.id)).unwrap();
+        store.upsert_domain_pacing_rule("/tmp", "instagram.com", PacingMode::Careful, false).unwrap();
+        let patched = store.patch_settings("/tmp", &AppSettingsPatch {
+            theme: Some(ThemePreference::Dark),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(patched.theme, ThemePreference::Dark);
+        assert_eq!(patched.default_agent_profile_id.as_deref(), Some(p_def.id.as_str()));
+        assert!(patched.pacing.domain_rules.iter().any(|r| r.domain == "instagram.com" && r.mode == PacingMode::Careful));
+        // Clearing nullable field via JSON null works while omitting leaves it intact
+        let clear_patch: AppSettingsPatch = serde_json::from_str(r#"{"default_agent_profile_id": null}"#).unwrap();
+        let after_clear = store.patch_settings("/tmp", &clear_patch).unwrap();
+        assert_eq!(after_clear.default_agent_profile_id, None);
+        assert_eq!(after_clear.theme, ThemePreference::Dark);
     }
 }

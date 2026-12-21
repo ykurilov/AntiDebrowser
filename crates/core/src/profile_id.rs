@@ -17,6 +17,8 @@ pub enum ProfileIdError {
     InvalidFormat(String),
     #[error("profile id '{0}' is a reserved Windows device name")]
     ReservedDeviceName(String),
+    #[error("profile id '{0}' is reserved")]
+    ReservedId(String),
     #[error("resolved profile path '{path}' escapes profiles root '{root}'")]
     PathEscapesRoot { path: PathBuf, root: PathBuf },
     #[error("filesystem error while resolving profile path: {0}")]
@@ -37,6 +39,9 @@ pub fn validate_profile_id(id: &str) -> Result<(), ProfileIdError> {
         || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(ProfileIdError::InvalidFormat(id.to_owned()));
+    }
+    if id.eq_ignore_ascii_case("default") {
+        return Err(ProfileIdError::ReservedId(id.to_owned()));
     }
     if is_reserved_windows_device_name(id) {
         return Err(ProfileIdError::ReservedDeviceName(id.to_owned()));
@@ -188,5 +193,16 @@ mod tests {
             assert!(matches!(resolve_profile_dir(&root, "p_dangling1234"), Err(ProfileIdError::PathEscapesRoot { .. })));
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit3_rejects_reserved_default_profile_id_case_insensitively() {
+        for name in ["default", "DEFAULT", "Default", "DeFaUlT"] {
+            assert!(
+                matches!(validate_profile_id(name), Err(ProfileIdError::ReservedId(_))),
+                "expected ReservedId for {name}"
+            );
+            assert!(resolve_profile_dir(Path::new("/tmp/profiles"), name).is_err());
+        }
     }
 }

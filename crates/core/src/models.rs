@@ -459,7 +459,7 @@ impl Default for PacingConfig {
 
 impl PacingConfig {
     /// Computes effective pacing mode for `page_url`; `session_override` can only slow down
-    /// (never weaken) an explicit matching domain rule.
+    /// (never weaken) an explicit matching domain rule or the global `default_mode`.
     pub fn effective_mode_for_url(&self, page_url: Option<&str>, session_override: Option<PacingMode>) -> PacingMode {
         let matched = page_url
             .map(str::trim)
@@ -473,7 +473,7 @@ impl PacingConfig {
             });
         match matched {
             Some(rule_mode) => session_override.map_or(rule_mode, |ov| rule_mode.max(ov)),
-            None => session_override.unwrap_or(self.default_mode),
+            None => session_override.map_or(self.default_mode, |ov| self.default_mode.max(ov)),
         }
     }
 }
@@ -498,6 +498,30 @@ impl Default for AppSettings {
             data_dir: String::new(), default_agent_profile_id: None, pacing: PacingConfig::default(),
         }
     }
+}
+
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettingsPatch {
+    pub theme: Option<ThemePreference>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub active_runtime_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub custom_chromium_path: Option<Option<String>>,
+    pub auto_start_keep_open: Option<bool>,
+    pub default_webrtc_policy: Option<WebRtcPolicy>,
+    pub data_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_agent_profile_id: Option<Option<String>>,
+    pub pacing: Option<PacingConfig>,
 }
 
 /// Safe metadata summary of a saved profile credential (strictly WITHOUT password).
@@ -682,12 +706,19 @@ mod tests {
             (Some("https://example.com/"), Some(PacingMode::Careful), PacingMode::Careful),
             (Some("https://example.com/"), Some(PacingMode::Fast), PacingMode::Normal),
             (Some("https://strict.example.com/"), None, PacingMode::Careful),
-            (Some("https://other.test/"), Some(PacingMode::Fast), PacingMode::Fast),
+            (Some("https://other.test/"), Some(PacingMode::Fast), PacingMode::Normal),
             (None, Some(PacingMode::Careful), PacingMode::Careful),
             (Some("about:blank"), None, PacingMode::Normal),
         ] {
             assert_eq!(custom.effective_mode_for_url(url, ov), exp);
         }
+        let careful_default = PacingConfig { default_mode: PacingMode::Careful, domain_rules: vec![] };
+        assert_eq!(careful_default.effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Fast)), PacingMode::Careful);
+        assert_eq!(careful_default.effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Normal)), PacingMode::Careful);
+        assert_eq!(careful_default.effective_mode_for_url(None, Some(PacingMode::Fast)), PacingMode::Careful);
+        let fast_default = PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] };
+        assert_eq!(fast_default.effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Careful)), PacingMode::Careful);
+        assert_eq!(fast_default.effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Normal)), PacingMode::Normal);
         let legacy: AppSettings = serde_json::from_str(r#"{"theme":"system","active_runtime_id":null,"custom_chromium_path":null,"auto_start_keep_open":true,"default_webrtc_policy":"disable_non_proxied_udp","data_dir":"/tmp/test"}"#).unwrap();
         assert_eq!(legacy.pacing, PacingConfig::default());
     }

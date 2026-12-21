@@ -14,13 +14,18 @@ const FORBIDDEN_SUFFIXES: &[&str] = &[
     "co.id", "or.id", "web.id", "go.id",
     "com.sg", "org.sg", "net.sg", "gov.sg",
     "co.nz", "co.za", "co.in", "co.kr",
+    "com.ru", "org.ru", "net.ru", "pp.ru",
     "com.ua", "com.tr", "com.mx", "com.ar", "com.tw", "com.hk", "com.cn",
-    // Shared multi-tenant hosting suffixes
+    // Shared multi-tenant hosting & DDNS suffixes
     "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev",
     "herokuapp.com", "appspot.com", "blogspot.com", "wordpress.com",
     "s3.amazonaws.com", "cloudfront.net", "firebaseapp.com", "web.app",
-    "workers.dev", "fly.dev", "onrender.com", "railway.app",
+    "workers.dev", "fly.dev", "onrender.com", "railway.app", "up.railway.app",
     "azurewebsites.net", "ngrok.io", "ngrok-free.app",
+    "trycloudflare.com", "supabase.co", "myshopify.com", "replit.app", "repl.co",
+    "duckdns.org", "deno.dev", "glitch.me", "loca.lt",
+    "storage.googleapis.com", "r2.dev", "koyeb.app",
+    "surge.sh", "gitbook.io", "notion.site", "my.salesforce.com",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -153,8 +158,7 @@ fn parse_origin_pattern(raw: &str) -> Result<ParsedOriginPattern, String> {
     }
 
     let explicit_port = parsed.port();
-    let required_scheme = (has_explicit_scheme && (parsed.scheme() == "https" || explicit_port.is_some()))
-        .then(|| parsed.scheme().to_owned());
+    let required_scheme = has_explicit_scheme.then(|| parsed.scheme().to_owned());
     Ok(ParsedOriginPattern { host, is_ip, required_scheme, required_port: explicit_port })
 }
 
@@ -171,7 +175,7 @@ fn extract_raw_authority_host(authority: &str) -> &str {
 }
 
 fn normalize_host(raw_host: &str) -> String {
-    raw_host.trim().trim_end_matches('.').to_ascii_lowercase()
+    strip_brackets(raw_host.trim()).trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -250,5 +254,41 @@ mod tests {
         assert!(!origin_matches_pattern("https://other-app.vercel.app/login", "my-app.vercel.app"));
         assert!(origin_matches_pattern("https://docs.myorg.github.io/auth", "*.myorg.github.io"));
         assert!(!origin_matches_pattern("https://evil.github.io/auth", "*.myorg.github.io"));
+    }
+
+    #[test]
+    fn audit3_explicit_http_pins_scheme_ipv6_normalizes_and_new_suffixes_rejected() {
+        // Explicit http:// must pin scheme to http (must not match https://)
+        assert!(origin_matches_pattern("http://internal.example/login", "http://internal.example"));
+        assert!(!origin_matches_pattern("https://internal.example/login", "http://internal.example"));
+        assert!(origin_matches_pattern("https://internal.example/login", "https://internal.example"));
+        assert!(!origin_matches_pattern("http://internal.example/login", "https://internal.example"));
+        // Without explicit scheme, both http and https match
+        assert!(origin_matches_pattern("http://internal.example/login", "internal.example"));
+        assert!(origin_matches_pattern("https://internal.example/login", "internal.example"));
+
+        // IPv6 host normalized without brackets
+        let ipv6_spec = parse_origin_pattern_spec("http://[::1]:8080/login").unwrap();
+        assert_eq!(ipv6_spec.host, "::1");
+        assert!(ipv6_spec.is_ip);
+        assert_eq!(ipv6_spec.required_scheme.as_deref(), Some("http"));
+        assert_eq!(ipv6_spec.required_port, Some(8080));
+        assert!(origin_matches_pattern("http://[::1]:8080/login", "http://[::1]:8080"));
+        assert!(!origin_matches_pattern("https://[::1]:8080/login", "http://[::1]:8080"));
+        assert!(!origin_matches_pattern("http://[::1]:9090/login", "http://[::1]:8080"));
+
+        // Newly added public / multi-tenant / DDNS suffixes must be rejected
+        for forbidden in [
+            "com.ru", "*.com.ru", "org.ru", "net.ru", "pp.ru",
+            "trycloudflare.com", "*.trycloudflare.com", "supabase.co", "myshopify.com",
+            "replit.app", "repl.co", "duckdns.org", "deno.dev", "glitch.me",
+            "loca.lt", "storage.googleapis.com", "r2.dev", "koyeb.app",
+            "up.railway.app", "surge.sh", "gitbook.io", "notion.site", "my.salesforce.com",
+        ] {
+            assert!(validate_origin_pattern(forbidden).is_err(), "expected error for {forbidden}");
+        }
+        for allowed in ["my-app.trycloudflare.com", "shop.myshopify.com", "project.com.ru", "demo.deno.dev"] {
+            assert!(validate_origin_pattern(allowed).is_ok(), "expected ok for {allowed}");
+        }
     }
 }

@@ -194,17 +194,9 @@ pub fn has_restorable_session(user_data_dir: &Path) -> bool {
     RESTORABLE_SESSION_PATHS.iter().any(|rel| user_data_dir.join(rel).exists())
 }
 
-/// Deletes rebuildable GPU/shader caches after stop, preserving all session/auth/prefs data.
+/// Deletes rebuildable GPU/shader caches after stop, preserving all session/auth/prefs/SW data.
 pub fn clean_post_stop_caches(user_data_dir: &Path) {
     remove_paths(user_data_dir, POST_STOP_CACHE_DIRS, false, "rebuildable post-stop cache");
-    let sw_cache = user_data_dir.join(SERVICE_WORKER_CACHE_DIR);
-    if fs::symlink_metadata(&sw_cache).is_ok_and(|m| m.file_type().is_dir())
-        && dir_size_bytes(&sw_cache) > SERVICE_WORKER_CACHE_LIMIT_BYTES
-    {
-        if let Err(err) = fs::remove_dir_all(&sw_cache) {
-            tracing::debug!(path = %sw_cache.display(), error = %err, "failed to remove oversized SW cache");
-        }
-    }
 }
 
 /// Applies optional post-close cleanup policy after Chromium stops.
@@ -310,18 +302,6 @@ fn remove_path_strict(target: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
-}
-
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else { return 0 };
-    entries
-        .flatten()
-        .map(|e| match e.file_type() {
-            Ok(ft) if ft.is_dir() => dir_size_bytes(&e.path()),
-            Ok(ft) if ft.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
-            _ => 0,
-        })
-        .sum()
 }
 
 fn read_prefs_object_or_empty(path: &Path) -> io::Result<Map<String, Value>> {
@@ -507,8 +487,10 @@ mod tests {
         big.set_len(SERVICE_WORKER_CACHE_LIMIT_BYTES + 1).unwrap();
         drop(big);
         clean_post_stop_caches(root);
-        assert!(!root.join(SERVICE_WORKER_CACHE_DIR).exists());
+        assert!(root.join(SERVICE_WORKER_CACHE_DIR).join("big.bin").is_file(), "clean_post_stop_caches must preserve Service Worker CacheStorage when CloseCleanupPolicy is off");
         assert!(root.join("Default/Service Worker/Database/CURRENT").is_file());
+        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_site_storage: true, ..Default::default() });
+        assert!(!root.join(SERVICE_WORKER_CACHE_DIR).exists(), "CloseCleanupPolicy clear_site_storage must clean Service Worker CacheStorage");
     }
 
     #[test]
