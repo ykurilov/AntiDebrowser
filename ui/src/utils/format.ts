@@ -14,14 +14,14 @@ export interface AvatarPalette {
 }
 
 const AVATAR_PALETTES: AvatarPalette[] = [
-  { from: "#15B392", to: "#1C89BF", shadow: "rgba(28, 137, 191, 0.28)" },
-  { from: "#007AFF", to: "#5856D6", shadow: "rgba(0, 122, 255, 0.28)" },
-  { from: "#34C759", to: "#0EA5E9", shadow: "rgba(52, 199, 89, 0.26)" },
-  { from: "#FF9500", to: "#FF5E3A", shadow: "rgba(255, 149, 0, 0.28)" },
-  { from: "#AF52DE", to: "#5856D6", shadow: "rgba(175, 82, 222, 0.28)" },
-  { from: "#0EA5E9", to: "#2563EB", shadow: "rgba(37, 99, 235, 0.28)" },
-  { from: "#EC4899", to: "#8B5CF6", shadow: "rgba(236, 72, 153, 0.26)" },
-  { from: "#14B8A6", to: "#0284C7", shadow: "rgba(20, 184, 166, 0.28)" },
+  { from: "#2BA89C", to: "#2B77AD", shadow: "rgba(43, 119, 173, 0.20)" },
+  { from: "#3B82F6", to: "#5A67D8", shadow: "rgba(59, 130, 246, 0.20)" },
+  { from: "#38B27A", to: "#2B8EB8", shadow: "rgba(43, 142, 184, 0.20)" },
+  { from: "#E88C38", to: "#D9664A", shadow: "rgba(217, 102, 74, 0.20)" },
+  { from: "#9A67D6", to: "#6060C8", shadow: "rgba(96, 96, 200, 0.20)" },
+  { from: "#3699D8", to: "#3C6CE0", shadow: "rgba(60, 108, 224, 0.20)" },
+  { from: "#D46394", to: "#8662D4", shadow: "rgba(134, 98, 212, 0.20)" },
+  { from: "#2EA89E", to: "#2B74B8", shadow: "rgba(43, 116, 184, 0.20)" },
 ];
 
 export function avatarPaletteFromSeed(seed: number): AvatarPalette {

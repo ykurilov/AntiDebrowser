@@ -629,12 +629,8 @@ export function ProfileInspector({
 
   return (
     <aside
-      style={{
-        width: 400,
-        backgroundColor: "var(--bg-inspector)",
-        borderLeft: "1px solid var(--border-hairline)",
-      }}
-      className="shrink-0 h-full flex flex-col animate-inspector-in select-none"
+      style={{ width: 392 }}
+      className="lg-glass-surface m-2 ml-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col animate-inspector-in select-none overflow-hidden"
     >
       {/* Inspector Header */}
       <div
@@ -653,10 +649,11 @@ export function ProfileInspector({
             <div
               data-tauri-drag-region
               style={{
-                background: `linear-gradient(135deg, ${palette.from}, ${palette.to})`,
-                boxShadow: isRunning ? "var(--running-glow)" : undefined,
+                background: `linear-gradient(145deg, ${palette.from}, ${palette.to})`,
+                boxShadow:
+                  "inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 2px 6px rgba(0, 0, 0, 0.10)",
               }}
-              className="w-10 h-10 rounded-[11px] flex items-center justify-center text-[13.5px] font-bold text-white shrink-0"
+              className="w-[38px] h-[38px] rounded-[11px] flex items-center justify-center text-[13px] font-semibold text-white shrink-0"
             >
               {profileInitials(profile.name)}
             </div>
@@ -674,7 +671,7 @@ export function ProfileInspector({
                     onClick={() => onEditProfile(profile)}
                     title="Редактировать профиль"
                     aria-label="Редактировать профиль"
-                    className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
+                    className="lg-btn-icon !w-6 !h-6 shrink-0"
                   >
                     <Pencil className="w-3 h-3" />
                   </button>
@@ -724,9 +721,9 @@ export function ProfileInspector({
             type="button"
             onClick={onClose}
             aria-label="Закрыть инспектор"
-            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] hig-transition cursor-pointer"
+            className="lg-btn-icon"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -737,27 +734,15 @@ export function ProfileInspector({
               <button
                 type="button"
                 onClick={() => onRestoreProfile(profile)}
-                style={{
-                  backgroundColor: "var(--accent)",
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[9px] text-[12.5px] font-semibold text-white hover:brightness-105 active:scale-[0.98] hig-transition cursor-pointer"
+                className="lg-btn-tinted flex-1"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Восстановить
               </button>
-              <ConfirmPurgeButton
-                onConfirm={() => onPurgeProfile(profile)}
-                className="inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[9px] text-[12.5px] font-semibold hover:brightness-95 active:scale-[0.98] hig-transition cursor-pointer"
-              />
+              <ConfirmPurgeButton onConfirm={() => onPurgeProfile(profile)} />
             </>
           ) : isBusy ? (
-            <div
-              style={{
-                backgroundColor: "var(--bg-segmented)",
-                color: "var(--text-secondary)",
-              }}
-              className="flex-1 inline-flex items-center justify-center gap-2 py-1.5 px-3 rounded-[9px] text-[12.5px] font-medium"
-            >
+            <div className="lg-btn flex-1 opacity-75 pointer-events-none">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               {state === "starting" ? "Запуск Chromium…" : "Остановка…"}
             </div>
@@ -766,24 +751,17 @@ export function ProfileInspector({
               <button
                 type="button"
                 onClick={() => onFocusProfile(profile.id)}
-                style={{
-                  backgroundColor: "var(--accent)",
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[9px] text-[12.5px] font-semibold text-white hover:brightness-105 active:scale-[0.98] hig-transition cursor-pointer"
+                className="lg-btn flex-1"
               >
-                <AppWindow className="w-3.5 h-3.5" />
+                <AppWindow className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                 Показать окно
               </button>
               <button
                 type="button"
                 onClick={() => onStopProfile(profile.id)}
-                style={{
-                  backgroundColor: "var(--danger-soft)",
-                  color: "var(--danger-text)",
-                }}
-                className="inline-flex items-center justify-center gap-1.5 py-1.5 px-3.5 rounded-[9px] text-[12.5px] font-semibold hover:brightness-95 active:scale-[0.98] hig-transition cursor-pointer"
+                className="lg-btn-danger"
               >
-                <Square className="w-3 h-3 fill-current" />
+                <Square className="w-2.5 h-2.5 fill-current" />
                 Стоп
               </button>
             </>
@@ -791,21 +769,17 @@ export function ProfileInspector({
             <button
               type="button"
               onClick={() => onStartProfile(profile.id)}
-              style={{
-                backgroundColor: "var(--accent)",
-              }}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[9px] text-[12.5px] font-semibold text-white hover:brightness-105 active:scale-[0.98] hig-transition cursor-pointer"
+              className="lg-btn-tinted flex-1"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
+              <Play className="w-3 h-3 fill-current" />
               Запустить профиль
             </button>
           )}
         </div>
 
-        {/* Apple Segmented Control: 4 Tabs */}
+        {/* Tahoe Liquid Glass Segmented Tabs */}
         <div
-          style={{ backgroundColor: "var(--bg-segmented)" }}
-          className="grid grid-cols-4 gap-0.5 p-[3px] rounded-[10px]"
+          className="lg-segmented grid grid-cols-4 gap-0.5 h-[30px]"
           role="tablist"
         >
           {tabs.map((t) => {
@@ -816,17 +790,9 @@ export function ProfileInspector({
                 type="button"
                 role="tab"
                 aria-selected={active}
+                data-active={active ? "true" : "false"}
                 onClick={() => setTab(t.id)}
-                style={{
-                  backgroundColor: active
-                    ? "var(--bg-segmented-active)"
-                    : "transparent",
-                  boxShadow: active ? "var(--shadow-segmented)" : "none",
-                  color: active
-                    ? "var(--text-primary)"
-                    : "var(--text-secondary)",
-                }}
-                className="py-1.5 px-1 rounded-[7.5px] text-[11.5px] font-semibold hig-transition cursor-pointer truncate"
+                className="lg-segmented-item h-full px-1 text-[11.5px] truncate"
               >
                 {t.label}
               </button>
@@ -840,70 +806,59 @@ export function ProfileInspector({
         {/* ======================== TAB: OVERVIEW ======================== */}
         {tab === "overview" && (
           <>
-            {/* Keep Open Card */}
-            <div
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-hairline)",
-              }}
-              className="rounded-[12px] p-3.5 flex items-start justify-between gap-3"
-            >
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)]">
-                  <Pin
-                    className="w-3.5 h-3.5"
-                    style={{ color: "var(--accent)" }}
-                  />
-                  Постоянный профиль (Keep Open)
+            {/* Grouped Profile Behavior Toggles (System Settings style) */}
+            <div className="lg-section-group divide-y divide-[var(--border-hairline)] overflow-hidden">
+              <div className="p-3.5 flex items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    <Pin
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{ color: "var(--accent-text)" }}
+                    />
+                    Постоянный профиль (Keep Open)
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                    Автоматически запускается вместе с AntiDebrowser и не закрывается при отключении внешних агентов.
+                  </p>
                 </div>
-                <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  Автоматически запускается вместе с AntiDebrowser и не закрывается при отключении внешних агентов.
-                </p>
+                <AppleSwitch
+                  checked={profile.keep_open}
+                  disabled={isTrashed}
+                  ariaLabel="Постоянный профиль"
+                  onChange={(next) => void onSetKeepOpen(profile.id, next)}
+                />
               </div>
-              <AppleSwitch
-                checked={profile.keep_open}
-                disabled={isTrashed}
-                ariaLabel="Постоянный профиль"
-                onChange={(next) => void onSetKeepOpen(profile.id, next)}
-              />
-            </div>
 
-            {/* Block Agent Access (MCP) Card */}
-            <div
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-hairline)",
-              }}
-              className="rounded-[12px] p-3.5 flex items-start justify-between gap-3"
-            >
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)]">
-                  <ShieldOff
-                    className="w-3.5 h-3.5 shrink-0"
-                    style={{
-                      color: profile.block_agent_access
-                        ? "var(--warning-text)"
-                        : "var(--text-secondary)",
-                    }}
-                  />
-                  Запретить доступ агентам (MCP)
+              <div className="p-3.5 flex items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    <ShieldOff
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color: profile.block_agent_access
+                          ? "var(--warning-text)"
+                          : "var(--text-secondary)",
+                      }}
+                    />
+                    Запретить доступ агентам (MCP)
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                    Скрыть профиль от ИИ-агентов и запретить подключение через MCP.
+                  </p>
                 </div>
-                <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  Скрыть профиль от ИИ-агентов и запретить подключение через MCP.
-                </p>
+                <AppleSwitch
+                  checked={Boolean(profile.block_agent_access)}
+                  disabled={isTrashed}
+                  ariaLabel="Запретить доступ агентам (MCP)"
+                  onChange={(next) =>
+                    void onUpdateProfile(
+                      profile.id,
+                      { block_agent_access: next },
+                      true,
+                    )
+                  }
+                />
               </div>
-              <AppleSwitch
-                checked={Boolean(profile.block_agent_access)}
-                disabled={isTrashed}
-                ariaLabel="Запретить доступ агентам (MCP)"
-                onChange={(next) =>
-                  void onUpdateProfile(
-                    profile.id,
-                    { block_agent_access: next },
-                    true,
-                  )
-                }
-              />
             </div>
 
             {/* Folder */}
@@ -944,9 +899,10 @@ export function ProfileInspector({
                     key={tag}
                     style={{
                       backgroundColor: "var(--accent-soft)",
-                      color: "var(--accent)",
+                      color: "var(--accent-text)",
+                      border: "1px solid var(--accent-border)",
                     }}
-                    className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-full text-[11.5px] font-medium"
+                    className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-[3px] rounded-full text-[11.5px] font-medium"
                   >
                     <span>#{tag}</span>
                     {!isTrashed && (
@@ -980,11 +936,7 @@ export function ProfileInspector({
                   <button
                     type="button"
                     onClick={() => void handleAddTag()}
-                    style={{
-                      backgroundColor: "var(--bg-elevated)",
-                      border: "1px solid var(--border-strong)",
-                    }}
-                    className="p-2 rounded-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer active:scale-[0.96]"
+                    className="lg-btn-icon"
                     aria-label="Добавить тег"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1056,17 +1008,13 @@ export function ProfileInspector({
                   Установленных расширений нет. Нажмите «Установить расширение…», чтобы добавить из Chrome Web Store или файла.
                 </p>
               ) : (
-                <div className="space-y-1.5">
+                <div className="lg-section-group divide-y divide-[var(--border-hairline)] overflow-hidden">
                   {extensions.map((ext) => {
                     const enabled = profile.extensions.includes(ext.id);
                     return (
-                      <label
+                      <div
                         key={ext.id}
-                        style={{
-                          backgroundColor: "var(--bg-elevated)",
-                          border: "1px solid var(--border-hairline)",
-                        }}
-                        className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-[10px] cursor-pointer hover:border-[var(--border-strong)] hig-transition"
+                        className="flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-[var(--bg-card-hover)] hig-transition"
                       >
                         <div className="min-w-0">
                           <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
@@ -1076,14 +1024,13 @@ export function ProfileInspector({
                             {ext.extension_id}
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
-                          disabled={isTrashed}
+                        <AppleSwitch
                           checked={enabled}
+                          disabled={isTrashed}
+                          ariaLabel={`Расширение ${ext.name}`}
                           onChange={() => void handleToggleExtension(ext.id)}
-                          className="w-4 h-4 accent-[#007AFF] rounded cursor-pointer"
                         />
-                      </label>
+                      </div>
                     );
                   })}
                 </div>
@@ -1099,11 +1046,7 @@ export function ProfileInspector({
                 <button
                   type="button"
                   onClick={() => onCloneProfile(profile)}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    border: "1px solid var(--border-strong)",
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn flex-1"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   Клонировать
@@ -1112,11 +1055,7 @@ export function ProfileInspector({
                   type="button"
                   disabled={isRunning || isBusy}
                   onClick={() => onTrashProfile(profile)}
-                  style={{
-                    backgroundColor: "var(--danger-soft)",
-                    color: "var(--danger-text)",
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold hover:brightness-95 disabled:opacity-40 disabled:pointer-events-none active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn-danger flex-1"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   В корзину
@@ -1134,30 +1073,14 @@ export function ProfileInspector({
                 <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
                   Быстрая вставка прокси
                 </label>
-                <div
-                  style={{ backgroundColor: "var(--bg-segmented)" }}
-                  className="inline-flex p-[2px] rounded-[7px]"
-                >
+                <div className="lg-segmented inline-flex items-center h-[24px]">
                   {(["socks5", "http", "https"] as ProxyScheme[]).map((s) => (
                     <button
                       key={s}
                       type="button"
                       onClick={() => setDefaultScheme(s)}
-                      style={{
-                        backgroundColor:
-                          defaultScheme === s
-                            ? "var(--bg-segmented-active)"
-                            : "transparent",
-                        color:
-                          defaultScheme === s
-                            ? "var(--text-primary)"
-                            : "var(--text-tertiary)",
-                        boxShadow:
-                          defaultScheme === s
-                            ? "var(--shadow-segmented)"
-                            : "none",
-                      }}
-                      className="px-2 py-0.5 rounded-[5px] text-[10.5px] font-semibold uppercase cursor-pointer hig-transition"
+                      data-active={defaultScheme === s ? "true" : "false"}
+                      className="lg-segmented-item h-full px-2 text-[10px] uppercase"
                     >
                       {s}
                     </button>
@@ -1258,8 +1181,7 @@ export function ProfileInspector({
                   type="button"
                   disabled={!proxyRaw.trim() || savingProxy || isTrashed}
                   onClick={() => void handleSaveProxy()}
-                  style={{ backgroundColor: "var(--accent)" }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-white hover:brightness-105 disabled:opacity-40 active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn-tinted flex-1"
                 >
                   {savingProxy ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1272,11 +1194,7 @@ export function ProfileInspector({
                   type="button"
                   disabled={(!proxyRaw.trim() && !profile.proxy) || checkingProxy}
                   onClick={() => void handleCheckProxy()}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    border: "1px solid var(--border-strong)",
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-40 active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn flex-1"
                 >
                   {checkingProxy ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1292,7 +1210,7 @@ export function ProfileInspector({
                   type="button"
                   disabled={savingProxy}
                   onClick={() => void handleClearProxy()}
-                  className="w-full py-1.5 rounded-[9px] text-[11.5px] font-medium text-[var(--text-tertiary)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                  className="lg-btn-danger w-full"
                 >
                   Убрать прокси (переключить на прямой IP)
                 </button>
@@ -1340,16 +1258,12 @@ export function ProfileInspector({
                 type="button"
                 disabled={regeneratingFp || isTrashed}
                 onClick={() => void handleRegenerateFingerprint()}
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  border: "1px solid var(--border-strong)",
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer whitespace-nowrap"
+                className="lg-btn flex-1"
               >
                 {regeneratingFp ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
                 )}
                 Новый отпечаток
               </button>
@@ -1362,13 +1276,7 @@ export function ProfileInspector({
                     : "Запустите профиль для проверки в браузере"
                 }
                 onClick={() => void handleCaptureFingerprint()}
-                style={{
-                  backgroundColor: isRunning
-                    ? "var(--accent)"
-                    : "var(--bg-segmented)",
-                  color: isRunning ? "#FFFFFF" : "var(--text-tertiary)",
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] text-[11.5px] font-semibold hover:brightness-105 disabled:opacity-60 active:scale-[0.98] hig-transition cursor-pointer whitespace-nowrap"
+                className="lg-btn-tinted flex-1"
               >
                 {capturingFp ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -1868,11 +1776,7 @@ export function ProfileInspector({
                 <button
                   type="button"
                   onClick={() => onCloneProfile(profile)}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    border: "1px solid var(--border-strong)",
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn flex-1"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   Клонировать
@@ -1881,11 +1785,7 @@ export function ProfileInspector({
                   type="button"
                   disabled={isRunning || isBusy}
                   onClick={() => onTrashProfile(profile)}
-                  style={{
-                    backgroundColor: "var(--danger-soft)",
-                    color: "var(--danger-text)",
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[10px] text-[12px] font-semibold hover:brightness-95 disabled:opacity-40 disabled:pointer-events-none active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn-danger flex-1"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   В корзину
@@ -1990,14 +1890,9 @@ function ProxyDiagnosticCard({
           <button
             type="button"
             onClick={() => void onApplyGeo()}
-            style={{
-              backgroundColor: "var(--bg-card)",
-              border: "1px solid var(--success-border)",
-              color: "var(--success-text)",
-            }}
-            className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-[9px] text-[12px] font-semibold hover:brightness-98 active:scale-[0.98] hig-transition cursor-pointer"
+            className="lg-btn w-full"
           >
-            <Globe className="w-3.5 h-3.5" />
+            <Globe className="w-3.5 h-3.5 text-[var(--success-text)]" />
             Применить пояс и язык к профилю
           </button>
         )}

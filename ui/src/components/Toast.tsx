@@ -36,11 +36,8 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
         return (
           <div
             key={toast.id}
-            style={{
-              backgroundColor: "var(--bg-sheet)",
-              boxShadow: "var(--shadow-toast)",
-            }}
-            className="pointer-events-auto animate-sheet-in flex items-start gap-2.5 rounded-2xl px-3.5 py-2.5 backdrop-blur-xl"
+            style={{ boxShadow: "var(--shadow-toast)" }}
+            className="lg-glass-surface pointer-events-auto animate-sheet-in flex items-start gap-2.5 rounded-[16px] px-3.5 py-2.5"
           >
             <Icon
               className="w-4 h-4 shrink-0 mt-0.5"
@@ -59,10 +56,10 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
-              className="p-0.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] hig-transition cursor-pointer"
+              className="lg-btn-icon !w-6 !h-6 shrink-0"
               aria-label="Закрыть уведомление"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-3 h-3" />
             </button>
           </div>
         );

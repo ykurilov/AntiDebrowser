@@ -109,22 +109,18 @@ export function Sidebar({
 
   return (
     <aside
-      style={{
-        width: 248,
-        backgroundColor: "var(--bg-sidebar)",
-        borderRight: "1px solid var(--border-hairline)",
-      }}
-      className="shrink-0 h-full flex flex-col select-none backdrop-blur-2xl"
+      style={{ width: 236 }}
+      className="lg-sidebar m-2 mr-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col select-none overflow-hidden"
     >
       {/* Safe top area for native macOS traffic lights + draggable header */}
       <div
         data-tauri-drag-region
-        className="pt-[42px] px-4 pb-3 flex items-center gap-2.5 shrink-0"
+        className="pt-[38px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0"
       >
-        <BrandLogo size={30} className="shrink-0 pointer-events-none" />
+        <BrandLogo size={28} className="shrink-0 pointer-events-none" />
         <div className="min-w-0 flex-1 pointer-events-none">
           <div className="flex items-center gap-1.5">
-            <span className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+            <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
               AntiDebrowser
             </span>
           </div>
@@ -145,7 +141,7 @@ export function Sidebar({
       </div>
 
       {/* Scrollable navigation body */}
-      <div className="flex-1 overflow-y-auto mac-scroll px-2.5 pt-1 pb-4 space-y-5">
+      <div className="flex-1 overflow-y-auto mac-scroll px-2 pt-0.5 pb-3.5 space-y-5">
         {/* Primary Sections */}
         <nav aria-label="Разделы" className="space-y-0.5">
           {navItems.map((item) => {
@@ -167,16 +163,19 @@ export function Sidebar({
                     ? "var(--accent-soft)"
                     : "transparent",
                   color: isSelected
-                    ? "var(--accent)"
+                    ? "var(--accent-text)"
                     : "var(--text-primary)",
+                  boxShadow: isSelected
+                    ? "inset 0 1px 0 rgba(255, 255, 255, 0.25)"
+                    : "none",
                 }}
-                className="w-full flex items-center gap-2.5 px-2.5 py-[7px] rounded-[9px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] active:scale-[0.985] cursor-pointer"
+                className="w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] active:scale-[0.985] cursor-pointer"
               >
                 <Icon
                   className="w-[15px] h-[15px] shrink-0"
                   style={{
                     color: isSelected
-                      ? "var(--accent)"
+                      ? "var(--accent-text)"
                       : item.liveGreen && item.count > 0
                         ? "var(--success)"
                         : "var(--text-secondary)",
@@ -185,11 +184,12 @@ export function Sidebar({
                 <span className="flex-1 text-left truncate">{item.label}</span>
                 {item.liveGreen && item.count > 0 ? (
                   <span
+                    className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold tabular-nums"
                     style={{
-                      backgroundColor: "var(--success-soft)",
-                      color: "var(--success-text)",
+                      color: isSelected
+                        ? "var(--accent-text)"
+                        : "var(--success-text)",
                     }}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums"
                   >
                     <span
                       className="w-1.5 h-1.5 rounded-full"
@@ -202,7 +202,7 @@ export function Sidebar({
                     className="text-[11.5px] font-medium tabular-nums"
                     style={{
                       color: isSelected
-                        ? "var(--accent)"
+                        ? "var(--accent-text)"
                         : "var(--text-tertiary)",
                     }}
                   >
@@ -217,7 +217,7 @@ export function Sidebar({
         {/* Folders / Groups */}
         <div>
           <div className="flex items-center justify-between px-2.5 mb-1.5">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+            <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
               Папки
             </span>
             <button
@@ -227,7 +227,7 @@ export function Sidebar({
                 setNewGroupName("");
               }}
               title="Создать папку"
-              className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] hig-transition cursor-pointer active:scale-[0.94]"
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] hig-transition cursor-pointer active:scale-[0.94]"
             >
               <FolderPlus className="w-3.5 h-3.5" />
             </button>
@@ -246,13 +246,12 @@ export function Sidebar({
                     if (e.key === "Escape") setCreatingGroup(false);
                   }}
                   placeholder="Название папки…"
-                  className="hig-input w-full rounded-lg px-2 py-1 text-[12px]"
+                  className="hig-input w-full rounded-full px-2.5 py-1 text-[12px]"
                 />
                 <button
                   type="button"
                   onClick={() => void handleCreateGroupSubmit()}
-                  className="p-1.5 rounded-lg text-white cursor-pointer active:scale-[0.95]"
-                  style={{ backgroundColor: "var(--accent)" }}
+                  className="lg-btn-tinted !w-6 !h-6 !p-0 shrink-0"
                   aria-label="Сохранить папку"
                 >
                   <Check className="w-3 h-3" />
@@ -260,7 +259,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => setCreatingGroup(false)}
-                  className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+                  className="lg-btn-icon !w-6 !h-6 shrink-0"
                   aria-label="Отмена"
                 >
                   <X className="w-3 h-3" />
@@ -281,7 +280,10 @@ export function Sidebar({
 
               if (renamingGroup === group.name) {
                 return (
-                  <div key={group.name} className="px-1.5 py-0.5 flex items-center gap-1">
+                  <div
+                    key={group.name}
+                    className="px-1.5 py-0.5 flex items-center gap-1"
+                  >
                     <input
                       autoFocus
                       type="text"
@@ -291,13 +293,12 @@ export function Sidebar({
                         if (e.key === "Enter") void handleRenameSubmit(group.name);
                         if (e.key === "Escape") setRenamingGroup(null);
                       }}
-                      className="hig-input w-full rounded-lg px-2 py-1 text-[12px]"
+                      className="hig-input w-full rounded-full px-2.5 py-1 text-[12px]"
                     />
                     <button
                       type="button"
                       onClick={() => void handleRenameSubmit(group.name)}
-                      className="p-1.5 rounded-lg text-white cursor-pointer"
-                      style={{ backgroundColor: "var(--accent)" }}
+                      className="lg-btn-tinted !w-6 !h-6 !p-0 shrink-0"
                     >
                       <Check className="w-3 h-3" />
                     </button>
@@ -327,16 +328,19 @@ export function Sidebar({
                         ? "var(--accent-soft)"
                         : "transparent",
                       color: isSelected
-                        ? "var(--accent)"
+                        ? "var(--accent-text)"
                         : "var(--text-primary)",
+                      boxShadow: isSelected
+                        ? "inset 0 1px 0 rgba(255, 255, 255, 0.25)"
+                        : "none",
                     }}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[9px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+                    className="w-full flex items-center gap-2.5 px-2.5 py-[6.5px] rounded-[10px] text-[13px] font-medium hig-transition hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
                   >
                     <Folder
                       className="w-[14.5px] h-[14.5px] shrink-0"
                       style={{
                         color: isSelected
-                          ? "var(--accent)"
+                          ? "var(--accent-text)"
                           : "var(--text-secondary)",
                       }}
                     />
@@ -358,7 +362,7 @@ export function Sidebar({
                         setRenamingGroup(group.name);
                         setRenameValue(group.name);
                       }}
-                      className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active-subtle)] cursor-pointer"
+                      className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active-subtle)] cursor-pointer"
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
@@ -369,7 +373,7 @@ export function Sidebar({
                         e.stopPropagation();
                         void onDeleteGroup(group.name);
                       }}
-                      className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                      className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -384,14 +388,14 @@ export function Sidebar({
         {tags.length > 0 && (
           <div>
             <div className="flex items-center justify-between px-2.5 mb-2">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
                 Теги
               </span>
               {selectedTag && (
                 <button
                   type="button"
                   onClick={() => onSelectTag(null)}
-                  className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
                   Сбросить
                 </button>
@@ -415,18 +419,20 @@ export function Sidebar({
                     }}
                     style={{
                       backgroundColor: active
-                        ? "var(--accent)"
+                        ? "var(--accent-soft)"
                         : "var(--bg-hover-subtle)",
-                      color: active ? "#FFFFFF" : "var(--text-secondary)",
+                      color: active
+                        ? "var(--accent-text)"
+                        : "var(--text-secondary)",
                       border: active
-                        ? "1px solid transparent"
+                        ? "1px solid var(--accent-border)"
                         : "1px solid var(--border-hairline)",
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-[3px] rounded-full text-[11.5px] font-medium hig-transition hover:border-[var(--border-strong)] active:scale-[0.96] cursor-pointer"
+                    className="inline-flex items-center gap-1 h-[23px] px-2 rounded-full text-[11px] font-medium hig-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] active:scale-[0.96] cursor-pointer"
                   >
-                    <Tag className="w-2.5 h-2.5 opacity-75" />
+                    <Tag className="w-2.5 h-2.5 opacity-70" />
                     <span>{t.name}</span>
-                    <span className="tabular-nums opacity-65 text-[10.5px]">
+                    <span className="tabular-nums opacity-60 text-[10px]">
                       {t.count}
                     </span>
                   </button>

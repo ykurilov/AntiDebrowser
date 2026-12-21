@@ -307,10 +307,10 @@ export function ExtensionsWorkspace({
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden">
       {/* Left Pane: Install Card + Installed Extensions List */}
-      <div className="flex-1 min-w-0 h-full overflow-y-auto mac-scroll px-5 py-4 space-y-4">
+      <div className="flex-1 min-w-0 h-full overflow-y-auto mac-scroll px-5 pb-5 pt-1 space-y-4">
         {/* Top Install Card */}
         <section
-          className="hig-card rounded-[14px] p-4 space-y-3"
+          className="lg-grouped-list rounded-[16px] p-4 space-y-3"
           aria-label="Установка расширений"
         >
           <div className="flex items-start gap-3">
@@ -351,11 +351,7 @@ export function ExtensionsWorkspace({
             <button
               type="submit"
               disabled={!webstoreInput.trim() || isBusyInstalling}
-              style={{
-                backgroundColor: "var(--accent)",
-                boxShadow: "0 1px 3px rgba(0, 122, 255, 0.28)",
-              }}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+              className="lg-btn-primary lg-btn-md shrink-0"
             >
               {installingWebstore ? (
                 <>
@@ -396,11 +392,7 @@ export function ExtensionsWorkspace({
               type="button"
               disabled={isBusyInstalling}
               onClick={() => void handleInstallLocal(false)}
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-strong)",
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[9px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer"
+              className="lg-btn"
             >
               {installingLocal === "archive" ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
@@ -413,11 +405,7 @@ export function ExtensionsWorkspace({
               type="button"
               disabled={isBusyInstalling}
               onClick={() => void handleInstallLocal(true)}
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-strong)",
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[9px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-45 active:scale-[0.98] hig-transition cursor-pointer"
+              className="lg-btn"
             >
               {installingLocal === "dir" ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
@@ -476,11 +464,7 @@ export function ExtensionsWorkspace({
               <button
                 type="button"
                 onClick={onResetSearch}
-                style={{
-                  backgroundColor: "var(--bg-card)",
-                  border: "1px solid var(--border-strong)",
-                }}
-                className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-card-hover)] active:scale-[0.98] hig-transition cursor-pointer"
+                className="mt-4 lg-btn lg-btn-md"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Сбросить поиск
@@ -488,9 +472,9 @@ export function ExtensionsWorkspace({
             </div>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
                 Установленные расширения ({filteredExtensions.length})
               </span>
               <span className="text-[11.5px] text-[var(--text-tertiary)]">
@@ -498,79 +482,77 @@ export function ExtensionsWorkspace({
               </span>
             </div>
 
-            {filteredExtensions.map((ext) => {
-              const isSelected = selectedExtension?.id === ext.id;
-              const srcBadge = extensionSourceMeta(ext.source);
-              const attached = profilesByExtension.get(ext.id) ?? [];
-              const extraCount = Math.max(0, attached.length - 3);
-              const isConfirming = confirmDeleteId === ext.id;
-              const isDeleting = deletingId === ext.id;
+            <div className="lg-grouped-list rounded-[16px] overflow-hidden">
+              {filteredExtensions.map((ext, idx) => {
+                const isSelected = selectedExtension?.id === ext.id;
+                const srcBadge = extensionSourceMeta(ext.source);
+                const attached = profilesByExtension.get(ext.id) ?? [];
+                const isConfirming = confirmDeleteId === ext.id;
+                const isDeleting = deletingId === ext.id;
 
-              return (
-                <article
-                  key={ext.id}
-                  onClick={() => {
-                    setSelectedExtId(ext.id);
-                    if (confirmDeleteId && confirmDeleteId !== ext.id) {
-                      setConfirmDeleteId(null);
-                    }
-                  }}
-                  className={`group rounded-[14px] p-4 hig-transition cursor-pointer ${
-                    isSelected ? "hig-card-selected" : "hig-card"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-3.5">
-                    {/* Left: Badge + Meta + Attached Profile Chips */}
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <div
-                        style={{
-                          backgroundColor: isSelected
-                            ? "var(--accent-soft)"
-                            : "var(--bg-elevated)",
-                          border: `1px solid ${
-                            isSelected
-                              ? "var(--accent-border)"
-                              : "var(--border-hairline)"
-                          }`,
-                          color: isSelected
-                            ? "var(--accent)"
-                            : "var(--text-secondary)",
-                        }}
-                        className="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0 mt-0.5 hig-transition"
-                      >
-                        <Puzzle className="w-[18px] h-[18px]" />
-                      </div>
-
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-center flex-wrap gap-2">
-                          <h3 className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
-                            {ext.name}
-                          </h3>
-                          <span
-                            style={{
-                              backgroundColor: srcBadge.bg,
-                              color: srcBadge.color,
-                            }}
-                            className="px-2 py-[2px] rounded-full text-[10.5px] font-semibold shrink-0"
-                          >
-                            {srcBadge.label}
-                          </span>
+                return (
+                  <article
+                    key={ext.id}
+                    onClick={() => {
+                      setSelectedExtId(ext.id);
+                      if (confirmDeleteId && confirmDeleteId !== ext.id) {
+                        setConfirmDeleteId(null);
+                      }
+                    }}
+                    style={{
+                      borderTop:
+                        idx > 0 ? "1px solid var(--border-hairline)" : undefined,
+                      backgroundColor: isSelected
+                        ? "var(--bg-card-selected)"
+                        : undefined,
+                    }}
+                    className="group relative px-4 py-3.5 hig-transition hover:bg-[var(--bg-card-hover)] cursor-pointer"
+                  >
+                    {isSelected && (
+                      <span
+                        style={{ backgroundColor: "var(--accent)" }}
+                        className="absolute left-1 top-3 bottom-3 w-[3px] rounded-full"
+                      />
+                    )}
+                    <div className="flex items-center justify-between gap-3.5">
+                      {/* Left: Icon + Clean 2-Line Meta */}
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div
+                          style={{
+                            backgroundColor: isSelected
+                              ? "var(--accent-soft)"
+                              : "var(--bg-segmented)",
+                            color: isSelected
+                              ? "var(--accent-text)"
+                              : "var(--text-secondary)",
+                          }}
+                          className="w-[38px] h-[38px] rounded-[11px] flex items-center justify-center shrink-0 hig-transition"
+                        >
+                          <Puzzle className="w-[17px] h-[17px]" />
                         </div>
 
-                        <div className="text-[11.5px] font-mono-tabular tabular-nums text-[var(--text-tertiary)] truncate">
-                          {ext.extension_id}
-                        </div>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <h3 className="text-[13.5px] font-semibold tracking-[-0.012em] text-[var(--text-primary)] truncate">
+                              {ext.name}
+                            </h3>
+                            <span
+                              style={{ color: srcBadge.color }}
+                              className="text-[11.5px] font-medium shrink-0"
+                            >
+                              · {srcBadge.label}
+                            </span>
+                          </div>
 
-                        {/* Connection status + profile chips */}
-                        <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
-                          {attached.length > 0 ? (
-                            <>
+                          <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] truncate">
+                            <span className="font-mono-tabular text-[var(--text-tertiary)] truncate max-w-[200px]">
+                              {ext.extension_id}
+                            </span>
+                            <span className="opacity-35 shrink-0">·</span>
+                            {attached.length > 0 ? (
                               <span
-                                style={{
-                                  backgroundColor: "var(--success-soft)",
-                                  color: "var(--success-text)",
-                                }}
-                                className="inline-flex items-center gap-1.5 px-2 py-[2px] rounded-full text-[11px] font-semibold tabular-nums"
+                                style={{ color: "var(--success-text)" }}
+                                className="inline-flex items-center gap-1 font-medium shrink-0"
                               >
                                 <span
                                   className="w-1.5 h-1.5 rounded-full"
@@ -579,135 +561,79 @@ export function ExtensionsWorkspace({
                                 Подключено к {attached.length}{" "}
                                 {pluralProfileDative(attached.length)}
                               </span>
-                              {attached.slice(0, 3).map((p) => {
-                                const pal = avatarPaletteFromSeed(
-                                  p.fingerprint.seed,
-                                );
-                                return (
-                                  <span
-                                    key={p.id}
-                                    style={{
-                                      backgroundColor: "var(--bg-elevated)",
-                                      border: "1px solid var(--border-hairline)",
-                                      color: "var(--text-secondary)",
-                                    }}
-                                    className="inline-flex items-center gap-1.5 px-2 py-[2px] rounded-full text-[11px] font-medium max-w-[160px]"
-                                  >
-                                    <span
-                                      className="w-2 h-2 rounded-full shrink-0"
-                                      style={{ backgroundColor: pal.from }}
-                                    />
-                                    <span className="truncate">{p.name}</span>
-                                  </span>
-                                );
-                              })}
-                              {extraCount > 0 && (
-                                <span
-                                  style={{
-                                    backgroundColor: "var(--bg-segmented)",
-                                    color: "var(--text-secondary)",
-                                  }}
-                                  className="px-2 py-[2px] rounded-full text-[11px] font-semibold tabular-nums"
-                                >
-                                  +{extraCount}
-                                </span>
-                              )}
-                            </>
-                          ) : (
-                            <span
-                              style={{
-                                backgroundColor: "var(--bg-segmented)",
-                                color: "var(--text-tertiary)",
-                              }}
-                              className="inline-flex items-center px-2 py-[2px] rounded-full text-[11px] font-medium"
-                            >
-                              Не подключено
-                            </span>
-                          )}
+                            ) : (
+                              <span className="text-[var(--text-tertiary)] shrink-0">
+                                Не подключено
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    {/* Right: Profiles button + Delete action */}
-                    <div
-                      className="shrink-0 flex items-center gap-1.5"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setSelectedExtId(ext.id)}
-                        style={{
-                          backgroundColor: isSelected
-                            ? "var(--accent-soft)"
-                            : "var(--bg-elevated)",
-                          border: `1px solid ${
-                            isSelected
-                              ? "var(--accent-border)"
-                              : "var(--border-strong)"
-                          }`,
-                          color: isSelected
-                            ? "var(--accent)"
-                            : "var(--text-primary)",
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-semibold hover:brightness-98 active:scale-[0.98] hig-transition cursor-pointer"
+                      {/* Right: Unified 28px Liquid Glass Actions */}
+                      <div
+                        className="shrink-0 flex items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <SlidersHorizontal className="w-3.5 h-3.5" />
-                        Профили
-                      </button>
-
-                      {isConfirming ? (
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => void handleConfirmDelete(ext)}
-                            style={{ backgroundColor: "var(--danger)" }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
-                          >
-                            {isDeleting ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              "Удалить"
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => setConfirmDeleteId(null)}
-                            aria-label="Отменить удаление"
-                            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(ext.id)}
-                          title="Удалить расширение"
-                          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] active:scale-[0.95] hig-transition cursor-pointer"
+                          onClick={() => setSelectedExtId(ext.id)}
+                          className={isSelected ? "lg-btn-tinted" : "lg-btn"}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <SlidersHorizontal className="w-3 h-3" />
+                          Профили
                         </button>
-                      )}
+
+                        {isConfirming ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => void handleConfirmDelete(ext)}
+                              className="lg-btn-danger-solid"
+                            >
+                              {isDeleting ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                "Удалить"
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteId(null)}
+                              aria-label="Отменить удаление"
+                              className="lg-btn-icon"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(ext.id)}
+                            title="Удалить расширение"
+                            aria-label="Удалить расширение"
+                            className="lg-btn-icon lg-btn-icon-danger"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </article>
-              );
-            })}
+                  </article>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
 
-      {/* Right Pane: Attach to Profiles (380px) */}
+      {/* Right Pane: Floating Glass Panel — Attach to Profiles */}
       {selectedExtension && (
         <aside
-          style={{
-            width: 380,
-            backgroundColor: "var(--bg-inspector)",
-            borderLeft: "1px solid var(--border-hairline)",
-          }}
-          className="shrink-0 h-full flex flex-col select-none animate-inspector-in"
+          style={{ width: 376 }}
+          className="lg-glass-surface m-2 ml-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col select-none animate-inspector-in overflow-hidden"
           aria-label="Подключение к профилям"
         >
           {/* Panel Header */}
@@ -762,12 +688,7 @@ export function ExtensionsWorkspace({
                   batchBusy !== null
                 }
                 onClick={() => void handleBatchAttach(selectedExtension, true)}
-                style={{
-                  backgroundColor: "var(--accent-soft)",
-                  color: "var(--accent)",
-                  border: "1px solid var(--accent-border)",
-                }}
-                className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-[9px] text-[12px] font-semibold hover:brightness-98 disabled:opacity-40 disabled:pointer-events-none active:scale-[0.98] hig-transition cursor-pointer"
+                className="lg-btn-tinted w-full"
               >
                 {batchBusy === "all" ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -780,12 +701,7 @@ export function ExtensionsWorkspace({
                 type="button"
                 disabled={selectedAttachedCount === 0 || batchBusy !== null}
                 onClick={() => void handleBatchAttach(selectedExtension, false)}
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  color: "var(--text-primary)",
-                  border: "1px solid var(--border-strong)",
-                }}
-                className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-[9px] text-[12px] font-semibold hover:bg-[var(--bg-hover-subtle)] disabled:opacity-40 disabled:pointer-events-none active:scale-[0.98] hig-transition cursor-pointer"
+                className="lg-btn w-full"
               >
                 {batchBusy === "none" ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -798,20 +714,20 @@ export function ExtensionsWorkspace({
 
             {/* Profile Filter Input */}
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
               <input
                 type="text"
                 value={profileSearch}
                 onChange={(e) => setProfileSearch(e.target.value)}
                 placeholder="Фильтр профилей…"
-                className="hig-input w-full rounded-[9px] pl-8 pr-8 py-1.5 text-[12px]"
+                className="lg-search-input !h-[30px] w-full pl-8 pr-8 text-[12px]"
               />
               {profileSearch && (
                 <button
                   type="button"
                   onClick={() => setProfileSearch("")}
                   aria-label="Очистить фильтр профилей"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>

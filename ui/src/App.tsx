@@ -865,10 +865,10 @@ export function App() {
 
   return (
     <div
-      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
-      className="h-screen w-screen flex overflow-hidden"
+      style={{ color: "var(--text-primary)" }}
+      className="lg-canvas h-screen w-screen flex overflow-hidden"
     >
-      {/* Left Panel: macOS Frosted Sidebar (248px) */}
+      {/* Left Panel: Floating macOS Tahoe Liquid Glass Sidebar */}
       <Sidebar
         activeSection={activeSection}
         selectedGroup={selectedGroup}

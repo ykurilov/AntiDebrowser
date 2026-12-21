@@ -277,11 +277,7 @@ export function SettingsModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        style={{
-          backgroundColor: "var(--bg-sheet)",
-          boxShadow: "var(--shadow-sheet)",
-        }}
-        className="w-full max-w-[660px] max-h-[86vh] rounded-[18px] flex flex-col overflow-hidden backdrop-blur-2xl animate-sheet-in"
+        className="lg-sheet w-full max-w-[660px] max-h-[86vh] flex flex-col overflow-hidden animate-sheet-in"
       >
         {/* Header + Segmented Tabs */}
         <div
@@ -300,16 +296,14 @@ export function SettingsModal({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+              aria-label="Закрыть настройки"
+              className="lg-btn-icon"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div
-            style={{ backgroundColor: "var(--bg-segmented)" }}
-            className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
-          >
+          <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[32px]">
             {tabs.map((t) => {
               const Icon = t.icon;
               const active = tab === t.id;
@@ -318,16 +312,8 @@ export function SettingsModal({
                   key={t.id}
                   type="button"
                   onClick={() => setTab(t.id)}
-                  style={{
-                    backgroundColor: active
-                      ? "var(--bg-segmented-active)"
-                      : "transparent",
-                    boxShadow: active ? "var(--shadow-segmented)" : "none",
-                    color: active
-                      ? "var(--text-primary)"
-                      : "var(--text-secondary)",
-                  }}
-                  className="inline-flex items-center justify-center gap-1.5 py-1.5 px-1.5 rounded-[7.5px] text-[12px] font-semibold whitespace-nowrap hig-transition cursor-pointer"
+                  data-active={active ? "true" : "false"}
+                  className="lg-segmented-item h-full inline-flex items-center justify-center gap-1.5 px-2 text-[12px] whitespace-nowrap"
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{t.label}</span>
@@ -347,8 +333,7 @@ export function SettingsModal({
                   type="button"
                   disabled={downloading}
                   onClick={() => void handleDownloadPatched()}
-                  style={{ backgroundColor: "var(--accent)" }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn-primary lg-btn-md"
                 >
                   {downloadingKind === "patched" ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -361,11 +346,7 @@ export function SettingsModal({
                   type="button"
                   disabled={downloading}
                   onClick={() => void handleDownloadCft()}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    border: "1px solid var(--border-strong)",
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn lg-btn-md"
                 >
                   {downloadingKind === "cft" ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
@@ -378,11 +359,7 @@ export function SettingsModal({
                   type="button"
                   disabled={downloading}
                   onClick={() => void handlePickCustomBinary()}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    border: "1px solid var(--border-strong)",
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-55 active:scale-[0.98] hig-transition cursor-pointer"
+                  className="lg-btn lg-btn-md"
                 >
                   <FolderOpen className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                   Выбрать кастомный бинарник…
@@ -672,11 +649,7 @@ export function SettingsModal({
                     type="button"
                     disabled={!mcpStatus || mcpLoading}
                     onClick={() => void handleCopyMcpBinary()}
-                    style={{
-                      backgroundColor: "var(--bg-card)",
-                      border: "1px solid var(--border-strong)",
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+                    className="lg-btn"
                   >
                     {copiedMcpBinary ? (
                       <>
@@ -743,8 +716,7 @@ export function SettingsModal({
                     type="button"
                     disabled={!mcpStatus || mcpLoading}
                     onClick={() => void handleCopyMcpConfig()}
-                    style={{ backgroundColor: "var(--accent)" }}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+                    className="lg-btn-primary lg-btn-md shrink-0"
                   >
                     {copiedMcpConfig ? (
                       <>
@@ -771,10 +743,7 @@ export function SettingsModal({
                 <label className="text-[12px] font-semibold text-[var(--text-secondary)]">
                   Оформление
                 </label>
-                <div
-                  style={{ backgroundColor: "var(--bg-segmented)" }}
-                  className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
-                >
+                <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[34px]">
                   {themeChoices.map((ch) => {
                     const Icon = ch.icon;
                     const active = settings.theme === ch.id;
@@ -785,16 +754,8 @@ export function SettingsModal({
                         onClick={() =>
                           void onSaveSettings({ ...settings, theme: ch.id })
                         }
-                        style={{
-                          backgroundColor: active
-                            ? "var(--bg-segmented-active)"
-                            : "transparent",
-                          boxShadow: active ? "var(--shadow-segmented)" : "none",
-                          color: active
-                            ? "var(--text-primary)"
-                            : "var(--text-secondary)",
-                        }}
-                        className="inline-flex items-center justify-center gap-1.5 py-2 rounded-[7.5px] text-[12.5px] font-semibold hig-transition cursor-pointer"
+                        data-active={active ? "true" : "false"}
+                        className="lg-segmented-item h-full inline-flex items-center justify-center gap-1.5 text-[12.5px]"
                       >
                         <Icon className="w-3.5 h-3.5" />
                         {ch.label}

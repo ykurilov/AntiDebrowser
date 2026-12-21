@@ -54,7 +54,7 @@ export function ProxyInput({
           aria-label={
             masked ? "Показать пароль и изменить прокси" : "Скрыть пароль"
           }
-          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
+          className="lg-btn-icon shrink-0"
         >
           {masked ? (
             <Eye className="w-3.5 h-3.5" />

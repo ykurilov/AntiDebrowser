@@ -514,11 +514,7 @@ export function ProfileFormModal({
       <form
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          backgroundColor: "var(--bg-sheet)",
-          boxShadow: "var(--shadow-sheet)",
-        }}
-        className="w-full max-w-[630px] max-h-[92vh] rounded-[18px] flex flex-col overflow-hidden backdrop-blur-2xl animate-sheet-in"
+        className="lg-sheet w-full max-w-[630px] max-h-[92vh] flex flex-col overflow-hidden animate-sheet-in"
       >
         {/* Sheet Header */}
         <div
@@ -537,11 +533,8 @@ export function ProfileFormModal({
                 </span>
                 {isRunning && (
                   <span
-                    style={{
-                      backgroundColor: "var(--success-soft)",
-                      color: "var(--success-text)",
-                    }}
-                    className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10.5px] font-semibold"
+                    style={{ color: "var(--success-text)" }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium"
                   >
                     <span
                       className="w-1.5 h-1.5 rounded-full"
@@ -561,14 +554,14 @@ export function ProfileFormModal({
             type="button"
             onClick={onClose}
             aria-label="Закрыть окно"
-            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
+            className="lg-btn-icon shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {/* Scrollable Sheet Body */}
-        <div className="flex-1 overflow-y-auto mac-scroll px-5 py-3.5 space-y-3">
+        <div className="flex-1 overflow-y-auto mac-scroll px-5 py-3 space-y-2.5">
           {submitError && (
             <div
               style={{
@@ -623,10 +616,7 @@ export function ProfileFormModal({
               <Laptop className="w-3.5 h-3.5" />
               Операционная система профиля
             </label>
-            <div
-              style={{ backgroundColor: "var(--bg-segmented)" }}
-              className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
-            >
+            <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[32px]">
               {(["macos", "windows", "linux"] as PlatformOs[]).map((os) => {
                 const active = platformOs === os;
                 return (
@@ -634,16 +624,8 @@ export function ProfileFormModal({
                     key={os}
                     type="button"
                     onClick={() => handleSelectOs(os)}
-                    style={{
-                      backgroundColor: active
-                        ? "var(--bg-segmented-active)"
-                        : "transparent",
-                      boxShadow: active ? "var(--shadow-segmented)" : "none",
-                      color: active
-                        ? "var(--text-primary)"
-                        : "var(--text-secondary)",
-                    }}
-                    className="py-1.5 px-2 rounded-[7.5px] text-[12.5px] font-semibold hig-transition cursor-pointer"
+                    data-active={active ? "true" : "false"}
+                    className="lg-segmented-item h-full px-2 text-[12.5px]"
                   >
                     {platformLabel(os)}
                   </button>
@@ -653,16 +635,10 @@ export function ProfileFormModal({
           </div>
 
           {/* 3. Smart Proxy Input + Instant Check + Diagnostic Card */}
-          <div
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-hairline)",
-            }}
-            className="rounded-[12px] p-3 space-y-2"
-          >
+          <div className="lg-section-group p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                <Globe className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <Globe className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                 Прокси (опционально)
               </label>
 
@@ -671,36 +647,20 @@ export function ProfileFormModal({
                   <button
                     type="button"
                     onClick={handleClearProxy}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[7px] text-[11px] font-medium text-[var(--text-tertiary)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                    className="lg-btn-danger !h-[24px] !px-2.5 !text-[11px]"
                   >
                     <Trash2 className="w-3 h-3" />
-                    Очистить прокси
+                    Очистить
                   </button>
                 )}
-                <div
-                  style={{ backgroundColor: "var(--bg-segmented)" }}
-                  className="inline-flex p-[2px] rounded-[7px]"
-                >
+                <div className="lg-segmented inline-flex items-center h-[24px]">
                   {(["socks5", "http", "https"] as ProxyScheme[]).map((s) => (
                     <button
                       key={s}
                       type="button"
                       onClick={() => handleSelectScheme(s)}
-                      style={{
-                        backgroundColor:
-                          defaultScheme === s
-                            ? "var(--bg-segmented-active)"
-                            : "transparent",
-                        color:
-                          defaultScheme === s
-                            ? "var(--text-primary)"
-                            : "var(--text-tertiary)",
-                        boxShadow:
-                          defaultScheme === s
-                            ? "var(--shadow-segmented)"
-                            : "none",
-                      }}
-                      className="px-2 py-0.5 rounded-[5px] text-[10.5px] font-semibold uppercase cursor-pointer"
+                      data-active={defaultScheme === s ? "true" : "false"}
+                      className="lg-segmented-item h-full px-2 text-[10px] uppercase"
                     >
                       {s}
                     </button>
@@ -715,22 +675,18 @@ export function ProfileFormModal({
                 onChange={handleProxyRawChange}
                 savedProxy={editingProfile?.proxy ?? null}
                 placeholder="host:port:user:pass или socks5://user:pass@host:port"
-                className="hig-input rounded-[9px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
+                className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
               />
               <button
                 type="button"
                 disabled={!proxyRaw.trim() || checkingProxy}
                 onClick={() => void handleCheckProxy()}
-                style={{
-                  backgroundColor: "var(--bg-card)",
-                  border: "1px solid var(--border-strong)",
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[9px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-40 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+                className="lg-btn shrink-0"
               >
                 {checkingProxy ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Wifi className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                 )}
                 Проверить
               </button>
@@ -763,16 +719,10 @@ export function ProfileFormModal({
           </div>
 
           {/* 4. Fingerprint Preview */}
-          <div
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-hairline)",
-            }}
-            className="rounded-[12px] p-3 space-y-2"
-          >
+          <div className="lg-section-group p-3.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                <Fingerprint className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <Fingerprint className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                 Отпечаток устройства
               </div>
               <button
@@ -785,8 +735,7 @@ export function ProfileFormModal({
                     fingerprint?.locale,
                   )
                 }
-                style={{ color: "var(--accent)" }}
-                className="inline-flex items-center gap-1 text-[11.5px] font-semibold hover:underline cursor-pointer"
+                className="lg-btn !h-[24px] !px-2.5 !text-[11px]"
               >
                 <RefreshCw
                   className={`w-3 h-3 ${loadingFp ? "animate-spin" : ""}`}
@@ -835,47 +784,42 @@ export function ProfileFormModal({
             )}
           </div>
 
-          {/* 5. WebRTC + Keep Open */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                <Shield className="w-3.5 h-3.5" />
-                Политика WebRTC
-              </label>
-              <select
-                value={webrtcPolicy}
-                onChange={(e) =>
-                  setWebrtcPolicy(e.target.value as WebRtcPolicy)
-                }
-                className="hig-input w-full rounded-[10px] px-3 py-2 text-[12px]"
-              >
-                <option value="disable_non_proxied_udp">
-                  {webrtcFullLabel("disable_non_proxied_udp")}
-                </option>
-                <option value="default_public_interface_only">
-                  {webrtcFullLabel("default_public_interface_only")}
-                </option>
-                {webrtcPolicy === "disabled" && (
-                  <option value="disabled">{webrtcFullLabel("disabled")}</option>
-                )}
-              </select>
-            </div>
-
-            <div
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-hairline)",
-              }}
-              className="rounded-[10px] px-3 py-2 flex items-center justify-between gap-2 self-end"
+          {/* 5. WebRTC Policy */}
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+              <Shield className="w-3.5 h-3.5" />
+              Политика WebRTC
+            </label>
+            <select
+              value={webrtcPolicy}
+              onChange={(e) =>
+                setWebrtcPolicy(e.target.value as WebRtcPolicy)
+              }
+              className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px]"
             >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1 text-[12px] font-semibold text-[var(--text-primary)]">
-                  <Pin className="w-3 h-3 text-[var(--accent)]" />
-                  Keep Open
+              <option value="disable_non_proxied_udp">
+                {webrtcFullLabel("disable_non_proxied_udp")}
+              </option>
+              <option value="default_public_interface_only">
+                {webrtcFullLabel("default_public_interface_only")}
+              </option>
+              {webrtcPolicy === "disabled" && (
+                <option value="disabled">{webrtcFullLabel("disabled")}</option>
+              )}
+            </select>
+          </div>
+
+          {/* 5a. Grouped Toggles: Keep Open + Block Agent Access (MCP) */}
+          <div className="lg-section-group divide-y divide-[var(--border-hairline)] overflow-hidden">
+            <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                  <Pin className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                  Постоянный профиль (Keep Open)
                 </div>
-                <div className="text-[10.5px] text-[var(--text-tertiary)] truncate">
-                  Постоянный автозапуск
-                </div>
+                <p className="text-[11px] text-[var(--text-tertiary)]">
+                  Автозапуск вместе с AntiDebrowser и защита от закрытия
+                </p>
               </div>
               <AppleSwitch
                 checked={keepOpen}
@@ -883,50 +827,37 @@ export function ProfileFormModal({
                 ariaLabel="Постоянный профиль"
               />
             </div>
-          </div>
 
-          {/* 5a. Block Agent Access (MCP) */}
-          <div
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-hairline)",
-            }}
-            className="rounded-[12px] px-3 py-2.5 flex items-center justify-between gap-3"
-          >
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                <ShieldOff
-                  className="w-3.5 h-3.5 shrink-0"
-                  style={{
-                    color: blockAgentAccess
-                      ? "var(--warning-text)"
-                      : "var(--text-secondary)",
-                  }}
-                />
-                Запретить доступ агентам (MCP)
+            <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                  <ShieldOff
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{
+                      color: blockAgentAccess
+                        ? "var(--warning-text)"
+                        : "var(--text-secondary)",
+                    }}
+                  />
+                  Запретить доступ агентам (MCP)
+                </div>
+                <p className="text-[11px] text-[var(--text-tertiary)]">
+                  Скрыть профиль от ИИ-агентов и запретить подключение через MCP
+                </p>
               </div>
-              <p className="text-[11px] text-[var(--text-tertiary)]">
-                Скрыть профиль от ИИ-агентов и запретить подключение через MCP
-              </p>
+              <AppleSwitch
+                checked={blockAgentAccess}
+                onChange={setBlockAgentAccess}
+                ariaLabel="Запретить доступ агентам (MCP)"
+              />
             </div>
-            <AppleSwitch
-              checked={blockAgentAccess}
-              onChange={setBlockAgentAccess}
-              ariaLabel="Запретить доступ агентам (MCP)"
-            />
           </div>
 
           {/* 5b. Close Cleanup Policy */}
-          <div
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-hairline)",
-            }}
-            className="rounded-[12px] p-3 space-y-2"
-          >
+          <div className="lg-section-group p-3.5 space-y-2.5">
             <div className="space-y-0.5">
               <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                <Eraser className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <Eraser className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                 Очистка при закрытии
               </span>
               <p className="text-[11px] text-[var(--text-tertiary)]">
@@ -942,20 +873,7 @@ export function ProfileFormModal({
                     type="button"
                     aria-pressed={active}
                     onClick={() => handleToggleCloseCleanup(item.key)}
-                    style={{
-                      backgroundColor: active
-                        ? "var(--accent-soft)"
-                        : "var(--bg-card)",
-                      border: `1px solid ${
-                        active
-                          ? "var(--accent-border)"
-                          : "var(--border-hairline)"
-                      }`,
-                      color: active
-                        ? "var(--accent)"
-                        : "var(--text-secondary)",
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[12px] font-medium hover:border-[var(--border-strong)] active:scale-[0.97] hig-transition cursor-pointer"
+                    className={active ? "lg-btn-tinted" : "lg-btn"}
                   >
                     <span
                       style={{
@@ -966,7 +884,7 @@ export function ProfileFormModal({
                           ? "1px solid var(--accent)"
                           : "1px solid var(--border-strong)",
                       }}
-                      className="w-3.5 h-3.5 rounded-[4px] inline-flex items-center justify-center shrink-0"
+                      className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center shrink-0"
                     >
                       {active && (
                         <Check className="w-2.5 h-2.5 text-white stroke-[3]" />
@@ -981,16 +899,10 @@ export function ProfileFormModal({
 
           {/* 6. Profile Extensions Chips */}
           {extensions.length > 0 && (
-            <div
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                border: "1px solid var(--border-hairline)",
-              }}
-              className="rounded-[12px] p-3 space-y-2"
-            >
+            <div className="lg-section-group p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                  <Puzzle className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <Puzzle className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                   Расширения профиля
                 </span>
                 <span className="text-[11px] font-semibold tabular-nums text-[var(--text-tertiary)]">
@@ -1006,20 +918,7 @@ export function ProfileFormModal({
                       key={ext.id}
                       type="button"
                       onClick={() => handleToggleExtension(ext.id)}
-                      style={{
-                        backgroundColor: active
-                          ? "var(--accent-soft)"
-                          : "var(--bg-card)",
-                        border: `1px solid ${
-                          active
-                            ? "var(--accent-border)"
-                            : "var(--border-hairline)"
-                        }`,
-                        color: active
-                          ? "var(--accent)"
-                          : "var(--text-secondary)",
-                      }}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[12px] font-medium hover:border-[var(--border-strong)] active:scale-[0.97] hig-transition cursor-pointer"
+                      className={active ? "lg-btn-tinted" : "lg-btn"}
                     >
                       {active ? (
                         <Check className="w-3 h-3 stroke-[2.5] shrink-0" />
@@ -1066,34 +965,26 @@ export function ProfileFormModal({
         {/* Sheet Footer */}
         <div
           style={{ borderTop: "1px solid var(--border-hairline)" }}
-          className="px-5 py-3 flex items-center justify-end gap-2.5 shrink-0"
+          className="px-5 py-3.5 flex items-center justify-end gap-2 shrink-0"
         >
           <button
             type="button"
             onClick={onClose}
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-strong)",
-            }}
-            className="px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer hig-transition"
+            className="lg-btn lg-btn-md"
           >
             Отмена
           </button>
           <button
             type="submit"
             disabled={submitting || loadingFp}
-            style={{
-              backgroundColor: "var(--accent)",
-              boxShadow: "0 1px 3px rgba(0, 122, 255, 0.28)",
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+            className="lg-btn-primary lg-btn-md"
           >
             {submitting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : isEdit ? (
-              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+              <Check className="w-3.5 h-3.5 stroke-[2.4]" />
             ) : (
-              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+              <Plus className="w-3.5 h-3.5 stroke-[2.4]" />
             )}
             {isEdit ? "Сохранить изменения" : "Создать профиль"}
           </button>
@@ -1169,21 +1060,16 @@ function ModalProxyDiagnosticCard({
             <button
               type="button"
               onClick={onApplyGeo}
-              style={{
-                backgroundColor: "var(--bg-card)",
-                border: "1px solid var(--success-border)",
-                color: "var(--success-text)",
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11px] font-semibold hover:brightness-98 active:scale-[0.98] hig-transition cursor-pointer"
+              className="lg-btn !h-[24px] !px-2.5 !text-[11px]"
             >
               {geoApplied ? (
                 <>
-                  <Check className="w-3 h-3 stroke-[2.5]" />
+                  <Check className="w-3 h-3 stroke-[2.5] text-[var(--success-text)]" />
                   Пояс и язык применены
                 </>
               ) : (
                 <>
-                  <Globe className="w-3 h-3" />
+                  <Globe className="w-3 h-3 text-[var(--success-text)]" />
                   Применить пояс и язык
                 </>
               )}

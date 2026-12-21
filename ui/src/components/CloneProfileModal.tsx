@@ -61,11 +61,7 @@ export function CloneProfileModal({
       <form
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          backgroundColor: "var(--bg-sheet)",
-          boxShadow: "var(--shadow-sheet)",
-        }}
-        className="w-full max-w-[460px] rounded-[18px] overflow-hidden backdrop-blur-2xl animate-sheet-in"
+        className="lg-sheet w-full max-w-[460px] overflow-hidden animate-sheet-in"
       >
         <div
           style={{ borderBottom: "1px solid var(--border-hairline)" }}
@@ -82,9 +78,10 @@ export function CloneProfileModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+            aria-label="Закрыть"
+            className="lg-btn-icon"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -245,24 +242,19 @@ export function CloneProfileModal({
 
         <div
           style={{ borderTop: "1px solid var(--border-hairline)" }}
-          className="px-5 py-3.5 flex items-center justify-end gap-2.5"
+          className="px-5 py-3.5 flex items-center justify-end gap-2"
         >
           <button
             type="button"
             onClick={onClose}
-            style={{
-              backgroundColor: "var(--bg-elevated)",
-              border: "1px solid var(--border-strong)",
-            }}
-            className="px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer"
+            className="lg-btn lg-btn-md"
           >
             Отмена
           </button>
           <button
             type="submit"
             disabled={submitting}
-            style={{ backgroundColor: "var(--accent)" }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+            className="lg-btn-primary lg-btn-md"
           >
             {submitting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />

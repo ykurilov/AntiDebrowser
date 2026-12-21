@@ -5,7 +5,7 @@ const CONFIRM_WINDOW_MS = 4000;
 
 interface ConfirmPurgeButtonProps {
   onConfirm: () => void;
-  className: string;
+  className?: string;
 }
 
 /**
@@ -14,7 +14,7 @@ interface ConfirmPurgeButtonProps {
  */
 export function ConfirmPurgeButton({
   onConfirm,
-  className,
+  className = "",
 }: ConfirmPurgeButtonProps) {
   const [armed, setArmed] = useState(false);
 
@@ -38,17 +38,9 @@ export function ConfirmPurgeButton({
       type="button"
       onClick={handleClick}
       onBlur={() => setArmed(false)}
-      style={
-        armed
-          ? { backgroundColor: "var(--danger)", color: "#FFFFFF" }
-          : {
-              backgroundColor: "var(--danger-soft)",
-              color: "var(--danger-text)",
-            }
-      }
-      className={className}
+      className={`${armed ? "lg-btn-danger-solid" : "lg-btn-danger"} ${className}`.trim()}
     >
-      <Trash2 className="w-3.5 h-3.5" />
+      <Trash2 className="w-3 h-3" />
       {armed ? "Точно удалить?" : "Удалить навсегда"}
     </button>
   );
