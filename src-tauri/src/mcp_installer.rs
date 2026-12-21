@@ -1,26 +1,18 @@
-//! One-click safe installer/uninstaller for the `antidebrowser-mcp` stdio server
-//! across Claude Code, Codex, and Antigravity client configurations on macOS.
-//!
-//! Safety guarantees:
-//! - Never modifies or removes other MCP servers (such as `aliasmode`) or unrelated settings.
-//! - Uses `antidebrowser_core::prefs::write_file_atomic` and preserves Unix file permissions
-//!   (including `0600` on sensitive config files such as `~/.claude.json` and
-//!   `~/.gemini/config/mcp_config.json`).
-//! - Updates `~/.codex/config.toml` via a section-aware textual editor so all other TOML tables,
-//!   formatting, and comments remain byte-for-byte intact.
+//! Safe one-click installer/uninstaller for `antidebrowser-mcp` across Claude Code, Codex,
+//! and Antigravity (preserves `aliasmode`, unrelated keys/comments, `0600` mode, atomic writes).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use antidebrowser_core::prefs::write_file_atomic;
 use serde::Serialize;
+use serde_json::{json, Map, Value};
 
 use crate::commands::CommandError;
 
 const SERVER_KEY: &str = "antidebrowser";
 const SERVE_ARG: &str = "serve";
 
-/// Supported external AI client identifiers for one-click MCP installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpClientKind {
     Claude,
@@ -42,43 +34,20 @@ impl McpClientKind {
         }
     }
 
-    pub fn id(self) -> &'static str {
+    fn meta(self) -> (&'static str, &'static str, &'static str, Option<u32>) {
         match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
+            Self::Claude => ("claude", "Claude Code", ".claude.json", Some(0o600)),
+            Self::Codex => ("codex", "Codex", ".codex/config.toml", None),
+            Self::Antigravity => ("antigravity", "Antigravity", ".gemini/config/mcp_config.json", Some(0o600)),
         }
     }
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Antigravity => "Antigravity",
-        }
-    }
-
-    pub fn config_path(self, home_dir: &Path) -> PathBuf {
-        match self {
-            Self::Claude => home_dir.join(".claude.json"),
-            Self::Codex => home_dir.join(".codex").join("config.toml"),
-            Self::Antigravity => home_dir
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        }
-    }
-
-    /// Default file mode on Unix when creating a brand-new config file from scratch.
-    fn default_new_file_mode(self) -> Option<u32> {
-        match self {
-            Self::Claude | Self::Antigravity => Some(0o600),
-            Self::Codex => None,
-        }
-    }
+    pub fn id(self) -> &'static str { self.meta().0 }
+    pub fn name(self) -> &'static str { self.meta().1 }
+    pub fn config_path(self, home: &Path) -> PathBuf { home.join(self.meta().2) }
+    fn new_file_mode(self) -> Option<u32> { self.meta().3 }
 }
 
-/// Installation status of `antidebrowser-mcp` in an external AI client config.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct McpClientInstallStatus {
     pub id: String,
@@ -90,1104 +59,409 @@ pub struct McpClientInstallStatus {
     pub current_command: Option<String>,
 }
 
-/// Inspects Claude Code, Codex, and Antigravity configs under `home_dir`.
-pub fn get_clients_status(
-    home_dir: &Path,
-    expected_binary_path: &str,
-) -> Vec<McpClientInstallStatus> {
-    McpClientKind::ALL
-        .iter()
-        .map(|&kind| inspect_client(kind, home_dir, expected_binary_path))
-        .collect()
+pub fn get_clients_status(home: &Path, expected_bin: &str) -> Vec<McpClientInstallStatus> {
+    McpClientKind::ALL.iter().map(|&k| inspect_client(k, home, expected_bin)).collect()
 }
 
-/// Installs or updates the `antidebrowser` MCP server entry for `client_id`.
-pub fn install_for_client(
+pub fn install_for_client(id: &str, home: &Path, bin: &str) -> Result<McpClientInstallStatus, CommandError> {
+    apply_client_change(id, home, bin, Some(bin))
+}
+
+pub fn uninstall_for_client(id: &str, home: &Path, bin: &str) -> Result<McpClientInstallStatus, CommandError> {
+    apply_client_change(id, home, bin, None)
+}
+
+fn apply_client_change(
     client_id: &str,
-    home_dir: &Path,
-    mcp_binary_path: &str,
+    home: &Path,
+    expected_bin: &str,
+    install_bin: Option<&str>,
 ) -> Result<McpClientInstallStatus, CommandError> {
     let kind = McpClientKind::from_id(client_id)?;
-    let path = kind.config_path(home_dir);
-
+    let path = kind.config_path(home);
     match kind {
-        McpClientKind::Claude | McpClientKind::Antigravity => {
-            install_json_client(kind, &path, mcp_binary_path)?;
-        }
-        McpClientKind::Codex => {
-            install_codex_toml(&path, mcp_binary_path)?;
-        }
+        McpClientKind::Claude | McpClientKind::Antigravity => edit_json(kind, &path, install_bin)?,
+        McpClientKind::Codex => edit_codex_toml(&path, install_bin)?,
     }
-
-    Ok(inspect_client(kind, home_dir, mcp_binary_path))
+    Ok(inspect_client(kind, home, expected_bin))
 }
 
-/// Removes ONLY the `antidebrowser` MCP server entry for `client_id`.
-pub fn uninstall_for_client(
-    client_id: &str,
-    home_dir: &Path,
-    mcp_binary_path: &str,
-) -> Result<McpClientInstallStatus, CommandError> {
-    let kind = McpClientKind::from_id(client_id)?;
-    let path = kind.config_path(home_dir);
-
-    match kind {
-        McpClientKind::Claude | McpClientKind::Antigravity => {
-            uninstall_json_client(kind, &path)?;
-        }
-        McpClientKind::Codex => {
-            uninstall_codex_toml(&path)?;
-        }
-    }
-
-    Ok(inspect_client(kind, home_dir, mcp_binary_path))
-}
-
-// ============================================================================
-// Inspection
-// ============================================================================
-
-fn inspect_client(
-    kind: McpClientKind,
-    home_dir: &Path,
-    expected_binary_path: &str,
-) -> McpClientInstallStatus {
-    let path = kind.config_path(home_dir);
-    let config_path = path.to_string_lossy().into_owned();
+fn inspect_client(kind: McpClientKind, home: &Path, expected_bin: &str) -> McpClientInstallStatus {
+    let path = kind.config_path(home);
     let config_exists = path.is_file();
-
-    if !config_exists {
-        return McpClientInstallStatus {
-            id: kind.id().to_owned(),
-            name: kind.name().to_owned(),
-            config_path,
-            config_exists: false,
-            installed: false,
-            command_matches: false,
-            current_command: None,
-        };
-    }
-
-    let Ok(raw) = fs::read_to_string(&path) else {
-        tracing::warn!(client = kind.id(), path = %path.display(), "Failed to read MCP client config");
-        return McpClientInstallStatus {
-            id: kind.id().to_owned(),
-            name: kind.name().to_owned(),
-            config_path,
-            config_exists: true,
-            installed: false,
-            command_matches: false,
-            current_command: None,
-        };
+    let (installed, current_command) = if config_exists {
+        fs::read_to_string(&path).ok().map_or((false, None), |raw| match kind {
+            McpClientKind::Claude | McpClientKind::Antigravity => inspect_json(&raw),
+            McpClientKind::Codex => inspect_codex_toml(&raw),
+        })
+    } else {
+        (false, None)
     };
-
-    let (installed, current_command) = match kind {
-        McpClientKind::Claude | McpClientKind::Antigravity => inspect_json_content(&raw),
-        McpClientKind::Codex => inspect_codex_toml_content(&raw),
-    };
-
-    let command_matches = installed && current_command.as_deref() == Some(expected_binary_path);
-
     McpClientInstallStatus {
         id: kind.id().to_owned(),
         name: kind.name().to_owned(),
-        config_path,
-        config_exists: true,
+        config_path: path.to_string_lossy().into_owned(),
+        config_exists,
         installed,
-        command_matches,
+        command_matches: installed && current_command.as_deref() == Some(expected_bin),
         current_command,
     }
 }
 
-fn inspect_json_content(raw: &str) -> (bool, Option<String>) {
-    if raw.trim().is_empty() {
-        return (false, None);
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+fn inspect_json(raw: &str) -> (bool, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else { return (false, None) };
+    let Some(entry) = val.get("mcpServers").and_then(|s| s.get(SERVER_KEY)).filter(|v| !v.is_null()) else {
         return (false, None);
     };
-    let Some(entry) = value
-        .get("mcpServers")
-        .and_then(|servers| servers.get(SERVER_KEY))
-    else {
-        return (false, None);
-    };
-    if entry.is_null() {
-        return (false, None);
-    }
-    let cmd = entry
-        .get("command")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    (true, cmd)
+    (true, entry.get("command").and_then(Value::as_str).map(str::to_owned))
 }
 
-fn inspect_codex_toml_content(raw: &str) -> (bool, Option<String>) {
-    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
-    let sections = find_toml_sections(&lines);
-
-    for sec in sections {
-        if sec.segments == ["mcp_servers", SERVER_KEY] {
-            let cmd = extract_command_from_toml_section(&lines[sec.start + 1..sec.end]);
-            return (true, cmd);
-        }
-    }
-
-    (false, None)
+fn read_cfg(name: &str, path: &Path) -> Result<String, CommandError> {
+    fs::read_to_string(path)
+        .map_err(|e| CommandError::msg(format!("Не удалось прочитать конфиг {name} ({}): {e}", path.display())))
 }
 
-// ============================================================================
-// JSON Client Install / Uninstall (Claude Code & Antigravity)
-// ============================================================================
-
-fn install_json_client(
-    kind: McpClientKind,
-    path: &Path,
-    mcp_binary_path: &str,
-) -> Result<(), CommandError> {
+fn edit_json(kind: McpClientKind, path: &Path, install_bin: Option<&str>) -> Result<(), CommandError> {
+    if install_bin.is_none() && !path.is_file() {
+        return Ok(());
+    }
     let mut root = if path.is_file() {
-        let raw = fs::read_to_string(path).map_err(|err| {
-            CommandError::msg(format!(
-                "Не удалось прочитать конфиг {} ({}): {err}",
-                kind.name(),
-                path.display()
-            ))
-        })?;
+        let raw = read_cfg(kind.name(), path)?;
         if raw.trim().is_empty() {
-            serde_json::json!({})
+            if install_bin.is_none() { return Ok(()); }
+            json!({})
         } else {
-            serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
-                CommandError::msg(format!(
-                    "Конфиг {} ({}) содержит некорректный JSON: {err}",
-                    kind.name(),
-                    path.display()
-                ))
+            serde_json::from_str::<Value>(&raw).map_err(|e| {
+                CommandError::msg(format!("Конфиг {} ({}) содержит некорректный JSON: {e}", kind.name(), path.display()))
             })?
         }
     } else {
-        serde_json::json!({})
+        json!({})
     };
 
-    let root_obj = root.as_object_mut().ok_or_else(|| {
-        CommandError::msg(format!(
-            "Конфиг {} ({}) должен содержать JSON-объект верхнего уровня",
-            kind.name(),
-            path.display()
-        ))
-    })?;
-
-    if !root_obj.contains_key("mcpServers") || root_obj.get("mcpServers").is_some_and(|v| v.is_null())
-    {
-        root_obj.insert(
-            "mcpServers".to_owned(),
-            serde_json::Value::Object(serde_json::Map::new()),
-        );
-    }
-
-    let servers_obj = root_obj
-        .get_mut("mcpServers")
-        .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| {
-            CommandError::msg(format!(
-                "Поле mcpServers в конфиге {} ({}) не является JSON-объектом",
-                kind.name(),
-                path.display()
-            ))
+    if let Some(bin) = install_bin {
+        let obj = root.as_object_mut().ok_or_else(|| {
+            CommandError::msg(format!("Конфиг {} ({}) должен содержать JSON-объект верхнего уровня", kind.name(), path.display()))
         })?;
+        if obj.get("mcpServers").is_none_or(Value::is_null) {
+            obj.insert("mcpServers".into(), Value::Object(Map::new()));
+        }
+        let servers = obj.get_mut("mcpServers").and_then(Value::as_object_mut).ok_or_else(|| {
+            CommandError::msg(format!("Поле mcpServers в конфиге {} ({}) не является JSON-объектом", kind.name(), path.display()))
+        })?;
+        let entry = match kind {
+            McpClientKind::Claude => json!({ "type": "stdio", "command": bin, "args": [SERVE_ARG], "env": {} }),
+            McpClientKind::Antigravity => json!({ "command": bin, "args": [SERVE_ARG] }),
+            McpClientKind::Codex => unreachable!(),
+        };
+        servers.insert(SERVER_KEY.into(), entry);
+    } else if root.as_object_mut().and_then(|o| o.get_mut("mcpServers")).and_then(Value::as_object_mut).and_then(|s| s.remove(SERVER_KEY)).is_none() {
+        return Ok(());
+    }
 
-    let entry = match kind {
-        McpClientKind::Claude => serde_json::json!({
-            "type": "stdio",
-            "command": mcp_binary_path,
-            "args": [SERVE_ARG],
-            "env": {}
-        }),
-        McpClientKind::Antigravity => serde_json::json!({
-            "command": mcp_binary_path,
-            "args": [SERVE_ARG]
-        }),
-        McpClientKind::Codex => unreachable!("Codex uses TOML"),
-    };
-
-    servers_obj.insert(SERVER_KEY.to_owned(), entry);
-
-    let mut serialized = serde_json::to_string_pretty(&root).map_err(|err| {
-        CommandError::msg(format!("Не удалось сериализовать конфиг {}: {err}", kind.name()))
-    })?;
-    serialized.push('\n');
-
-    write_atomic_preserving_mode(path, serialized.as_bytes(), kind.default_new_file_mode())
+    let mut out = serde_json::to_string_pretty(&root)
+        .map_err(|e| CommandError::msg(format!("Не удалось сериализовать конфиг {}: {e}", kind.name())))?;
+    out.push('\n');
+    write_atomic_preserving_mode(path, out.as_bytes(), kind.new_file_mode())
 }
 
-fn uninstall_json_client(kind: McpClientKind, path: &Path) -> Result<(), CommandError> {
-    if !path.is_file() {
-        return Ok(());
-    }
+// --- Section-preserving TOML editor for ~/.codex/config.toml ---
 
-    let raw = fs::read_to_string(path).map_err(|err| {
-        CommandError::msg(format!(
-            "Не удалось прочитать конфиг {} ({}): {err}",
-            kind.name(),
-            path.display()
-        ))
-    })?;
-    if raw.trim().is_empty() {
-        return Ok(());
-    }
-
-    let mut root = serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
-        CommandError::msg(format!(
-            "Конфиг {} ({}) содержит некорректный JSON: {err}",
-            kind.name(),
-            path.display()
-        ))
-    })?;
-
-    let Some(servers_obj) = root
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("mcpServers"))
-        .and_then(|v| v.as_object_mut())
-    else {
-        return Ok(());
-    };
-
-    if servers_obj.remove(SERVER_KEY).is_none() {
-        return Ok(());
-    }
-
-    let mut serialized = serde_json::to_string_pretty(&root).map_err(|err| {
-        CommandError::msg(format!("Не удалось сериализовать конфиг {}: {err}", kind.name()))
-    })?;
-    serialized.push('\n');
-
-    write_atomic_preserving_mode(path, serialized.as_bytes(), kind.default_new_file_mode())
-}
-
-// ============================================================================
-// Codex TOML Section-Preserving Editor (`~/.codex/config.toml`)
-// ============================================================================
-
-#[derive(Debug, Clone)]
 struct TomlSection {
     segments: Vec<String>,
-    /// Index of the `[header]` line.
     start: usize,
-    /// Exclusive index of the next `[header]` line (or `lines.len()`).
     end: usize,
-    /// Exclusive index right after the last non-blank, non-comment line belonging to this section.
-    /// Trailing blank lines and comments right before the next section header stay outside
-    /// `[start..body_end]` so comments attached to the following section are never touched.
     body_end: usize,
 }
 
-fn install_codex_toml(path: &Path, mcp_binary_path: &str) -> Result<(), CommandError> {
-    let existing = if path.is_file() {
-        fs::read_to_string(path).map_err(|err| {
-            CommandError::msg(format!(
-                "Не удалось прочитать конфиг Codex ({}): {err}",
-                path.display()
-            ))
-        })?
-    } else {
-        String::new()
+fn edit_codex_toml(path: &Path, install_bin: Option<&str>) -> Result<(), CommandError> {
+    if install_bin.is_none() && !path.is_file() { return Ok(()); }
+    let existing = if path.is_file() { read_cfg("Codex", path)? } else { String::new() };
+    let updated = match install_bin {
+        Some(bin) => upsert_codex_section(&existing, bin),
+        None => match remove_codex_section(&existing) { Some(s) => s, None => return Ok(()) },
     };
-
-    let updated = upsert_codex_toml_section(&existing, mcp_binary_path);
-    write_atomic_preserving_mode(path, updated.as_bytes(), McpClientKind::Codex.default_new_file_mode())
+    write_atomic_preserving_mode(path, updated.as_bytes(), McpClientKind::Codex.new_file_mode())
 }
 
-fn uninstall_codex_toml(path: &Path) -> Result<(), CommandError> {
-    if !path.is_file() {
-        return Ok(());
+fn inspect_codex_toml(raw: &str) -> (bool, Option<String>) {
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    for sec in find_toml_sections(&lines) {
+        if sec.segments == ["mcp_servers", SERVER_KEY] {
+            let cmd = lines[sec.start + 1..sec.end].iter().find_map(|line| {
+                let (lhs, rhs) = strip_toml_comment(line).trim().split_once('=')?;
+                (parse_dotted_key(lhs.trim())? == ["command"]).then(|| parse_toml_str(rhs.trim()))?
+            });
+            return (true, cmd);
+        }
     }
-
-    let existing = fs::read_to_string(path).map_err(|err| {
-        CommandError::msg(format!(
-            "Не удалось прочитать конфиг Codex ({}): {err}",
-            path.display()
-        ))
-    })?;
-
-    let Some(updated) = remove_codex_toml_section(&existing) else {
-        return Ok(());
-    };
-
-    write_atomic_preserving_mode(path, updated.as_bytes(), McpClientKind::Codex.default_new_file_mode())
+    (false, None)
 }
 
-fn format_codex_section(mcp_binary_path: &str) -> String {
-    format!(
-        "[mcp_servers.{SERVER_KEY}]\ncommand = \"{}\"\nargs = [\"{SERVE_ARG}\"]\n",
-        escape_toml_basic_string(mcp_binary_path)
-    )
-}
-
-fn upsert_codex_toml_section(content: &str, mcp_binary_path: &str) -> String {
-    let block = format_codex_section(mcp_binary_path);
-    if content.trim().is_empty() {
-        return block;
-    }
+fn upsert_codex_section(content: &str, bin: &str) -> String {
+    let escaped = serde_json::to_string(bin).unwrap_or_else(|_| format!("\"{bin}\""));
+    let block = format!("[mcp_servers.{SERVER_KEY}]\ncommand = {escaped}\nargs = [\"{SERVE_ARG}\"]\n");
+    if content.trim().is_empty() { return block; }
 
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
     let sections = find_toml_sections(&lines);
-    let target_indices: Vec<usize> = sections
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.segments == ["mcp_servers", SERVER_KEY])
-        .map(|(i, _)| i)
-        .collect();
-
-    if target_indices.is_empty() {
-        let mut out = String::with_capacity(content.len() + block.len() + 2);
-        out.push_str(content);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(&block);
-        return out;
+    let targets: Vec<&TomlSection> = sections.iter().filter(|s| s.segments == ["mcp_servers", SERVER_KEY]).collect();
+    if targets.is_empty() {
+        let sep = if content.ends_with("\n\n") { "" } else if content.ends_with('\n') { "\n" } else { "\n\n" };
+        return format!("{content}{sep}{block}");
     }
 
-    // Replace the first `[mcp_servers.antidebrowser]` section in place and drop any duplicate.
-    let mut out = String::with_capacity(content.len() + block.len());
-    let mut cursor = 0;
-
-    for (occurrence, sec_idx) in target_indices.iter().enumerate() {
-        let sec = &sections[*sec_idx];
-        for line in &lines[cursor..sec.start] {
-            out.push_str(line);
-        }
-        if occurrence == 0 {
+    let (mut out, mut cursor) = (String::with_capacity(content.len() + block.len()), 0);
+    for (idx, sec) in targets.iter().enumerate() {
+        out.extend(lines[cursor..sec.start].iter().copied());
+        if idx == 0 {
             out.push_str(&block);
-            // If the original section had no trailing newline because it was at EOF without `\n`,
-            // our block already ends with `\n`, which is valid TOML.
             cursor = sec.body_end;
         } else {
-            cursor = sec.body_end;
-            if cursor < lines.len() && lines[cursor].trim().is_empty() {
-                cursor += 1;
-            }
+            cursor = sec.body_end + usize::from(lines.get(sec.body_end).is_some_and(|l| l.trim().is_empty()));
         }
     }
-
-    for line in &lines[cursor..] {
-        out.push_str(line);
-    }
-
+    out.extend(lines[cursor..].iter().copied());
     out
 }
 
-fn remove_codex_toml_section(content: &str) -> Option<String> {
-    if content.trim().is_empty() {
-        return None;
-    }
-
+fn remove_codex_section(content: &str) -> Option<String> {
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
-    let sections = find_toml_sections(&lines);
-    let target_ranges: Vec<(usize, usize)> = sections
-        .iter()
-        .filter(|s| {
-            s.segments.len() >= 2
-                && s.segments[0] == "mcp_servers"
-                && s.segments[1] == SERVER_KEY
-        })
+    let ranges: Vec<(usize, usize)> = find_toml_sections(&lines)
+        .into_iter()
+        .filter(|s| s.segments.len() >= 2 && s.segments[0] == "mcp_servers" && s.segments[1] == SERVER_KEY)
         .map(|s| (s.start, s.body_end))
         .collect();
-
-    if target_ranges.is_empty() {
-        return None;
-    }
-
+    if ranges.is_empty() { return None; }
     let mut keep = vec![true; lines.len()];
-    for &(start, body_end) in &target_ranges {
-        for flag in &mut keep[start..body_end] {
-            *flag = false;
-        }
-        // Clean up a single adjacent blank separator line left by this removed section
-        // without touching comments or blank lines inside other sections.
+    for (start, body_end) in ranges {
+        keep[start..body_end].fill(false);
         if body_end < lines.len() && lines[body_end].trim().is_empty() {
             keep[body_end] = false;
         } else if body_end == lines.len() && start > 0 && lines[start - 1].trim().is_empty() {
             keep[start - 1] = false;
         }
     }
-
-    let mut out = String::with_capacity(content.len());
-    for (idx, line) in lines.iter().enumerate() {
-        if keep[idx] {
-            out.push_str(line);
-        }
-    }
-
-    Some(out)
+    Some(lines.into_iter().enumerate().filter_map(|(i, l)| keep[i].then_some(l)).collect())
 }
 
-/// Scans TOML lines to find all single-table `[...]` sections while respecting
-/// multiline strings (`"""`, `'''`) and multiline brackets (`[...]`).
 fn find_toml_sections(lines: &[&str]) -> Vec<TomlSection> {
     let mut headers: Vec<(usize, Option<Vec<String>>)> = Vec::new();
-    let mut in_ml_basic = false;
-    let mut in_ml_literal = false;
-    let mut bracket_depth: usize = 0;
+    let (mut ml_basic, mut ml_lit, mut brackets) = (false, false, 0usize);
 
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-
-        if !in_ml_basic && !in_ml_literal && bracket_depth == 0 {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('[') {
-                let code = strip_toml_line_comment(trimmed).trim();
-                if code.starts_with("[[") && code.ends_with("]]") {
-                    // Array-of-tables header starts a new section boundary.
-                    headers.push((idx, None));
-                    continue;
-                } else if code.starts_with('[') && code.ends_with(']') {
-                    let inner = code[1..code.len() - 1].trim();
-                    let segments = parse_toml_dotted_key(inner);
-                    headers.push((idx, segments));
-                    continue;
-                }
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if !ml_basic && !ml_lit && brackets == 0 && line.trim_start().starts_with('[') {
+            let code = strip_toml_comment(line.trim_start()).trim();
+            if code.starts_with("[[") && code.ends_with("]]") {
+                headers.push((idx, None));
+                continue;
+            }
+            if code.starts_with('[') && code.ends_with(']') {
+                headers.push((idx, parse_dotted_key(code[1..code.len() - 1].trim())));
+                continue;
             }
         }
-
-        advance_toml_lexer_state(
-            line,
-            &mut in_ml_basic,
-            &mut in_ml_literal,
-            &mut bracket_depth,
-        );
+        let _ = scan_toml_line(line, &mut ml_basic, &mut ml_lit, &mut brackets);
     }
 
-    let mut sections = Vec::new();
-    for (pos, &(start, ref maybe_segments)) in headers.iter().enumerate() {
-        let Some(segments) = maybe_segments else {
-            continue;
-        };
-        let end = headers
-            .get(pos + 1)
-            .map(|(next_start, _)| *next_start)
-            .unwrap_or(lines.len());
-
-        // Walk backwards from `end` to leave trailing blank lines and comments that belong
-        // to the following section untouched.
+    headers.iter().enumerate().filter_map(|(pos, (start, segs))| {
+        let segments = segs.clone()?;
+        let end = headers.get(pos + 1).map_or(lines.len(), |(next, _)| *next);
         let mut body_end = end;
         while body_end > start + 1 {
-            let candidate = lines[body_end - 1].trim();
-            if candidate.is_empty() || candidate.starts_with('#') {
-                body_end -= 1;
-            } else {
-                break;
-            }
+            let t = lines[body_end - 1].trim();
+            if t.is_empty() || t.starts_with('#') { body_end -= 1; } else { break; }
         }
-
-        sections.push(TomlSection {
-            segments: segments.clone(),
-            start,
-            end,
-            body_end,
-        });
-    }
-
-    sections
+        Some(TomlSection { segments, start: *start, end, body_end })
+    }).collect()
 }
 
-fn advance_toml_lexer_state(
-    line: &str,
-    in_ml_basic: &mut bool,
-    in_ml_literal: &mut bool,
-    bracket_depth: &mut usize,
-) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_basic = false;
-    let mut in_literal = false;
-
-    while i < bytes.len() {
-        if *in_ml_basic {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
+/// Scans one TOML line, updating multiline string / bracket state and returning the slice before any `#` comment.
+fn scan_toml_line<'a>(line: &'a str, ml_basic: &mut bool, ml_lit: &mut bool, brackets: &mut usize) -> &'a str {
+    let (b, mut i, mut basic, mut lit) = (line.as_bytes(), 0, false, false);
+    while i < b.len() {
+        if *ml_basic {
+            if b[i] == b'\\' { i += 2; continue; }
+            if b[i..].starts_with(b"\"\"\"") { *ml_basic = false; i += 3; continue; }
+        } else if *ml_lit {
+            if b[i..].starts_with(b"'''") { *ml_lit = false; i += 3; continue; }
+        } else if basic {
+            if b[i] == b'\\' { i += 2; continue; }
+            if b[i] == b'"' { basic = false; }
+        } else if lit {
+            if b[i] == b'\'' { lit = false; }
+        } else {
+            match b[i] {
+                b'#' => return &line[..i],
+                b'"' if b[i..].starts_with(b"\"\"\"") => { *ml_basic = true; i += 3; continue; }
+                b'\'' if b[i..].starts_with(b"'''") => { *ml_lit = true; i += 3; continue; }
+                b'"' => basic = true,
+                b'\'' => lit = true,
+                b'[' => *brackets += 1,
+                b']' => *brackets = brackets.saturating_sub(1),
+                _ => {}
             }
-            if bytes[i..].starts_with(b"\"\"\"") {
-                *in_ml_basic = false;
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if *in_ml_literal {
-            if bytes[i..].starts_with(b"'''") {
-                *in_ml_literal = false;
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_basic {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_basic = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_literal {
-            if bytes[i] == b'\'' {
-                in_literal = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match bytes[i] {
-            b'#' => break,
-            b'"' => {
-                if bytes[i..].starts_with(b"\"\"\"") {
-                    *in_ml_basic = true;
-                    i += 3;
-                } else {
-                    in_basic = true;
-                    i += 1;
-                }
-            }
-            b'\'' => {
-                if bytes[i..].starts_with(b"'''") {
-                    *in_ml_literal = true;
-                    i += 3;
-                } else {
-                    in_literal = true;
-                    i += 1;
-                }
-            }
-            b'[' => {
-                *bracket_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                *bracket_depth = bracket_depth.saturating_sub(1);
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-}
-
-fn strip_toml_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_basic = false;
-    let mut in_literal = false;
-
-    while i < bytes.len() {
-        if in_basic {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_basic = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_literal {
-            if bytes[i] == b'\'' {
-                in_literal = false;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'#' => return &line[..i],
-            b'"' => in_basic = true,
-            b'\'' => in_literal = true,
-            _ => {}
         }
         i += 1;
     }
-
     line
 }
 
-fn parse_toml_dotted_key(input: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut rest = input.trim();
-    if rest.is_empty() {
-        return None;
-    }
+fn strip_toml_comment(line: &str) -> &str {
+    let (mut ml_b, mut ml_l, mut br) = (false, false, 0);
+    scan_toml_line(line, &mut ml_b, &mut ml_l, &mut br)
+}
 
+fn parse_dotted_key(input: &str) -> Option<Vec<String>> {
+    let (mut segs, mut rest) = (Vec::new(), input.trim());
+    if rest.is_empty() { return None; }
     loop {
         rest = rest.trim_start();
-        if rest.is_empty() {
-            return None;
-        }
-        let (segment, after) = if let Some(after_quote) = rest.strip_prefix('"') {
-            parse_toml_basic_string_prefix(after_quote)?
-        } else if let Some(after_quote) = rest.strip_prefix('\'') {
-            let end = after_quote.find('\'')?;
-            (after_quote[..end].to_owned(), &after_quote[end + 1..])
+        let (seg, after) = if rest.starts_with('"') {
+            let end = find_closing_quote(&rest[1..], true)? + 2;
+            (serde_json::from_str::<String>(&rest[..end]).ok()?, &rest[end..])
+        } else if let Some(s) = rest.strip_prefix('\'') {
+            let end = s.find('\'')?;
+            (s[..end].to_owned(), &s[end + 1..])
         } else {
             let end = rest.find('.').unwrap_or(rest.len());
             let raw = rest[..end].trim();
-            if raw.is_empty() {
-                return None;
-            }
+            if raw.is_empty() { return None; }
             (raw.to_owned(), &rest[end..])
         };
-
-        segments.push(segment);
+        segs.push(seg);
         let after = after.trim_start();
-        if after.is_empty() {
-            break;
-        }
+        if after.is_empty() { break; }
         rest = after.strip_prefix('.')?;
     }
-
-    Some(segments)
+    Some(segs)
 }
 
-fn extract_command_from_toml_section(section_lines: &[&str]) -> Option<String> {
-    for raw_line in section_lines {
-        let code = strip_toml_line_comment(raw_line).trim();
-        if code.is_empty() {
-            continue;
-        }
-        let Some((lhs, rhs)) = code.split_once('=') else {
-            continue;
-        };
-        let Some(key_segments) = parse_toml_dotted_key(lhs.trim()) else {
-            continue;
-        };
-        if key_segments == ["command"] {
-            return parse_toml_string_value(rhs.trim());
-        }
+fn find_closing_quote(s: &str, escapes: bool) -> Option<usize> {
+    let (b, mut i) = (s.as_bytes(), 0);
+    while i < b.len() {
+        if escapes && b[i] == b'\\' { i += 2; continue; }
+        if b[i] == b'"' { return Some(i); }
+        i += 1;
     }
     None
 }
 
-fn parse_toml_string_value(raw: &str) -> Option<String> {
-    if let Some(after_quote) = raw.strip_prefix('"') {
-        let (val, rest) = parse_toml_basic_string_prefix(after_quote)?;
-        if rest.trim().is_empty() {
-            return Some(val);
-        }
-        return None;
+fn parse_toml_str(raw: &str) -> Option<String> {
+    if raw.starts_with('"') {
+        return serde_json::from_str::<String>(raw).ok();
     }
-    if let Some(after_quote) = raw.strip_prefix('\'') {
-        let end = after_quote.find('\'')?;
-        if after_quote[end + 1..].trim().is_empty() {
-            return Some(after_quote[..end].to_owned());
-        }
-    }
-    None
+    raw.strip_prefix('\'')?.strip_suffix('\'').map(str::to_owned)
 }
 
-fn parse_toml_basic_string_prefix(after_open_quote: &str) -> Option<(String, &str)> {
-    let mut out = String::new();
-    let mut chars = after_open_quote.char_indices();
-
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, &after_open_quote[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    other => out.push(other),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-
-    None
-}
-
-fn escape_toml_basic_string(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-// ============================================================================
-// Atomic Write + Unix Permissions Preservation
-// ============================================================================
-
-fn write_atomic_preserving_mode(
-    path: &Path,
-    bytes: &[u8],
-    default_new_mode: Option<u32>,
-) -> Result<(), CommandError> {
+fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<u32>) -> Result<(), CommandError> {
     #[cfg(unix)]
-    let target_mode: Option<u32> = {
+    let mode = {
         use std::os::unix::fs::PermissionsExt;
-        match fs::metadata(path) {
-            Ok(meta) => Some(meta.permissions().mode() & 0o777),
-            Err(_) => default_new_mode,
-        }
+        fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777).or(default_mode)
     };
-
     #[cfg(not(unix))]
-    let _ = default_new_mode;
+    let _ = default_mode;
 
-    write_file_atomic(path, bytes).map_err(|err| {
-        CommandError::msg(format!(
-            "Не удалось безопасно сохранить конфиг {}: {err}",
-            path.display()
-        ))
-    })?;
+    write_file_atomic(path, bytes)
+        .map_err(|e| CommandError::msg(format!("Не удалось безопасно сохранить конфиг {}: {e}", path.display())))?;
 
     #[cfg(unix)]
-    if let Some(mode) = target_mode {
+    if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
-            CommandError::msg(format!(
-                "Не удалось восстановить права доступа для {}: {err}",
-                path.display()
-            ))
-        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(m))
+            .map_err(|e| CommandError::msg(format!("Не удалось восстановить права доступа для {}: {e}", path.display())))?;
     }
-
     Ok(())
 }
-
-// ============================================================================
-// Unit Tests (strictly inside temporary directories — NEVER touches real $HOME)
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
 
-    struct TempHome(PathBuf);
-
-    impl TempHome {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "antidebrowser-mcp-installer-{label}-{}",
-                Uuid::new_v4().simple()
-            ));
-            fs::create_dir_all(&dir).expect("create temp home");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     const TEST_BIN: &str = "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
 
+    struct TempHome(PathBuf);
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("antidebrowser-mcp-installer-{label}-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempHome { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
     #[test]
-    fn claude_install_and_uninstall_preserve_aliasmode_other_fields_and_0600_mode() {
-        let home = TempHome::new("claude");
-        let cfg_path = home.path().join(".claude.json");
-        let initial = serde_json::json!({
-            "numStartups": 42,
-            "oauthAccount": { "emailAddress": "yuri@example.com" },
-            "mcpServers": {
-                "aliasmode": {
-                    "type": "stdio",
-                    "command": "/usr/local/bin/aliasmode-mcp",
-                    "args": ["--profile", "agents"],
-                    "env": { "ALIASMODE_DEBUG": "0" }
-                }
-            }
-        });
-        fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fn json_clients_preserve_aliasmode_fields_and_0600_mode() {
+        let cases = [
+            ("claude", ".claude.json", json!({
+                "numStartups": 42, "oauthAccount": { "emailAddress": "yuri@example.com" },
+                "mcpServers": { "aliasmode": { "type": "stdio", "command": "/usr/local/bin/aliasmode-mcp", "args": ["--profile", "agents"] } }
+            }), json!({ "type": "stdio", "command": TEST_BIN, "args": ["serve"], "env": {} })),
+            ("antigravity", ".gemini/config/mcp_config.json", json!({
+                "mcpServers": { "aliasmode": { "command": "/usr/local/bin/aliasmode", "args": ["serve"] }, "paseo": { "command": "/usr/local/bin/paseo-mcp", "args": [] } }
+            }), json!({ "command": TEST_BIN, "args": ["serve"] })),
+        ];
+        for (id, rel, initial, expected) in cases {
+            let home = TempHome::new(id);
+            let cfg = home.0.join(rel);
+            fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            fs::write(&cfg, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap(); }
+
+            let before = get_clients_status(&home.0, TEST_BIN).into_iter().find(|c| c.id == id).unwrap();
+            assert!(before.config_exists && !before.installed && !before.command_matches);
+
+            let inst = install_for_client(id, &home.0, TEST_BIN).unwrap();
+            assert!(inst.config_exists && inst.installed && inst.command_matches && inst.current_command.as_deref() == Some(TEST_BIN));
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600); }
+            let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+            assert_eq!((&parsed["mcpServers"]["aliasmode"], &parsed["mcpServers"]["antidebrowser"]), (&initial["mcpServers"]["aliasmode"], &expected));
+
+            let uninst = uninstall_for_client(id, &home.0, TEST_BIN).unwrap();
+            assert!(uninst.config_exists && !uninst.installed && uninst.current_command.is_none());
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600); }
+            assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&cfg).unwrap()).unwrap(), initial);
         }
-
-        let before = get_clients_status(home.path(), TEST_BIN);
-        let claude_before = before.iter().find(|c| c.id == "claude").unwrap();
-        assert!(claude_before.config_exists);
-        assert!(!claude_before.installed);
-        assert!(!claude_before.command_matches);
-        assert_eq!(claude_before.current_command, None);
-
-        let installed = install_for_client("claude", home.path(), TEST_BIN).unwrap();
-        assert!(installed.config_exists);
-        assert!(installed.installed);
-        assert!(installed.command_matches);
-        assert_eq!(installed.current_command.as_deref(), Some(TEST_BIN));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "~/.claude.json must preserve 0600 permissions");
-        }
-
-        let after_install: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(after_install["numStartups"], initial["numStartups"]);
-        assert_eq!(after_install["oauthAccount"], initial["oauthAccount"]);
-        assert_eq!(
-            after_install["mcpServers"]["aliasmode"],
-            initial["mcpServers"]["aliasmode"]
-        );
-        assert_eq!(
-            after_install["mcpServers"]["antidebrowser"],
-            serde_json::json!({
-                "type": "stdio",
-                "command": TEST_BIN,
-                "args": ["serve"],
-                "env": {}
-            })
-        );
-
-        let uninstalled = uninstall_for_client("claude", home.path(), TEST_BIN).unwrap();
-        assert!(uninstalled.config_exists);
-        assert!(!uninstalled.installed);
-        assert!(!uninstalled.command_matches);
-        assert_eq!(uninstalled.current_command, None);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "~/.claude.json must keep 0600 after uninstall");
-        }
-
-        let after_uninstall: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(after_uninstall, initial);
     }
 
     #[test]
-    fn antigravity_install_and_uninstall_preserve_aliasmode_and_0600_mode() {
-        let home = TempHome::new("antigravity");
-        let cfg_path = home.path().join(".gemini/config/mcp_config.json");
-        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-        let initial = serde_json::json!({
-            "mcpServers": {
-                "aliasmode": {
-                    "command": "/usr/local/bin/aliasmode",
-                    "args": ["serve"]
-                },
-                "paseo": {
-                    "command": "/usr/local/bin/paseo-mcp",
-                    "args": []
-                }
-            }
-        });
-        fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-
-        let installed = install_for_client("antigravity", home.path(), TEST_BIN).unwrap();
-        assert!(installed.installed);
-        assert!(installed.command_matches);
-        assert_eq!(installed.current_command.as_deref(), Some(TEST_BIN));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        let after_install: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(
-            after_install["mcpServers"]["aliasmode"],
-            initial["mcpServers"]["aliasmode"]
-        );
-        assert_eq!(
-            after_install["mcpServers"]["paseo"],
-            initial["mcpServers"]["paseo"]
-        );
-        assert_eq!(
-            after_install["mcpServers"]["antidebrowser"],
-            serde_json::json!({
-                "command": TEST_BIN,
-                "args": ["serve"]
-            })
-        );
-
-        let uninstalled = uninstall_for_client("antigravity", home.path(), TEST_BIN).unwrap();
-        assert!(!uninstalled.installed);
-        let after_uninstall: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(after_uninstall, initial);
-    }
-
-    #[test]
-    fn codex_install_and_uninstall_preserve_aliasmode_comments_and_other_tables_1_to_1() {
+    fn codex_toml_preserves_aliasmode_comments_and_restores_1_to_1() {
         let home = TempHome::new("codex");
-        let cfg_path = home.path().join(".codex/config.toml");
-        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let cfg = home.0.join(".codex/config.toml");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let original = "# Top\nmodel = \"gpt-5.4\"\n\n# AliasMode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\n  \"serve\",\n  \"--quiet\"\n]\n\n[projects.\"/Volumes/YurySSD/Test\"]\ntrust_level = \"trusted\"\n";
+        fs::write(&cfg, original).unwrap();
+        assert!(install_for_client("codex", &home.0, TEST_BIN).unwrap().command_matches);
+        assert!(fs::read_to_string(&cfg).unwrap().starts_with(original));
+        assert!(!uninstall_for_client("codex", &home.0, TEST_BIN).unwrap().installed);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
 
-        let original = concat!(
-            "# Top-level Codex config\n",
-            "model = \"gpt-5.4\"\n",
-            "approval_policy = \"on-request\"\n",
-            "\n",
-            "# Existing AliasMode browser MCP (must stay untouched)\n",
-            "[mcp_servers.aliasmode]\n",
-            "command = \"/usr/local/bin/aliasmode\"\n",
-            "args = [\n",
-            "  \"serve\",\n",
-            "  \"--quiet\"\n",
-            "]\n",
-            "\n",
-            "[projects.\"/Volumes/YurySSD/Test\"]\n",
-            "trust_level = \"trusted\"\n"
-        );
-        fs::write(&cfg_path, original).unwrap();
-
-        let installed = install_for_client("codex", home.path(), TEST_BIN).unwrap();
-        assert!(installed.config_exists);
-        assert!(installed.installed);
-        assert!(installed.command_matches);
-        assert_eq!(installed.current_command.as_deref(), Some(TEST_BIN));
-
-        let after_install = fs::read_to_string(&cfg_path).unwrap();
-        assert!(after_install.starts_with(original));
-        assert!(after_install.contains("[mcp_servers.antidebrowser]\ncommand = \"/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp\"\nargs = [\"serve\"]\n"));
-
-        // Uninstall must restore the original file 1-to-1!
-        let uninstalled = uninstall_for_client("codex", home.path(), TEST_BIN).unwrap();
-        assert!(uninstalled.config_exists);
-        assert!(!uninstalled.installed);
-        assert!(!uninstalled.command_matches);
-        assert_eq!(uninstalled.current_command, None);
-
-        let after_uninstall = fs::read_to_string(&cfg_path).unwrap();
-        assert_eq!(after_uninstall, original);
+        let mid = "# Global\nmodel = \"gpt-5.4\"\n\n[mcp_servers.antidebrowser]\ncommand = \"/old/antidebrowser-mcp\"\nargs = []\n\n# For aliasmode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\"serve\"]\n";
+        fs::write(&cfg, mid).unwrap();
+        let st = get_clients_status(&home.0, TEST_BIN).into_iter().find(|c| c.id == "codex").unwrap();
+        assert!(st.installed && !st.command_matches && st.current_command.as_deref() == Some("/old/antidebrowser-mcp"));
+        assert!(install_for_client("codex", &home.0, TEST_BIN).unwrap().command_matches);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), format!("# Global\nmodel = \"gpt-5.4\"\n\n[mcp_servers.antidebrowser]\ncommand = \"{TEST_BIN}\"\nargs = [\"serve\"]\n\n# For aliasmode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\"serve\"]\n"));
+        uninstall_for_client("codex", &home.0, TEST_BIN).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "# Global\nmodel = \"gpt-5.4\"\n\n# For aliasmode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\"serve\"]\n");
     }
 
     #[test]
-    fn codex_reinstall_in_middle_preserves_following_section_comments_and_fixes_command_mismatch() {
-        let home = TempHome::new("codex-mid");
-        let cfg_path = home.path().join(".codex/config.toml");
-        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-
-        let initial = concat!(
-            "# Global header\n",
-            "model = \"gpt-5.4\"\n",
-            "\n",
-            "[mcp_servers.antidebrowser]\n",
-            "command = \"/old/dev/target/debug/antidebrowser-mcp\"\n",
-            "args = []\n",
-            "\n",
-            "# Comment belonging to aliasmode (must NOT be removed)\n",
-            "[mcp_servers.aliasmode]\n",
-            "command = \"/usr/local/bin/aliasmode\"\n",
-            "args = [\"serve\"]\n"
-        );
-        fs::write(&cfg_path, initial).unwrap();
-
-        let status_before = get_clients_status(home.path(), TEST_BIN);
-        let codex_before = status_before.iter().find(|c| c.id == "codex").unwrap();
-        assert!(codex_before.installed);
-        assert!(!codex_before.command_matches);
-        assert_eq!(
-            codex_before.current_command.as_deref(),
-            Some("/old/dev/target/debug/antidebrowser-mcp")
-        );
-
-        let updated = install_for_client("codex", home.path(), TEST_BIN).unwrap();
-        assert!(updated.installed);
-        assert!(updated.command_matches);
-        assert_eq!(updated.current_command.as_deref(), Some(TEST_BIN));
-
-        let after_update = fs::read_to_string(&cfg_path).unwrap();
-        let expected_after_update = concat!(
-            "# Global header\n",
-            "model = \"gpt-5.4\"\n",
-            "\n",
-            "[mcp_servers.antidebrowser]\n",
-            "command = \"/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp\"\n",
-            "args = [\"serve\"]\n",
-            "\n",
-            "# Comment belonging to aliasmode (must NOT be removed)\n",
-            "[mcp_servers.aliasmode]\n",
-            "command = \"/usr/local/bin/aliasmode\"\n",
-            "args = [\"serve\"]\n"
-        );
-        assert_eq!(after_update, expected_after_update);
-
-        // Uninstalling must keep the comment for aliasmode intact
-        uninstall_for_client("codex", home.path(), TEST_BIN).unwrap();
-        let after_uninstall = fs::read_to_string(&cfg_path).unwrap();
-        let expected_after_uninstall = concat!(
-            "# Global header\n",
-            "model = \"gpt-5.4\"\n",
-            "\n",
-            "# Comment belonging to aliasmode (must NOT be removed)\n",
-            "[mcp_servers.aliasmode]\n",
-            "command = \"/usr/local/bin/aliasmode\"\n",
-            "args = [\"serve\"]\n"
-        );
-        assert_eq!(after_uninstall, expected_after_uninstall);
-    }
-
-    #[test]
-    fn install_creates_missing_parent_dirs_and_uninstall_on_missing_does_not_create_files() {
+    fn missing_configs_and_unknown_client_handled_safely() {
         let home = TempHome::new("fresh");
-
-        // Uninstall when configs do not exist must NOT create files
         for id in ["claude", "codex", "antigravity"] {
-            let st = uninstall_for_client(id, home.path(), TEST_BIN).unwrap();
-            assert!(!st.config_exists);
-            assert!(!st.installed);
+            let st = uninstall_for_client(id, &home.0, TEST_BIN).unwrap();
+            assert!(!st.config_exists && !st.installed);
+            let st = install_for_client(id, &home.0, TEST_BIN).unwrap();
+            assert!(st.config_exists && st.installed && st.command_matches);
         }
-
-        // Install creates parent dirs and valid minimal configs
-        for id in ["claude", "codex", "antigravity"] {
-            let st = install_for_client(id, home.path(), TEST_BIN).unwrap();
-            assert!(st.config_exists);
-            assert!(st.installed);
-            assert!(st.command_matches);
-            assert_eq!(st.current_command.as_deref(), Some(TEST_BIN));
-        }
-
-        let statuses = get_clients_status(home.path(), TEST_BIN);
-        assert_eq!(statuses.len(), 3);
-        assert!(statuses.iter().all(|s| s.installed && s.command_matches));
-    }
-
-    #[test]
-    fn unknown_client_id_returns_clear_error() {
-        let home = TempHome::new("unknown");
-        let err = install_for_client("vscode", home.path(), TEST_BIN)
-            .expect_err("unknown client id must fail");
-        assert!(err.into_string().contains("Неизвестный MCP-клиент"));
+        assert!(get_clients_status(&home.0, TEST_BIN).iter().all(|s| s.installed && s.command_matches));
+        assert!(install_for_client("vscode", &home.0, TEST_BIN).unwrap_err().into_string().contains("Неизвестный MCP-клиент"));
     }
 }
