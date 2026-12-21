@@ -837,8 +837,16 @@ pub async fn install_extension_from_webstore(
 }
 
 #[tauri::command]
-pub fn delete_extension(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    delete_extension_impl(&state, &id).map_err(String::from)
+pub async fn delete_extension(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    delete_extension_impl(&state, &id).map_err(String::from)?;
+    for view in state.launcher.runtime_views().await {
+        let _ = app.emit("profile:status", view);
+    }
+    Ok(())
 }
 
 #[tauri::command]

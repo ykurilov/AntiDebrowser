@@ -1172,10 +1172,62 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes an extension record by `id`.
+    /// Deletes an extension record by `id` and atomically removes dangling references
+    /// from all profiles and group extension defaults.
     pub fn delete_extension(&self, id: &str) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM extensions WHERE id = ?1", params![id])?;
+        let mut conn = self.lock()?;
+        let now = now_ms();
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM extensions WHERE id = ?1", params![id])?;
+
+        let profile_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, extensions_json FROM profiles")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+
+        for (profile_id, extensions_json) in profile_rows {
+            let mut exts: Vec<String> = serde_json::from_str(&extensions_json)?;
+            let original_len = exts.len();
+            exts.retain(|ext_id| ext_id != id);
+            if exts.len() != original_len {
+                let updated_json = serde_json::to_string(&exts)?;
+                tx.execute(
+                    "UPDATE profiles SET extensions_json = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![&profile_id, &updated_json, now],
+                )?;
+            }
+        }
+
+        let group_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT name, extension_defaults_json FROM groups")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+
+        for (group_name, defaults_json) in group_rows {
+            let mut defaults: Vec<String> = serde_json::from_str(&defaults_json)?;
+            let original_len = defaults.len();
+            defaults.retain(|ext_id| ext_id != id);
+            if defaults.len() != original_len {
+                let updated_json = serde_json::to_string(&defaults)?;
+                tx.execute(
+                    "UPDATE groups SET extension_defaults_json = ?2 WHERE name = ?1",
+                    params![&group_name, &updated_json],
+                )?;
+            }
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -1979,5 +2031,121 @@ mod tests {
             store.get_settings("/Users/test/AppSupport").unwrap(),
             updated_settings
         );
+    }
+
+    #[test]
+    fn delete_extension_removes_dangling_references_from_profiles() {
+        let store = Store::open_in_memory().unwrap();
+
+        let ext_a = ExtensionRecord {
+            id: "ext_alpha".to_owned(),
+            name: "Alpha Extension".to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            load_dir: "/tmp/ext/alpha".to_owned(),
+            source: "webstore:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            created_at: 100,
+        };
+        let ext_b = ExtensionRecord {
+            id: "ext_beta".to_owned(),
+            name: "Beta Extension".to_owned(),
+            extension_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            load_dir: "/tmp/ext/beta".to_owned(),
+            source: "zip:/tmp/beta.zip".to_owned(),
+            created_at: 200,
+        };
+        store.upsert_extension(&ext_a).unwrap();
+        store.upsert_extension(&ext_b).unwrap();
+
+        store
+            .create_group(
+                "Marketing",
+                None,
+                None,
+                vec![ext_a.id.clone(), ext_b.id.clone()],
+            )
+            .unwrap();
+
+        let p_both = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Both Extensions".to_owned(),
+                    group_name: "Marketing".to_owned(),
+                    extensions: vec![ext_a.id.clone(), ext_b.id.clone()],
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let p_only_a = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Only Alpha".to_owned(),
+                    extensions: vec![ext_a.id.clone()],
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let p_only_b = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Only Beta".to_owned(),
+                    extensions: vec![ext_b.id.clone()],
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let p_trashed = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Trashed Alpha".to_owned(),
+                    extensions: vec![ext_a.id.clone(), ext_b.id.clone()],
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        store.trash_profile(&p_trashed.id).unwrap();
+
+        // Deleting ext_a must remove its ID from every profile and group default.
+        store.delete_extension(&ext_a.id).unwrap();
+
+        let remaining_exts = store.list_extensions().unwrap();
+        assert_eq!(remaining_exts, vec![ext_b.clone()]);
+
+        assert_eq!(
+            store.get_profile(&p_both.id).unwrap().unwrap().extensions,
+            vec![ext_b.id.clone()]
+        );
+        assert!(store
+            .get_profile(&p_only_a.id)
+            .unwrap()
+            .unwrap()
+            .extensions
+            .is_empty());
+        assert_eq!(
+            store.get_profile(&p_only_b.id).unwrap().unwrap().extensions,
+            vec![ext_b.id.clone()]
+        );
+        assert_eq!(
+            store.get_profile(&p_trashed.id).unwrap().unwrap().extensions,
+            vec![ext_b.id.clone()]
+        );
+
+        let group = store
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.name == "Marketing")
+            .unwrap();
+        assert_eq!(group.extension_defaults, vec![ext_b.id]);
     }
 }

@@ -340,10 +340,15 @@ export interface McpStatusPayload {
 }
 
 // UI-specific navigation & view state types
-export type NavSection = "all" | "running" | "keep_open" | "trash";
+export type NavSection =
+  | "all"
+  | "running"
+  | "keep_open"
+  | "extensions"
+  | "trash";
 export type ViewMode = "cards" | "table";
 export type InspectorTab = "overview" | "proxy" | "fingerprint" | "session";
-export type SettingsTab = "runtime" | "extensions" | "mcp" | "general";
+export type SettingsTab = "runtime" | "mcp" | "general";
 
 export interface ToastMessage {
   id: string;

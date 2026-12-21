@@ -1,0 +1,1037 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Fingerprint,
+  Globe,
+  Laptop,
+  Loader2,
+  Pin,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+  Trash2,
+  Wifi,
+  X,
+} from "lucide-react";
+import { api, formatError } from "../api/client";
+import type {
+  ExtensionRecord,
+  FingerprintConfig,
+  GroupRecord,
+  PlatformOs,
+  Profile,
+  ProfileCreateInput,
+  ProfileUpdateInput,
+  ProxyCheckResult,
+  ProxyScheme,
+  ProxySpec,
+  WebRtcPolicy,
+} from "../types";
+import {
+  countryCodeToFlag,
+  formatHostPortSafe,
+  formatSerial,
+  languagesForLocale,
+  platformLabel,
+  proxyFailureBadge,
+  webrtcFullLabel,
+} from "../utils/format";
+import { AppleSwitch } from "./AppleSwitch";
+
+export interface ProfileFormModalProps {
+  editingProfile?: Profile | null;
+  isRunning?: boolean;
+  groups: GroupRecord[];
+  extensions: ExtensionRecord[];
+  defaultGroupName?: string;
+  defaultWebRtcPolicy: WebRtcPolicy;
+  onClose: () => void;
+  onCreate?: (input: ProfileCreateInput) => Promise<void>;
+  onUpdate?: (
+    profileId: string,
+    patch: ProfileUpdateInput,
+    meta: {
+      personaChanged: boolean;
+      checkedProxyResult?: ProxyCheckResult | null;
+    },
+  ) => Promise<void>;
+}
+
+function serializeProxyForInput(proxy: ProxySpec | null): string {
+  if (!proxy) return "";
+  const hp = formatHostPortSafe(proxy);
+  if (proxy.username || proxy.password) {
+    return `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@${hp}`;
+  }
+  return `${proxy.scheme}://${hp}`;
+}
+
+function proxiesEqual(a: ProxySpec | null, b: ProxySpec | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.scheme === b.scheme &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.username === b.username &&
+    a.password === b.password
+  );
+}
+
+function stringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((v, idx) => v === b[idx]);
+}
+
+export function ProfileFormModal({
+  editingProfile = null,
+  isRunning = false,
+  groups,
+  extensions,
+  defaultGroupName = "",
+  defaultWebRtcPolicy,
+  onClose,
+  onCreate,
+  onUpdate,
+}: ProfileFormModalProps) {
+  const isEdit = Boolean(editingProfile);
+
+  const [name, setName] = useState(() => editingProfile?.name ?? "");
+  const [groupName, setGroupName] = useState(
+    () => editingProfile?.group_name ?? defaultGroupName,
+  );
+  const [platformOs, setPlatformOs] = useState<PlatformOs>(
+    () => editingProfile?.fingerprint.platform_os ?? "macos",
+  );
+  const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>(
+    () => editingProfile?.webrtc_policy ?? defaultWebRtcPolicy,
+  );
+  const [keepOpen, setKeepOpen] = useState(
+    () => editingProfile?.keep_open ?? false,
+  );
+  const [selectedExtensions, setSelectedExtensions] = useState<string[]>(() =>
+    editingProfile ? [...editingProfile.extensions] : [],
+  );
+  const [tagsText, setTagsText] = useState(() =>
+    editingProfile ? editingProfile.tags.join(", ") : "",
+  );
+  const [notes, setNotes] = useState(() => editingProfile?.notes ?? "");
+
+  // Proxy state
+  const initialProxyRaw = useRef(
+    serializeProxyForInput(editingProfile?.proxy ?? null),
+  );
+  const [proxyRaw, setProxyRaw] = useState(() => initialProxyRaw.current);
+  const [defaultScheme, setDefaultScheme] = useState<ProxyScheme>(
+    () => editingProfile?.proxy?.scheme ?? "socks5",
+  );
+  const [parsedProxy, setParsedProxy] = useState<ProxySpec | null>(
+    () => editingProfile?.proxy ?? null,
+  );
+  const [proxyParseErr, setProxyParseErr] = useState<string | null>(null);
+  const [checkingProxy, setCheckingProxy] = useState(false);
+  const [proxyResult, setProxyResult] = useState<ProxyCheckResult | null>(
+    () => editingProfile?.last_proxy_check ?? null,
+  );
+  const [proxyCheckedInModal, setProxyCheckedInModal] = useState(false);
+
+  // Fingerprint state
+  const [fingerprint, setFingerprint] = useState<FingerprintConfig | null>(() =>
+    editingProfile ? structuredClone(editingProfile.fingerprint) : null,
+  );
+  const [loadingFp, setLoadingFp] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const loadFingerprint = async (
+    os: PlatformOs,
+    tz?: string | null,
+    loc?: string | null,
+  ) => {
+    setLoadingFp(true);
+    try {
+      const fp = await api.generateFingerprintPreview(os, tz, loc);
+      setFingerprint(fp);
+    } catch {
+      // Keep existing preview if call fails
+    } finally {
+      setLoadingFp(false);
+    }
+  };
+
+  // In create mode, generate an initial fingerprint preview once on mount.
+  // In edit mode, preserve editingProfile.fingerprint until the user switches OS or regenerates.
+  useEffect(() => {
+    if (!editingProfile) {
+      void loadFingerprint("macos");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Debounced proxy parsing whenever proxyRaw or defaultScheme changes
+  useEffect(() => {
+    const trimmed = proxyRaw.trim();
+    if (!trimmed) {
+      setParsedProxy(null);
+      setProxyParseErr(null);
+      return;
+    }
+
+    // Avoid redundant parse on initial mount in edit mode when raw input matches original proxy
+    if (
+      editingProfile?.proxy &&
+      trimmed === initialProxyRaw.current &&
+      defaultScheme === editingProfile.proxy.scheme
+    ) {
+      setParsedProxy(editingProfile.proxy);
+      setProxyParseErr(null);
+      return;
+    }
+
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void api
+        .parseProxyInput(trimmed, defaultScheme)
+        .then((spec) => {
+          if (!cancelled) {
+            setParsedProxy(spec);
+            setProxyParseErr(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setParsedProxy(null);
+            setProxyParseErr(formatError(err));
+          }
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [proxyRaw, defaultScheme, editingProfile]);
+
+  const handleSelectOs = (os: PlatformOs) => {
+    if (os === platformOs) return;
+    setPlatformOs(os);
+    void loadFingerprint(os, fingerprint?.timezone, fingerprint?.locale);
+  };
+
+  const handleSelectScheme = (scheme: ProxyScheme) => {
+    setDefaultScheme(scheme);
+    const trimmed = proxyRaw.trim();
+    if (/^(https?|socks5):\/\//i.test(trimmed)) {
+      setProxyRaw(trimmed.replace(/^(https?|socks5):\/\//i, `${scheme}://`));
+      setProxyResult(null);
+      setProxyCheckedInModal(false);
+    }
+  };
+
+  const handleClearProxy = () => {
+    setProxyRaw("");
+    setParsedProxy(null);
+    setProxyParseErr(null);
+    setProxyResult(null);
+    setProxyCheckedInModal(false);
+  };
+
+  const handleCheckProxy = async () => {
+    if (!parsedProxy) return;
+    setCheckingProxy(true);
+    setProxyParseErr(null);
+    try {
+      const res = await api.checkProxySpec(parsedProxy, null);
+      setProxyResult(res);
+      setProxyCheckedInModal(true);
+    } catch (err) {
+      setProxyParseErr(formatError(err));
+    } finally {
+      setCheckingProxy(false);
+    }
+  };
+
+  const handleApplyGeo = () => {
+    const geo = proxyResult?.geo;
+    if (!geo || !fingerprint) return;
+    const nextLocale = geo.locale || fingerprint.locale;
+    const nextTz = geo.timezone || fingerprint.timezone;
+    setFingerprint({
+      ...fingerprint,
+      timezone: nextTz,
+      timezone_manual: false,
+      locale: nextLocale,
+      languages: languagesForLocale(nextLocale),
+      geolocation:
+        geo.latitude !== null && geo.longitude !== null
+          ? {
+              latitude: geo.latitude,
+              longitude: geo.longitude,
+              accuracy: 35,
+              manual: false,
+            }
+          : fingerprint.geolocation,
+    });
+  };
+
+  const handleToggleExtension = (extId: string) => {
+    setSelectedExtensions((prev) =>
+      prev.includes(extId)
+        ? prev.filter((id) => id !== extId)
+        : [...prev, extId],
+    );
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setSubmitError("Укажите название профиля");
+      return;
+    }
+    if (proxyRaw.trim() && !parsedProxy) {
+      setSubmitError("Исправьте формат прокси или очистите поле");
+      return;
+    }
+
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const tags = tagsText
+        .split(/[,\s]+/)
+        .map((t) => t.trim().replace(/^#/, ""))
+        .filter(Boolean);
+
+      if (editingProfile && onUpdate) {
+        const patch: ProfileUpdateInput = {
+          name: cleanName,
+          group_name: groupName,
+          tags,
+          notes: notes.trim(),
+          webrtc_policy: webrtcPolicy,
+          keep_open: keepOpen,
+          extensions: selectedExtensions,
+        };
+
+        let proxyChanged = false;
+        if (!proxyRaw.trim()) {
+          if (editingProfile.proxy !== null) {
+            patch.clear_proxy = true;
+            patch.clear_proxy_error = true;
+            proxyChanged = true;
+          }
+        } else if (parsedProxy) {
+          proxyChanged = !proxiesEqual(parsedProxy, editingProfile.proxy);
+          if (proxyChanged || proxyCheckedInModal) {
+            patch.proxy = parsedProxy;
+            if (proxyCheckedInModal && proxyResult) {
+              if (proxyResult.status === "working") {
+                patch.clear_proxy_error = true;
+              } else {
+                patch.proxy_error = proxyResult.diagnostic_message;
+              }
+            } else if (proxyChanged) {
+              patch.clear_proxy_error = true;
+            }
+          }
+        }
+
+        const fpChanged = Boolean(
+          fingerprint &&
+            JSON.stringify(fingerprint) !==
+              JSON.stringify(editingProfile.fingerprint),
+        );
+        if (fpChanged && fingerprint) {
+          patch.fingerprint = fingerprint;
+        }
+
+        const webrtcChanged = webrtcPolicy !== editingProfile.webrtc_policy;
+        const extChanged = !stringArraysEqual(
+          selectedExtensions,
+          editingProfile.extensions,
+        );
+        const personaChanged =
+          proxyChanged || fpChanged || webrtcChanged || extChanged;
+
+        await onUpdate(editingProfile.id, patch, {
+          personaChanged,
+          checkedProxyResult: proxyCheckedInModal ? proxyResult : undefined,
+        });
+        onClose();
+      } else if (onCreate) {
+        await onCreate({
+          name: cleanName,
+          group_name: groupName,
+          tags,
+          notes: notes.trim(),
+          proxy: parsedProxy,
+          platform_os: platformOs,
+          fingerprint,
+          webrtc_policy: webrtcPolicy,
+          keep_open: keepOpen,
+          extensions: selectedExtensions,
+        });
+        onClose();
+      }
+    } catch (err) {
+      setSubmitError(formatError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const geoApplied = Boolean(
+    proxyResult?.status === "working" &&
+      proxyResult.geo &&
+      fingerprint &&
+      (!proxyResult.geo.timezone ||
+        fingerprint.timezone === proxyResult.geo.timezone) &&
+      (!proxyResult.geo.locale || fingerprint.locale === proxyResult.geo.locale),
+  );
+
+  const hasProxyValue = Boolean(proxyRaw.trim() || parsedProxy);
+
+  return (
+    <div
+      style={{ backgroundColor: "var(--bg-backdrop)" }}
+      className="fixed inset-0 z-40 flex items-center justify-center p-5 backdrop-blur-sm animate-fade-in"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          backgroundColor: "var(--bg-sheet)",
+          boxShadow: "var(--shadow-sheet)",
+        }}
+        className="w-full max-w-[630px] max-h-[92vh] rounded-[18px] flex flex-col overflow-hidden backdrop-blur-2xl animate-sheet-in"
+      >
+        {/* Sheet Header */}
+        <div
+          style={{ borderBottom: "1px solid var(--border-hairline)" }}
+          className="px-5 py-3.5 flex items-center justify-between gap-3 shrink-0"
+        >
+          <div className="min-w-0">
+            <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+              {isEdit ? "Редактировать профиль" : "Новый профиль Chromium"}
+            </h2>
+            {isEdit && editingProfile ? (
+              <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-tabular">
+                  {formatSerial(editingProfile.serial, editingProfile.custom_no)}{" "}
+                  · {editingProfile.id}
+                </span>
+                {isRunning && (
+                  <span
+                    style={{
+                      backgroundColor: "var(--success-soft)",
+                      color: "var(--success-text)",
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10.5px] font-semibold"
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: "var(--success)" }}
+                    />
+                    Запущен
+                  </span>
+                )}
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                Изолированная папка, собственный отпечаток и защита WebRTC
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть окно"
+            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Scrollable Sheet Body */}
+        <div className="flex-1 overflow-y-auto mac-scroll px-5 py-3.5 space-y-3">
+          {submitError && (
+            <div
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                border: "1px solid var(--danger-border)",
+                color: "var(--danger-text)",
+              }}
+              className="rounded-[10px] px-3 py-2 text-[12px] font-medium flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {submitError}
+            </div>
+          )}
+
+          {/* 1. Name + Folder */}
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+            <div className="sm:col-span-3 space-y-1.5">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                Название профиля *
+              </label>
+              <input
+                autoFocus
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Например: EU Реклама · Берлин"
+                className="hig-input w-full rounded-[10px] px-3 py-2 text-[13px]"
+              />
+            </div>
+            <div className="sm:col-span-2 space-y-1.5">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                Папка
+              </label>
+              <select
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                className="hig-input w-full rounded-[10px] px-3 py-2 text-[13px]"
+              >
+                <option value="">Без папки</option>
+                {groups.map((g) => (
+                  <option key={g.name} value={g.name}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* 2. OS Picker */}
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+              <Laptop className="w-3.5 h-3.5" />
+              Операционная система профиля
+            </label>
+            <div
+              style={{ backgroundColor: "var(--bg-segmented)" }}
+              className="grid grid-cols-3 gap-1 p-[3px] rounded-[10px]"
+            >
+              {(["macos", "windows", "linux"] as PlatformOs[]).map((os) => {
+                const active = platformOs === os;
+                return (
+                  <button
+                    key={os}
+                    type="button"
+                    onClick={() => handleSelectOs(os)}
+                    style={{
+                      backgroundColor: active
+                        ? "var(--bg-segmented-active)"
+                        : "transparent",
+                      boxShadow: active ? "var(--shadow-segmented)" : "none",
+                      color: active
+                        ? "var(--text-primary)"
+                        : "var(--text-secondary)",
+                    }}
+                    className="py-1.5 px-2 rounded-[7.5px] text-[12.5px] font-semibold hig-transition cursor-pointer"
+                  >
+                    {platformLabel(os)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 3. Smart Proxy Input + Instant Check + Diagnostic Card */}
+          <div
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-hairline)",
+            }}
+            className="rounded-[12px] p-3 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <Globe className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Прокси (опционально)
+              </label>
+
+              <div className="flex items-center gap-2">
+                {hasProxyValue && (
+                  <button
+                    type="button"
+                    onClick={handleClearProxy}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[7px] text-[11px] font-medium text-[var(--text-tertiary)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] hig-transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Очистить прокси
+                  </button>
+                )}
+                <div
+                  style={{ backgroundColor: "var(--bg-segmented)" }}
+                  className="inline-flex p-[2px] rounded-[7px]"
+                >
+                  {(["socks5", "http", "https"] as ProxyScheme[]).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => handleSelectScheme(s)}
+                      style={{
+                        backgroundColor:
+                          defaultScheme === s
+                            ? "var(--bg-segmented-active)"
+                            : "transparent",
+                        color:
+                          defaultScheme === s
+                            ? "var(--text-primary)"
+                            : "var(--text-tertiary)",
+                        boxShadow:
+                          defaultScheme === s
+                            ? "var(--shadow-segmented)"
+                            : "none",
+                      }}
+                      className="px-2 py-0.5 rounded-[5px] text-[10.5px] font-semibold uppercase cursor-pointer"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={proxyRaw}
+                onChange={(e) => {
+                  setProxyRaw(e.target.value);
+                  setProxyResult(null);
+                  setProxyCheckedInModal(false);
+                }}
+                placeholder="host:port:user:pass или socks5://user:pass@host:port"
+                className="hig-input flex-1 min-w-0 rounded-[9px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
+              />
+              <button
+                type="button"
+                disabled={!parsedProxy || checkingProxy}
+                onClick={() => void handleCheckProxy()}
+                style={{
+                  backgroundColor: "var(--bg-card)",
+                  border: "1px solid var(--border-strong)",
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[9px] text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] disabled:opacity-40 active:scale-[0.98] hig-transition cursor-pointer shrink-0"
+              >
+                {checkingProxy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="w-3.5 h-3.5 text-[var(--accent)]" />
+                )}
+                Проверить
+              </button>
+            </div>
+
+            {proxyParseErr && (
+              <p
+                className="text-[11.5px] font-medium"
+                style={{ color: "var(--warning-text)" }}
+              >
+                {proxyParseErr}
+              </p>
+            )}
+
+            {parsedProxy && !proxyResult && (
+              <p className="text-[11.5px] text-[var(--text-secondary)] font-mono-tabular">
+                Распознано: {parsedProxy.scheme.toUpperCase()} ·{" "}
+                {formatHostPortSafe(parsedProxy)}
+                {parsedProxy.username ? " · с авторизацией" : " · без пароля"}
+              </p>
+            )}
+
+            {proxyResult && (
+              <ModalProxyDiagnosticCard
+                result={proxyResult}
+                geoApplied={geoApplied}
+                onApplyGeo={handleApplyGeo}
+              />
+            )}
+          </div>
+
+          {/* 4. Fingerprint Preview */}
+          <div
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-hairline)",
+            }}
+            className="rounded-[12px] p-3 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <Fingerprint className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Отпечаток устройства
+              </div>
+              <button
+                type="button"
+                disabled={loadingFp}
+                onClick={() =>
+                  void loadFingerprint(
+                    platformOs,
+                    fingerprint?.timezone,
+                    fingerprint?.locale,
+                  )
+                }
+                style={{ color: "var(--accent)" }}
+                className="inline-flex items-center gap-1 text-[11.5px] font-semibold hover:underline cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${loadingFp ? "animate-spin" : ""}`}
+                />
+                Перегенерировать
+              </button>
+            </div>
+
+            {fingerprint && (
+              <div className="grid grid-cols-2 gap-2 text-[11.5px] tabular-nums">
+                <div>
+                  <span className="text-[var(--text-tertiary)]">Экран: </span>
+                  <span className="font-mono-tabular text-[var(--text-primary)]">
+                    {fingerprint.screen_width}×{fingerprint.screen_height} (
+                    {fingerprint.device_pixel_ratio}x)
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-tertiary)]">Ресурсы: </span>
+                  <span className="font-mono-tabular text-[var(--text-primary)]">
+                    {fingerprint.hardware_concurrency} ядер ·{" "}
+                    {fingerprint.device_memory} ГБ
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-tertiary)]">
+                    Пояс / Язык:{" "}
+                  </span>
+                  <span className="font-mono-tabular text-[var(--text-primary)]">
+                    {fingerprint.timezone} · {fingerprint.locale}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-tertiary)]">Seed: </span>
+                  <span className="font-mono-tabular text-[var(--text-primary)]">
+                    #{fingerprint.seed}
+                  </span>
+                </div>
+                <div className="col-span-2 truncate">
+                  <span className="text-[var(--text-tertiary)]">GPU: </span>
+                  <span className="text-[var(--text-secondary)]">
+                    {fingerprint.webgl_renderer}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 5. WebRTC + Keep Open */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                <Shield className="w-3.5 h-3.5" />
+                Политика WebRTC
+              </label>
+              <select
+                value={webrtcPolicy}
+                onChange={(e) =>
+                  setWebrtcPolicy(e.target.value as WebRtcPolicy)
+                }
+                className="hig-input w-full rounded-[10px] px-3 py-2 text-[12px]"
+              >
+                <option value="disable_non_proxied_udp">
+                  {webrtcFullLabel("disable_non_proxied_udp")}
+                </option>
+                <option value="default_public_interface_only">
+                  {webrtcFullLabel("default_public_interface_only")}
+                </option>
+                <option value="disabled">
+                  {webrtcFullLabel("disabled")}
+                </option>
+              </select>
+            </div>
+
+            <div
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                border: "1px solid var(--border-hairline)",
+              }}
+              className="rounded-[10px] px-3 py-2 flex items-center justify-between gap-2 self-end"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1 text-[12px] font-semibold text-[var(--text-primary)]">
+                  <Pin className="w-3 h-3 text-[var(--accent)]" />
+                  Keep Open
+                </div>
+                <div className="text-[10.5px] text-[var(--text-tertiary)] truncate">
+                  Постоянный автозапуск
+                </div>
+              </div>
+              <AppleSwitch
+                checked={keepOpen}
+                onChange={setKeepOpen}
+                ariaLabel="Постоянный профиль"
+              />
+            </div>
+          </div>
+
+          {/* 6. Profile Extensions Chips */}
+          {extensions.length > 0 && (
+            <div
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                border: "1px solid var(--border-hairline)",
+              }}
+              className="rounded-[12px] p-3 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                  <Puzzle className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  Расширения профиля
+                </span>
+                <span className="text-[11px] font-semibold tabular-nums text-[var(--text-tertiary)]">
+                  {selectedExtensions.length} из {extensions.length}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {extensions.map((ext) => {
+                  const active = selectedExtensions.includes(ext.id);
+                  return (
+                    <button
+                      key={ext.id}
+                      type="button"
+                      onClick={() => handleToggleExtension(ext.id)}
+                      style={{
+                        backgroundColor: active
+                          ? "var(--accent-soft)"
+                          : "var(--bg-card)",
+                        border: `1px solid ${
+                          active
+                            ? "var(--accent-border)"
+                            : "var(--border-hairline)"
+                        }`,
+                        color: active
+                          ? "var(--accent)"
+                          : "var(--text-secondary)",
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[12px] font-medium hover:border-[var(--border-strong)] active:scale-[0.97] hig-transition cursor-pointer"
+                    >
+                      {active ? (
+                        <Check className="w-3 h-3 stroke-[2.5] shrink-0" />
+                      ) : (
+                        <Puzzle className="w-3 h-3 opacity-65 shrink-0" />
+                      )}
+                      <span className="truncate max-w-[190px]">{ext.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 7. Tags + Notes */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                Теги (через запятую или пробел)
+              </label>
+              <input
+                type="text"
+                value={tagsText}
+                onChange={(e) => setTagsText(e.target.value)}
+                placeholder="ads, de, client"
+                className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px]"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                Заметка
+              </label>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Назначение или комментарий…"
+                className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px]"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Sheet Footer */}
+        <div
+          style={{ borderTop: "1px solid var(--border-hairline)" }}
+          className="px-5 py-3 flex items-center justify-end gap-2.5 shrink-0"
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-strong)",
+            }}
+            className="px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer hig-transition"
+          >
+            Отмена
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            style={{
+              backgroundColor: "var(--accent)",
+              boxShadow: "0 1px 3px rgba(0, 122, 255, 0.28)",
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] text-[12.5px] font-semibold text-white hover:brightness-105 disabled:opacity-50 active:scale-[0.98] hig-transition cursor-pointer"
+          >
+            {submitting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : isEdit ? (
+              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+            ) : (
+              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+            )}
+            {isEdit ? "Сохранить изменения" : "Создать профиль"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function ModalProxyDiagnosticCard({
+  result,
+  geoApplied,
+  onApplyGeo,
+}: {
+  result: ProxyCheckResult;
+  geoApplied: boolean;
+  onApplyGeo: () => void;
+}) {
+  const isOk = result.status === "working";
+  const failure = proxyFailureBadge(result.failure_reason);
+
+  if (isOk) {
+    return (
+      <div
+        style={{
+          backgroundColor: "var(--success-soft)",
+          border: "1px solid var(--success-border)",
+        }}
+        className="rounded-[10px] p-2.5 space-y-2 text-[11.5px]"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span
+            style={{ color: "var(--success-text)" }}
+            className="inline-flex items-center gap-1.5 font-semibold min-w-0 truncate"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">
+              OK · {countryCodeToFlag(result.geo?.country_code)}{" "}
+              {result.exit_ip ?? ""}
+              {result.geo?.city || result.geo?.country_name
+                ? ` · ${[result.geo.city, result.geo.country_name].filter(Boolean).join(", ")}`
+                : ""}
+            </span>
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {result.rotating && (
+              <span
+                style={{
+                  backgroundColor: "var(--bg-card)",
+                  color: "var(--accent)",
+                }}
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+              >
+                Ротация
+              </span>
+            )}
+            {result.latency_ms !== null && (
+              <span
+                style={{ color: "var(--success-text)" }}
+                className="font-mono-tabular font-semibold"
+              >
+                {result.latency_ms} мс
+              </span>
+            )}
+          </div>
+        </div>
+
+        {result.geo && (
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
+              {result.geo.timezone ?? "—"} · {result.geo.locale ?? "—"}
+            </span>
+            <button
+              type="button"
+              onClick={onApplyGeo}
+              style={{
+                backgroundColor: "var(--bg-card)",
+                border: "1px solid var(--success-border)",
+                color: "var(--success-text)",
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11px] font-semibold hover:brightness-98 active:scale-[0.98] hig-transition cursor-pointer"
+            >
+              {geoApplied ? (
+                <>
+                  <Check className="w-3 h-3 stroke-[2.5]" />
+                  Пояс и язык применены
+                </>
+              ) : (
+                <>
+                  <Globe className="w-3 h-3" />
+                  Применить пояс и язык
+                </>
+              )}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const isWarning = failure.tone === "warning";
+
+  return (
+    <div
+      style={{
+        backgroundColor: isWarning
+          ? "var(--warning-soft)"
+          : "var(--danger-soft)",
+        border: `1px solid ${
+          isWarning ? "var(--warning-border)" : "var(--danger-border)"
+        }`,
+      }}
+      className="rounded-[10px] p-2.5 space-y-1 text-[11.5px]"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span
+          style={{
+            color: isWarning ? "var(--warning-text)" : "var(--danger-text)",
+          }}
+          className="inline-flex items-center gap-1.5 font-semibold"
+        >
+          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+          <span>{failure.title}</span>
+        </span>
+        <span
+          style={{
+            backgroundColor: "var(--bg-card)",
+            color: isWarning ? "var(--warning-text)" : "var(--danger-text)",
+          }}
+          className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+        >
+          {failure.short}
+        </span>
+      </div>
+      {result.diagnostic_message && (
+        <p className="text-[11px] leading-snug text-[var(--text-primary)]">
+          {result.diagnostic_message}
+        </p>
+      )}
+    </div>
+  );
+}

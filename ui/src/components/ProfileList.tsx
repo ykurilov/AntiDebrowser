@@ -7,6 +7,7 @@ import {
   Laptop,
   Loader2,
   Monitor,
+  Pencil,
   Pin,
   Play,
   Plus,
@@ -37,6 +38,7 @@ interface ProfileListProps {
   onStartProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onFocusProfile: (profileId: string) => void;
+  onEditProfile: (profile: Profile) => void;
   onCloneProfile: (profile: Profile) => void;
   onTrashProfile: (profile: Profile) => void;
   onRestoreProfile: (profile: Profile) => void;
@@ -56,6 +58,7 @@ export function ProfileList({
   onStartProfile,
   onStopProfile,
   onFocusProfile,
+  onEditProfile,
   onCloneProfile,
   onTrashProfile,
   onRestoreProfile,
@@ -313,6 +316,7 @@ export function ProfileList({
                         onStart={() => onStartProfile(profile.id)}
                         onStop={() => onStopProfile(profile.id)}
                         onFocus={() => onFocusProfile(profile.id)}
+                        onEdit={() => onEditProfile(profile)}
                         onClone={() => onCloneProfile(profile)}
                         onTrash={() => onTrashProfile(profile)}
                         onRestore={() => onRestoreProfile(profile)}
@@ -526,6 +530,7 @@ export function ProfileList({
                   onStart={() => onStartProfile(profile.id)}
                   onStop={() => onStopProfile(profile.id)}
                   onFocus={() => onFocusProfile(profile.id)}
+                  onEdit={() => onEditProfile(profile)}
                   onClone={() => onCloneProfile(profile)}
                   onTrash={() => onTrashProfile(profile)}
                   onRestore={() => onRestoreProfile(profile)}
@@ -664,6 +669,7 @@ function ProfileActions({
   onStart,
   onStop,
   onFocus,
+  onEdit,
   onClone,
   onTrash,
   onRestore,
@@ -676,6 +682,7 @@ function ProfileActions({
   onStart: () => void;
   onStop: () => void;
   onFocus: () => void;
+  onEdit: () => void;
   onClone: () => void;
   onTrash: () => void;
   onRestore: () => void;
@@ -769,6 +776,15 @@ function ProfileActions({
       )}
 
       {/* Secondary icon actions */}
+      <button
+        type="button"
+        onClick={onEdit}
+        title="Редактировать профиль"
+        aria-label="Редактировать профиль"
+        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] active:scale-[0.95] hig-transition cursor-pointer"
+      >
+        <Pencil className="w-3.5 h-3.5" />
+      </button>
       <button
         type="button"
         onClick={onClone}

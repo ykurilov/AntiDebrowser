@@ -7,6 +7,7 @@ import {
   Pencil,
   Pin,
   PlayCircle,
+  Puzzle,
   Tag,
   Trash2,
   X,
@@ -22,6 +23,7 @@ interface SidebarProps {
     all: number;
     running: number;
     keepOpen: number;
+    extensions: number;
     trash: number;
   };
   groups: GroupRecord[];
@@ -96,6 +98,12 @@ export function Sidebar({
       liveGreen: true,
     },
     { id: "keep_open", label: "Постоянные", count: counts.keepOpen, icon: Pin },
+    {
+      id: "extensions",
+      label: "Расширения",
+      count: counts.extensions,
+      icon: Puzzle,
+    },
     { id: "trash", label: "Корзина", count: counts.trash, icon: Trash2 },
   ];
 
@@ -306,7 +314,12 @@ export function Sidebar({
                     type="button"
                     onClick={() => {
                       onSelectTag(null);
-                      if (activeSection === "trash") onSelectSection("all");
+                      if (
+                        activeSection === "trash" ||
+                        activeSection === "extensions"
+                      ) {
+                        onSelectSection("all");
+                      }
                       onSelectGroup(isSelected ? null : group.name);
                     }}
                     style={{
@@ -392,7 +405,12 @@ export function Sidebar({
                     key={t.name}
                     type="button"
                     onClick={() => {
-                      if (activeSection === "trash") onSelectSection("all");
+                      if (
+                        activeSection === "trash" ||
+                        activeSection === "extensions"
+                      ) {
+                        onSelectSection("all");
+                      }
                       onSelectTag(active ? null : t.name);
                     }}
                     style={{

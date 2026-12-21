@@ -73,11 +73,12 @@ interface ProfileInspectorProps {
   onStartProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onFocusProfile: (profileId: string) => void;
+  onEditProfile: (profile: Profile) => void;
   onCloneProfile: (profile: Profile) => void;
   onTrashProfile: (profile: Profile) => void;
   onRestoreProfile: (profile: Profile) => void;
   onPurgeProfile: (profile: Profile) => void;
-  onOpenExtensionsSettings: () => void;
+  onOpenExtensionsWorkspace: () => void;
   onNotify: (
     kind: "success" | "error" | "warning" | "info",
     title: string,
@@ -107,18 +108,15 @@ export function ProfileInspector({
   onStartProfile,
   onStopProfile,
   onFocusProfile,
+  onEditProfile,
   onCloneProfile,
   onTrashProfile,
   onRestoreProfile,
   onPurgeProfile,
-  onOpenExtensionsSettings,
+  onOpenExtensionsWorkspace,
   onNotify,
 }: ProfileInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("overview");
-
-  // Inline name edit
-  const [editingName, setEditingName] = useState(false);
-  const [nameDraft, setNameDraft] = useState(profile.name);
 
   // Overview state
   const [notesDraft, setNotesDraft] = useState(profile.notes);
@@ -148,8 +146,6 @@ export function ProfileInspector({
 
   // Sync local drafts when selected profile changes
   useEffect(() => {
-    setEditingName(false);
-    setNameDraft(profile.name);
     setNotesDraft(profile.notes);
     setTagInput("");
     setProxyRaw(serializeProxyForInput(profile.proxy));
@@ -221,16 +217,6 @@ export function ProfileInspector({
   const isBusy = state === "starting" || state === "stopping";
   const isTrashed = profile.trashed_at > 0;
   const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
-
-  const handleSaveName = async () => {
-    const clean = nameDraft.trim();
-    setEditingName(false);
-    if (!clean || clean === profile.name) {
-      setNameDraft(profile.name);
-      return;
-    }
-    await onUpdateProfile(profile.id, { name: clean });
-  };
 
   const handleSaveNotes = async () => {
     setSavingNotes(true);
@@ -502,41 +488,22 @@ export function ProfileInspector({
               {profileInitials(profile.name)}
             </div>
             <div className="min-w-0 flex-1">
-              {editingName ? (
-                <div className="flex items-center gap-1">
-                  <input
-                    autoFocus
-                    type="text"
-                    value={nameDraft}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleSaveName();
-                      if (e.key === "Escape") {
-                        setNameDraft(profile.name);
-                        setEditingName(false);
-                      }
-                    }}
-                    onBlur={() => void handleSaveName()}
-                    className="hig-input w-full rounded-lg px-2 py-0.5 text-[13.5px] font-semibold"
-                  />
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
-                    {profile.name}
-                  </h2>
-                  {!isTrashed && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(true)}
-                      title="Переименовать"
-                      className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
-                    >
-                      <Pencil className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+                  {profile.name}
+                </h2>
+                {!isTrashed && (
+                  <button
+                    type="button"
+                    onClick={() => onEditProfile(profile)}
+                    title="Редактировать профиль"
+                    aria-label="Редактировать профиль"
+                    className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover-subtle)] cursor-pointer shrink-0"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
 
               <div className="flex items-center gap-2 mt-0.5 text-[11.5px]">
                 <span className="font-mono-tabular text-[var(--text-tertiary)]">
@@ -864,7 +831,7 @@ export function ProfileInspector({
                 </div>
                 <button
                   type="button"
-                  onClick={onOpenExtensionsSettings}
+                  onClick={onOpenExtensionsWorkspace}
                   style={{ color: "var(--accent)" }}
                   className="inline-flex items-center gap-1 text-[11.5px] font-semibold hover:underline cursor-pointer shrink-0"
                 >

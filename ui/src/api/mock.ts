@@ -182,13 +182,13 @@ let mockGroups: GroupRecord[] = [
 
 let mockExtensions: ExtensionRecord[] = [
   {
-    id: "ext-stealth-guard",
-    name: "Stealth Guard MV3",
-    extension_id: "gldkpebphjmnkacfnlhoefabdcjmklpo",
+    id: "ext-cookie-editor",
+    name: "Cookie-Editor",
+    extension_id: "hlkenndednhfkekhgcdicdfddnkalmdm",
     load_dir:
-      "~/Library/Application Support/com.antidebrowser.desktop/extensions/stealth-guard",
-    source: "builtin:mv3",
-    created_at: NOW - 86400 * 20,
+      "~/Library/Application Support/com.antidebrowser.desktop/extensions/hlkenndednhfkekhgcdicdfddnkalmdm",
+    source: "webstore:hlkenndednhfkekhgcdicdfddnkalmdm",
+    created_at: NOW - 86400 * 3,
   },
   {
     id: "ext-ublock-lite",
@@ -198,6 +198,15 @@ let mockExtensions: ExtensionRecord[] = [
       "~/Library/Application Support/com.antidebrowser.desktop/extensions/ublock-lite",
     source: "archive:uBOLite_2025.zip",
     created_at: NOW - 86400 * 5,
+  },
+  {
+    id: "ext-stealth-guard",
+    name: "Stealth Guard MV3",
+    extension_id: "gldkpebphjmnkacfnlhoefabdcjmklpo",
+    load_dir:
+      "~/Library/Application Support/com.antidebrowser.desktop/extensions/stealth-guard",
+    source: "builtin:mv3",
+    created_at: NOW - 86400 * 20,
   },
 ];
 
@@ -324,7 +333,7 @@ let mockProfiles: Profile[] = [
     },
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: true,
-    extensions: ["ext-stealth-guard"],
+    extensions: ["ext-cookie-editor", "ext-stealth-guard"],
     trashed_at: 0,
     created_at: NOW - 86400 * 12,
     updated_at: NOW - 180,
@@ -380,7 +389,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
-    extensions: ["ext-stealth-guard", "ext-ublock-lite"],
+    extensions: ["ext-cookie-editor", "ext-stealth-guard", "ext-ublock-lite"],
     trashed_at: 0,
     created_at: NOW - 86400 * 9,
     updated_at: NOW - 920,
