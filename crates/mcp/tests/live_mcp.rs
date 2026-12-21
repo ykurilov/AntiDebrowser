@@ -54,6 +54,12 @@ const MODAL_SHADOW_PAGE_HTML: &str = r#"<!doctype html>
     <button id="still-hidden-btn" type="button">Still Hidden</button>
   </div>
   <div id="shadow-host"></div>
+  <h2><a id="heading-link" href="/heading-target">Heading Link</a></h2>
+  <div id="role-container">
+    <div id="tab-item" role="tab">Role Tab Item</div>
+    <div id="ce-box" contenteditable="true">Editable Note</div>
+  </div>
+  <input id="revealed-secret" type="text" data-adb-secret-filled="1" value="SuperSecretPass123" placeholder="Revealed Secret" />
   <div aria-hidden="true"><button type="button">Aria Hidden Secret</button></div>
   <div style="display:none"><button type="button">Display None Secret</button></div>
   <div inert><button type="button">Inert Secret</button></div>
@@ -259,9 +265,13 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert_eq!(mcp.call_json("browser_navigate", json!({ "url": format!("http://127.0.0.1:{site_port}/modal-shadow") })).await["title"], "Modal and Shadow DOM Lab");
     let msnap = mcp.call("browser_snapshot", json!({})).await;
     let mtext = tool_text(&msnap);
-    for forbidden in ["Aria Hidden Secret", "Display None Secret", "Inert Secret", "Opacity Zero Secret", "Still Hidden"] {
+    for forbidden in ["Aria Hidden Secret", "Display None Secret", "Inert Secret", "Opacity Zero Secret", "Still Hidden", "SuperSecretPass123"] {
         assert!(!mtext.contains(forbidden), "snapshot leaked hidden '{forbidden}':\n{mtext}");
     }
+    assert!(mtext.contains("••••"), "snapshot must mask data-adb-secret-filled value:\n{mtext}");
+    let _ = extract_ref(mtext, "Heading Link");
+    let _ = extract_ref(mtext, "Role Tab Item");
+    let _ = extract_ref(mtext, "Editable Note");
     for label in ["Continue with Google", "Contents Button", "Visible Inside Hidden", "Shadow DOM Button"] {
         assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(mtext, label) })).await["clicked"], true);
     }
