@@ -56,7 +56,25 @@ pub fn generate_profile_id() -> String {
 
 /// Validates `profile_id` and returns a canonical absolute path strictly inside `profiles_root`.
 pub fn resolve_profile_dir(profiles_root: &Path, profile_id: &str) -> Result<PathBuf, ProfileIdError> {
-    validate_profile_id(profile_id)?;
+    resolve_profile_dir_inner(profiles_root, profile_id, false)
+}
+
+/// Resolves a canonical path strictly inside `profiles_root` for an existing DB profile record,
+/// allowing legacy reserved IDs like `"default"` while still enforcing full path containment.
+pub(crate) fn resolve_existing_profile_dir(profiles_root: &Path, profile_id: &str) -> Result<PathBuf, ProfileIdError> {
+    resolve_profile_dir_inner(profiles_root, profile_id, true)
+}
+
+fn resolve_profile_dir_inner(
+    profiles_root: &Path,
+    profile_id: &str,
+    allow_reserved_id: bool,
+) -> Result<PathBuf, ProfileIdError> {
+    match validate_profile_id(profile_id) {
+        Ok(()) => {}
+        Err(ProfileIdError::ReservedId(_)) if allow_reserved_id => {}
+        Err(err) => return Err(err),
+    }
     let mut comps = Path::new(profile_id).components();
     if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
         return Err(ProfileIdError::InvalidFormat(profile_id.to_owned()));

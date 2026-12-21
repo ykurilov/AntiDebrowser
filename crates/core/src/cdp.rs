@@ -342,7 +342,7 @@ pub async fn fill_credential_via_cdp(
 
     let attached = conn.call("Target.attachToTarget", json!({ "targetId": resolved_id, "flatten": true }), None, deadline).await?;
     let sid = req_str(&attached, "sessionId", "Target.attachToTarget")?;
-    let res = fill_credential_in_session(&mut conn, &sid, &resolved_id, credential, username_selector, password_selector, submit, deadline).await;
+    let res = fill_credential_in_session(&mut conn, &sid, credential, username_selector, password_selector, submit, deadline).await;
     let _ = conn.send_command("Target.detachFromTarget", json!({ "sessionId": sid }), None, Duration::from_secs(2)).await;
     res
 }
@@ -351,22 +351,13 @@ pub async fn fill_credential_via_cdp(
 async fn fill_credential_in_session(
     conn: &mut CdpConnection,
     sid: &str,
-    target_id: &str,
     credential: &CredentialRecord,
     username_selector: Option<&str>,
     password_selector: Option<&str>,
     submit: bool,
     deadline: Instant,
 ) -> Result<CredentialFillResult, CdpError> {
-    let frame_id = match conn.call("Page.getFrameTree", json!({}), Some(sid), deadline).await {
-        Ok(tree) => tree
-            .pointer("/frameTree/frame/id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| target_id.to_owned()),
-        Err(_) => target_id.to_owned(),
-    };
+    let frame_id = fetch_main_frame_id_with_retry(conn, sid, deadline).await?;
     let world = conn
         .call(
             "Page.createIsolatedWorld",
@@ -443,6 +434,42 @@ async fn fill_credential_in_session(
         submitted = true;
     }
     Ok(CredentialFillResult { filled, username_filled, password_filled, submitted, origin, label: credential.label.clone() })
+}
+
+async fn fetch_main_frame_id_with_retry(
+    conn: &mut CdpConnection,
+    sid: &str,
+    deadline: Instant,
+) -> Result<String, CdpError> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match conn.call("Page.getFrameTree", json!({}), Some(sid), deadline).await {
+            Ok(tree) => {
+                if let Some(id) = tree
+                    .pointer("/frameTree/frame/id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(id.to_owned());
+                }
+                last_err = "Page.getFrameTree response missing frameTree.frame.id".to_owned();
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+        if attempt == 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200).min(rem)).await;
+        }
+    }
+    Err(CdpError::Protocol {
+        method: "Page.getFrameTree".into(),
+        message: format!("failed to resolve main frame for isolated credential fill: {last_err}"),
+    })
 }
 
 fn pick_credential_page_target(targets: &Value, requested_id: Option<&str>) -> Result<(String, String), CdpError> {
@@ -919,5 +946,90 @@ mod tests {
         for ev in eval_msgs {
             assert!(ev.pointer("/params/contextId").and_then(Value::as_i64).is_some(), "Runtime.evaluate must pass isolated contextId: {ev}");
         }
+    }
+
+    #[tokio::test]
+    async fn audit4_fill_credential_retries_frame_tree_and_refuses_target_id_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_frame_tree_cdp(fail_count: usize) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
+            let (http, ws_l) = (TcpListener::bind(("127.0.0.1", 0)).await.unwrap(), TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({ "Browser": "Chrome/136.0.0.0", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock") }).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut recorded = Vec::new();
+                let mut ft_calls = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            recorded.push(text.to_string());
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": [{ "targetId": "target-99", "type": "page", "url": "https://suno.com/login" }] } }),
+                                "Target.attachToTarget" => json!({ "id": id, "result": { "sessionId": "sess-1" } }),
+                                "Page.getFrameTree" => {
+                                    ft_calls += 1;
+                                    if ft_calls <= fail_count {
+                                        json!({ "id": id, "error": { "code": -32000, "message": "Frame tree unavailable" } })
+                                    } else {
+                                        json!({ "id": id, "result": { "frameTree": { "frame": { "id": "real-frame-1" } } } })
+                                    }
+                                }
+                                "Page.createIsolatedWorld" => json!({ "id": id, "result": { "executionContextId": 77 } }),
+                                "Runtime.evaluate" => {
+                                    let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                                    let val = if expr == "String(window.location.href || '')" {
+                                        json!("https://suno.com/login")
+                                    } else {
+                                        json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "https://suno.com" })
+                                    };
+                                    json!({ "id": id, "result": { "result": { "value": val } } })
+                                }
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                            if method == "Target.detachFromTarget" { break; }
+                        }
+                    }
+                }
+                let _ = tx.send(recorded);
+            });
+            (http_port, rx)
+        }
+
+        let cred = CredentialRecord {
+            id: "c_retry0000001".into(), profile_id: "p_0123456789ab".into(), label: "Suno".into(),
+            origin_pattern: "suno.com".into(), username: "artist@example.com".into(),
+            password: crate::models::RedactedString::new("SECRET_RETRY_PW"), notes: String::new(), created_at: 1, updated_at: 1,
+        };
+
+        // Transient failure (1st fails, 2nd succeeds): must succeed with real-frame-1 (never target-99)
+        let (p_ok, rx_ok) = spawn_frame_tree_cdp(1).await;
+        let res_ok = fill_credential_via_cdp(p_ok, Some("target-99"), &cred, None, None, false, Duration::from_secs(5)).await.unwrap();
+        assert!(res_ok.filled && res_ok.password_filled);
+        let sent_ok = rx_ok.await.unwrap();
+        assert!(sent_ok.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"") && m.contains("\"real-frame-1\"")));
+        assert!(!sent_ok.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"") && m.contains("\"target-99\"")));
+
+        // Persistent failure (both attempts fail): must return Protocol error, never createIsolatedWorld or evaluate, and still detach
+        let (p_err, rx_err) = spawn_frame_tree_cdp(5).await;
+        let err = fill_credential_via_cdp(p_err, Some("target-99"), &cred, None, None, false, Duration::from_secs(5)).await;
+        assert!(
+            matches!(err, Err(CdpError::Protocol { ref method, .. }) if method == "Page.getFrameTree"),
+            "expected Page.getFrameTree Protocol error, got {err:?}"
+        );
+        let sent_err = rx_err.await.unwrap();
+        assert!(!sent_err.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"")), "must not pass targetId to createIsolatedWorld");
+        assert!(!sent_err.iter().any(|m| m.contains("\"Runtime.evaluate\"")), "must not fall back to MAIN world evaluate");
+        assert!(sent_err.iter().any(|m| m.contains("\"Target.detachFromTarget\"")), "must still detach session");
     }
 }

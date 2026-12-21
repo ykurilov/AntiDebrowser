@@ -21,7 +21,8 @@ use crate::models::{
     ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus, RedactedString, WebRtcPolicy,
 };
 use crate::profile_id::{
-    generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
+    generate_profile_id, resolve_existing_profile_dir, resolve_profile_dir, validate_profile_id,
+    ProfileIdError,
 };
 use crate::proxy::proxy_identity_key;
 
@@ -344,10 +345,14 @@ impl Store {
         if let Some(k) = patch.keep_open { p.keep_open = k; }
         if let Some(b) = patch.block_agent_access { p.block_agent_access = b; }
         if let Some(c) = patch.close_cleanup { p.close_cleanup = c; }
+        let validate_extensions = patch.extensions.is_some();
         if let Some(e) = patch.extensions { p.extensions = clean_string_list(e); }
         p.updated_at = now;
 
         let tx = conn.transaction()?;
+        if validate_extensions {
+            ensure_extensions_exist(&tx, &p.extensions)?;
+        }
         tx.execute(
             "UPDATE profiles SET
                 custom_no=?2, name=?3, group_name=?4, tags_json=?5, notes=?6, proxy_json=?7,
@@ -429,7 +434,7 @@ impl Store {
         if is_blocked {
             return Err(StoreError::ProfileBusy(id.to_owned()));
         }
-        let dir = resolve_profile_dir(profiles_root, id)?;
+        let dir = resolve_existing_profile_dir(profiles_root, id)?;
         let mut conn = self.lock()?;
         let profile = require_profile(&conn, id)?;
         if require_trashed && profile.trashed_at <= 0 {
@@ -461,6 +466,7 @@ impl Store {
             if has_dir { let _ = std::fs::rename(&doomed, &dir); }
             return Err(err);
         }
+        drop(conn);
         if has_dir {
             if let Err(err) = remove_path_any(&doomed) {
                 eprintln!("[antidebrowser] warning: failed to remove purged profile dir '{}': {err}", doomed.display());
@@ -861,30 +867,35 @@ impl Store {
             } else {
                 continue;
             };
-            if profile_id.is_empty() || validate_profile_id(profile_id).is_err() {
+            if profile_id.is_empty()
+                || !matches!(validate_profile_id(profile_id), Ok(()) | Err(ProfileIdError::ReservedId(_)))
+            {
                 continue;
             }
-            let exists_in_db = match conn
-                .query_row("SELECT 1 FROM profiles WHERE LOWER(id) = LOWER(?1)", params![profile_id], |_| Ok(()))
+            let canonical_id: Option<String> = match conn
+                .query_row(
+                    "SELECT id FROM profiles WHERE LOWER(id) = LOWER(?1) ORDER BY rowid ASC LIMIT 1",
+                    params![profile_id],
+                    |r| r.get(0),
+                )
                 .optional()
             {
-                Ok(Some(())) => true,
-                Ok(None) => false,
+                Ok(id) => id,
                 Err(err) => {
                     tracing::warn!(profile_id, error = %err, "skipping .deleting dir recovery due to DB error");
                     continue;
                 }
             };
-            if exists_in_db {
-                if let Ok(orig_dir) = resolve_profile_dir(profiles_root, profile_id) {
+            if let Some(db_id) = canonical_id {
+                if let Ok(orig_dir) = resolve_existing_profile_dir(profiles_root, &db_id) {
                     if std::fs::symlink_metadata(&orig_dir).is_err() {
                         if let Err(err) = std::fs::rename(entry.path(), &orig_dir) {
                             tracing::warn!(src = %entry.path().display(), dst = %orig_dir.display(), error = %err, "failed to restore interrupted purge dir");
                         } else {
-                            tracing::warn!(profile_id, dst = %orig_dir.display(), "restored profile directory after interrupted purge");
+                            tracing::warn!(profile_id = %db_id, dst = %orig_dir.display(), "restored profile directory after interrupted purge");
                         }
                     } else {
-                        tracing::warn!(path = %entry.path().display(), profile_id, "leaving .deleting dir intact because active profile directory also exists");
+                        tracing::warn!(path = %entry.path().display(), profile_id = %db_id, "leaving .deleting dir intact because active profile directory also exists");
                     }
                 }
             } else if let Err(err) = remove_path_any(&entry.path()) {
@@ -1141,6 +1152,19 @@ fn clear_default_agent_profile_if_matches(conn: &Connection, profile_id: &str) -
     sync_app_settings_if_present(conn, |s| {
         if s.default_agent_profile_id.as_deref() == Some(profile_id) { s.default_agent_profile_id = None; true } else { false }
     })?;
+    Ok(())
+}
+
+fn ensure_extensions_exist(conn: &Connection, ext_ids: &[String]) -> Result<(), StoreError> {
+    for ext_id in ext_ids {
+        let exists = conn
+            .query_row("SELECT 1 FROM extensions WHERE id = ?1", params![ext_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StoreError::InvalidInput(format!("extension '{ext_id}' does not exist")));
+        }
+    }
     Ok(())
 }
 
@@ -1860,5 +1884,83 @@ mod tests {
         let after_clear = store.patch_settings("/tmp", &clear_patch).unwrap();
         assert_eq!(after_clear.default_agent_profile_id, None);
         assert_eq!(after_clear.theme, ThemePreference::Dark);
+    }
+
+    #[test]
+    fn audit4_extension_validation_legacy_default_purge_and_canonical_deleting_recovery() {
+        let tmp = TempDirGuard::new("audit4-store");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("antidebrowser.sqlite");
+        let root = data_dir.join("profiles");
+        let store = Store::open(&db_path).unwrap();
+
+        // 1. update_profile validates that all extension IDs exist in extensions table
+        let p = mk_profile(&store, "ExtValidation");
+        let err = store.update_profile(
+            &p.id,
+            ProfileUpdateInput { extensions: Some(vec!["ext_missing_1".into()]), ..Default::default() },
+        );
+        assert!(
+            matches!(err, Err(StoreError::InvalidInput(_))),
+            "expected InvalidInput for non-existent extension ID, got {err:?}"
+        );
+        store
+            .upsert_extension(&ExtensionRecord {
+                id: "ext_real_1".into(),
+                name: "Real".into(),
+                extension_id: "b".repeat(32),
+                load_dir: "/tmp/ext_real_1".into(),
+                source: "local".into(),
+                created_at: 100,
+            })
+            .unwrap();
+        let updated = store
+            .update_profile(
+                &p.id,
+                ProfileUpdateInput { extensions: Some(vec!["ext_real_1".into()]), ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(updated.extensions, vec!["ext_real_1"]);
+        // Clearing extensions to empty list succeeds
+        let cleared = store
+            .update_profile(&p.id, ProfileUpdateInput { extensions: Some(vec![]), ..Default::default() })
+            .unwrap();
+        assert!(cleared.extensions.is_empty());
+
+        // 2. Legacy profile with ID "default" in DB can be purged cleanly (both DB row and disk dir)
+        store.insert_raw_profile_for_collision_test("default");
+        let legacy_dir = root.join("default");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("marker.txt"), b"legacy").unwrap();
+        store.trash_profile("default").unwrap();
+        store.purge_trashed_profile("default", &root, false).unwrap();
+        assert!(store.get_profile("default").unwrap().is_none());
+        assert!(!legacy_dir.exists());
+
+        // 3. Crash recovery of .deleting-* restores under canonical DB id casing
+        let p_mixed = store
+            .create_profile(
+                ProfileCreateInput { id: Some("MixedCase_01".into()), name: "Mixed".into(), ..Default::default() },
+                136,
+                8,
+            )
+            .unwrap();
+        let doomed_lower = root.join("mixedcase_01.deleting-crash42");
+        std::fs::create_dir_all(&doomed_lower).unwrap();
+        std::fs::write(doomed_lower.join("state.bin"), b"keep").unwrap();
+        drop(store);
+        let _reopened = Store::open(&db_path).unwrap();
+        assert!(!doomed_lower.exists(), "doomed dir should have been moved back");
+        let actual_names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            actual_names.contains(&p_mixed.id),
+            "expected restored dir with canonical DB id '{}', got {:?}",
+            p_mixed.id,
+            actual_names
+        );
     }
 }

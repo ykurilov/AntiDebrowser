@@ -107,7 +107,7 @@ fn parse_origin_pattern(raw: &str) -> Result<ParsedOriginPattern, String> {
 
     let authority = candidate_url
         .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
         .unwrap_or("");
     if authority.is_empty() || authority.contains('*') || authority.contains('@') {
         return Err("origin_pattern contains unsupported wildcard or userinfo syntax".to_owned());
@@ -157,9 +157,21 @@ fn parse_origin_pattern(raw: &str) -> Result<ParsedOriginPattern, String> {
         }
     }
 
-    let explicit_port = parsed.port();
+    let explicit_port = parsed.port().or_else(|| extract_explicit_authority_port(authority));
     let required_scheme = has_explicit_scheme.then(|| parsed.scheme().to_owned());
     Ok(ParsedOriginPattern { host, is_ip, required_scheme, required_port: explicit_port })
+}
+
+fn extract_explicit_authority_port(authority: &str) -> Option<u16> {
+    let port_part = if let Some(end) = authority.find(']') {
+        authority[end + 1..].strip_prefix(':')?
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_part.parse::<u16>().ok()
 }
 
 fn strip_brackets(host: &str) -> &str {
@@ -290,5 +302,23 @@ mod tests {
         for allowed in ["my-app.trycloudflare.com", "shop.myshopify.com", "project.com.ru", "demo.deno.dev"] {
             assert!(validate_origin_pattern(allowed).is_ok(), "expected ok for {allowed}");
         }
+    }
+
+    #[test]
+    fn audit4_explicit_standard_ports_pin_port_matching() {
+        assert_eq!(parse_origin_pattern_spec("http://localhost:80").unwrap().required_port, Some(80));
+        assert_eq!(parse_origin_pattern_spec("https://suno.com:443").unwrap().required_port, Some(443));
+        assert_eq!(parse_origin_pattern_spec("suno.com:443").unwrap().required_port, Some(443));
+        assert_eq!(parse_origin_pattern_spec("http://[::1]:80/login").unwrap().required_port, Some(80));
+        assert_eq!(parse_origin_pattern_spec("http://localhost").unwrap().required_port, None);
+        assert_eq!(parse_origin_pattern_spec("https://suno.com").unwrap().required_port, None);
+
+        assert!(!origin_matches_pattern("http://localhost:3000", "http://localhost:80"));
+        assert!(origin_matches_pattern("http://localhost/", "http://localhost:80"));
+        assert!(origin_matches_pattern("http://localhost:80/login", "http://localhost:80"));
+        assert!(!origin_matches_pattern("https://suno.com:8443/login", "https://suno.com:443"));
+        assert!(origin_matches_pattern("https://suno.com/login", "https://suno.com:443"));
+        assert!(!origin_matches_pattern("http://[::1]:3000/login", "http://[::1]:80"));
+        assert!(origin_matches_pattern("http://[::1]/login", "http://[::1]:80"));
     }
 }

@@ -153,12 +153,16 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
         dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
         for dir in dirs {
             if let Some(bin) = find_chromium_binary_in_dir(&dir) {
+                let Some(ver) = probe_verified_chromium_version(&bin) else {
+                    tracing::warn!(bin = %bin.display(), "skipping managed runtime that failed version probe");
+                    continue;
+                };
                 let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("managed");
                 let kind = detect_managed_runtime_kind(folder, &bin);
                 let label = (kind == RuntimeKind::PatchedChromium).then(|| {
-                    patched_display_name(folder.strip_prefix("patched-chromium-").unwrap_or(folder), probe_binary_version(&bin).as_deref())
+                    patched_display_name(folder.strip_prefix("patched-chromium-").unwrap_or(folder), Some(&ver))
                 });
-                push_candidate(&mut out, &mut seen, &bin, format!("managed-{folder}"), label, kind, true);
+                push_candidate_with_version(&mut out, &mut seen, &bin, format!("managed-{folder}"), label, kind, true, ver);
             }
         }
     }
@@ -292,8 +296,7 @@ async fn install_runtime_archive(
             emit("ready", sz, spec.expected_archive_size);
             return Ok(make_runtime_info(runtime_id, display_name(&probed), probed, spec.kind, &bin, Some(sha), true));
         }
-        tracing::warn!(dir = %final_dir.display(), "existing managed runtime failed verification; removing and reinstalling");
-        let _ = fs::remove_dir_all(&final_dir);
+        tracing::warn!(dir = %final_dir.display(), "existing managed runtime failed verification; downloading replacement into staging before swap");
     }
 
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().map_err(|e| RuntimeError::Http(e.to_string()))?;
@@ -362,6 +365,7 @@ async fn install_runtime_archive(
     let unpack = {
         let (zp, sd, max_unpacked) = (part_path.clone(), stage_dir.clone(), spec.max_unpacked_bytes);
         tokio::task::spawn_blocking(move || -> Result<(), RuntimeError> {
+            check_zip_unpacked_size_within_limit(&zp, max_unpacked)?;
             unpack_runtime_zip(&zp, &sd)?;
             check_dir_size_within_limit(&sd, max_unpacked)?;
             Ok(())
@@ -711,11 +715,27 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
 fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration, require_success: bool) -> Option<String> {
     let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.by_ref().take(MAX_PROBE_OUTPUT_BYTES as u64).read_to_end(&mut buf);
-        let _ = io::copy(&mut stdout, &mut io::sink());
-        buf
+    let shared_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader_buf = shared_buf.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let mut captured = 0usize;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured < MAX_PROBE_OUTPUT_BYTES {
+                        let take = n.min(MAX_PROBE_OUTPUT_BYTES - captured);
+                        if let Ok(mut buf) = reader_buf.lock() {
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                        captured += take;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.try_send(());
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -733,8 +753,27 @@ fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration, requir
     if require_success && !st.success() {
         return None;
     }
-    let bytes = reader.join().ok()?;
+    let _ = done_rx.recv_timeout(Duration::from_millis(200));
+    let bytes = shared_buf.lock().ok()?.clone();
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn check_zip_unpacked_size_within_limit(zip_path: &Path, limit: u64) -> Result<u64, RuntimeError> {
+    let mut archive = zip::ZipArchive::new(File::open(zip_path)?)
+        .map_err(|e| RuntimeError::UnpackFailed(format!("invalid runtime zip archive: {e}")))?;
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| RuntimeError::UnpackFailed(format!("failed to read zip entry metadata: {e}")))?;
+        total = total.saturating_add(entry.size());
+        if total > limit {
+            return Err(RuntimeError::UnpackFailed(format!(
+                "runtime zip declared unpacked size exceeds maximum allowed limit ({limit} bytes)"
+            )));
+        }
+    }
+    Ok(total)
 }
 
 fn check_dir_size_within_limit(root: &Path, limit: u64) -> Result<u64, RuntimeError> {
@@ -1090,6 +1129,152 @@ mod tests {
             srv_big.abort();
             assert!(matches!(err_unpacked, Err(RuntimeError::UnpackFailed(_))), "expected UnpackFailed for oversized unpacked dir, got {err_unpacked:?}");
             assert!(!data_dir.join("runtimes/cft-136.0.0.10").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn audit4_preserves_existing_runtime_excludes_broken_bounded_reader_and_pre_unpack_zip_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDirGuard::new("audit4-rt");
+
+        // 1. Existing managed runtime is preserved when replacement download fails (no early remove_dir_all)
+        let data_dir = tmp.path().join("app_data");
+        let existing_dir = data_dir.join("runtimes").join(PATCHED_CHROMIUM_DIR_NAME);
+        let existing_bin = existing_dir.join(PATCHED_CHROMIUM_EXECUTABLE_REL);
+        write_fake_bin(&existing_bin, "Chromium 155.0.8059.85");
+        let wrong_sha = "f".repeat(64);
+        let dl_err = install_runtime_archive(
+            &data_dir,
+            RuntimeInstallSpec {
+                url: "http://127.0.0.1:1/unreachable.zip",
+                dir_name: PATCHED_CHROMIUM_DIR_NAME,
+                version: PATCHED_CHROMIUM_VERSION,
+                kind: RuntimeKind::PatchedChromium,
+                expected_archive_sha: None,
+                expected_archive_size: None,
+                archive_root: Some(PATCHED_CHROMIUM_ARCHIVE_ROOT),
+                executable_rel: Some(PATCHED_CHROMIUM_EXECUTABLE_REL),
+                expected_exec_sha: Some(&wrong_sha),
+                throttle_progress: false,
+                chunk_idle_timeout: Duration::from_millis(400),
+                max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
+                max_unpacked_bytes: MAX_UNPACKED_RUNTIME_BYTES,
+            },
+            |_| {},
+        )
+        .await;
+        assert!(dl_err.is_err(), "expected download error");
+        assert!(
+            existing_bin.is_file(),
+            "existing managed runtime must NOT be deleted when replacement download fails"
+        );
+
+        // 2. Broken managed Patched Chromium is excluded so working CfT wins priority
+        let prio_dir = tmp.path().join("prio_data");
+        let broken_patched = prio_dir
+            .join("runtimes/patched-chromium-155.0.8059.85")
+            .join(KNOWN_APP_RELS[1]);
+        fs::create_dir_all(broken_patched.parent().unwrap()).unwrap();
+        fs::write(&broken_patched, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&broken_patched, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let good_cft = prio_dir
+            .join("runtimes/cft-136.0.0.5/chrome-mac-arm64")
+            .join(KNOWN_APP_RELS[0]);
+        write_fake_bin(&good_cft, "Google Chrome for Testing 136.0.0.5");
+        let discovered = discover_runtimes(&prio_dir, None);
+        assert!(
+            !discovered.iter().any(|r| r.id == "managed-patched-chromium-155.0.8059.85"),
+            "broken managed runtime must not be returned as installed: {discovered:?}"
+        );
+        let active = resolve_active_runtime(&prio_dir, &AppSettings::default()).unwrap();
+        assert_eq!(active.id, "managed-cft-136.0.0.5");
+
+        // 3. run_command_with_timeout must NOT hang when parent exits 0 but grandchild keeps stdout open
+        let gc_sh = tmp.path().join("grandchild-stdout.sh");
+        fs::write(&gc_sh, "#!/bin/sh\necho 'Chromium 141.0.0.1'\nsleep 5 &\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gc_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let t0 = Instant::now();
+        let out = run_command_with_timeout(&gc_sh, &[], Duration::from_secs(3), true);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "run_command_with_timeout hung on grandchild holding stdout: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            out.as_deref().is_some_and(|s| s.contains("Chromium 141.0.0.1")),
+            "expected captured version before grandchild timeout, got {out:?}"
+        );
+
+        // 4. Zip bomb / oversized declared uncompressed size rejected BEFORE unpacking
+        let bomb_zip = tmp.path().join("bomb.zip");
+        {
+            let file = File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("payload.bin", opts).unwrap();
+            // 512 KiB of zeros compresses to < 1 KiB
+            zw.write_all(&vec![0u8; 512 * 1024]).unwrap();
+            zw.finish().unwrap();
+        }
+        let bomb_bytes = fs::read(&bomb_zip).unwrap();
+        assert!(bomb_bytes.len() < 4096, "fixture zip should be small compressed");
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bomb_bytes.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = s.write_all(&bomb_bytes).await;
+            }
+        });
+        let bomb_err = install_runtime_archive(
+            &data_dir,
+            RuntimeInstallSpec {
+                url: &format!("http://{addr}/bomb.zip"),
+                dir_name: "cft-136.0.0.99",
+                version: "136.0.0.99",
+                kind: RuntimeKind::ChromeForTesting,
+                expected_archive_sha: None,
+                expected_archive_size: None,
+                archive_root: None,
+                executable_rel: None,
+                expected_exec_sha: None,
+                throttle_progress: false,
+                chunk_idle_timeout: Duration::from_secs(3),
+                max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
+                max_unpacked_bytes: 16 * 1024,
+            },
+            |_| {},
+        )
+        .await;
+        srv.abort();
+        match bomb_err {
+            Err(RuntimeError::UnpackFailed(msg)) => {
+                assert!(
+                    msg.contains("declared"),
+                    "expected pre-unpack declared size rejection, got: {msg}"
+                );
+            }
+            other => panic!("expected UnpackFailed for oversized zip, got {other:?}"),
         }
     }
 }
