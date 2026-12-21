@@ -10,6 +10,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import type * as T from "./types";
+import { proxiesEqual } from "./utils/proxy";
 
 const DEFAULT_SETTINGS: T.AppSettings = {
   theme: "system", active_runtime_id: null, custom_chromium_path: null,
@@ -58,9 +59,11 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
   const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
+  const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
   const [toasts, setToasts] = useState<T.ToastMessage[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const downloadClearTimerRef = useRef<number | null>(null);
   const profilesRef = useRef<T.Profile[]>([]);
   profilesRef.current = profiles;
   const runtimeClockRef = useRef(0);
@@ -85,8 +88,14 @@ export function App() {
 
   const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
-  const runAction = useCallback(async (errTitle: string, fn: () => Promise<void>) => {
-    try { await fn(); } catch (err) { notify("error", errTitle, formatError(err)); }
+  const runAction = useCallback(async (errTitle: string, fn: () => Promise<void>): Promise<boolean> => {
+    try {
+      await fn();
+      return true;
+    } catch (err) {
+      notify("error", errTitle, formatError(err));
+      return false;
+    }
   }, [notify]);
 
   useEffect(() => {
@@ -119,13 +128,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const bootEpoch = ++syncEpochRef.current;
     const requestedAt = ++runtimeClockRef.current;
     void api.getBootstrap()
       .then((d) => {
+        bootstrappedRef.current = true;
+        if (syncEpochRef.current !== bootEpoch) return;
         setProfiles(d.profiles); setGroups(d.groups); setExtensions(d.extensions);
         setRuntimes(d.runtimes); setSettings(d.settings);
         applyRuntimeSnapshot(d.runtime_views, requestedAt);
-        bootstrappedRef.current = true;
       })
       .catch((err) => notify("error", "Ошибка загрузки данных", formatError(err)))
       .finally(() => setLoading(false));
@@ -138,8 +149,8 @@ export function App() {
     const requestedAt = ++runtimeClockRef.current;
     try {
       const [p, g, v, s] = await Promise.all([api.listProfiles({ include_trashed: true }), api.listGroups(), api.getRuntimeViews(), api.getSettings()]);
-      applyRuntimeSnapshot(v, requestedAt);
       if (syncEpochRef.current !== syncEpoch) return;
+      applyRuntimeSnapshot(v, requestedAt);
       setProfiles(p);
       setGroups(g);
       if (pendingSettingsSavesRef.current === 0) setSettings(s);
@@ -153,14 +164,31 @@ export function App() {
 
     register(api.onProfileStatus((v) => { touchRuntime(v.profile_id); setRuntimeById((p) => ({ ...p, [v.profile_id]: v })); }));
     register(api.onRuntimeDownloadProgress((p) => {
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
       setDownloadProgress(p);
-      if (p.stage === "ready" || p.stage === "Готово") window.setTimeout(() => setDownloadProgress(null), 1600);
+      if (p.stage === "ready" || p.stage === "Готово") {
+        downloadClearTimerRef.current = window.setTimeout(() => {
+          downloadClearTimerRef.current = null;
+          setDownloadProgress(null);
+        }, 1600);
+      }
     }));
     register(api.onProfilesChanged(() => void syncFromBackend()));
 
     const onFocus = () => { if (Date.now() - lastSyncRef.current >= FOCUS_SYNC_THROTTLE_MS) void syncFromBackend(); };
     window.addEventListener("focus", onFocus);
-    return () => { disposed = true; window.removeEventListener("focus", onFocus); unlisteners.forEach((fn) => fn()); };
+    return () => {
+      disposed = true;
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
+      window.removeEventListener("focus", onFocus);
+      unlisteners.forEach((fn) => fn());
+    };
   }, [touchRuntime, syncFromBackend]);
 
   useEffect(() => {
@@ -170,17 +198,16 @@ export function App() {
         if (anyModalOpen) return;
         e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
-        if (anyModalOpen) return;
+        if (anyModalOpen || loading || !bootstrappedRef.current) return;
         e.preventDefault(); setEditingProfileId(null); setCreateOpen(true);
       } else if (e.key === "Escape") {
-        if (createOpen || editingProfileId) return;
-        if (cloneTarget) setCloneTarget(null);
-        else if (settingsOpen) setSettingsOpen(false);
+        if (createOpen || editingProfileId || cloneTarget) return;
+        if (settingsOpen) setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createOpen, editingProfileId, cloneTarget, settingsOpen]);
+  }, [createOpen, editingProfileId, cloneTarget, settingsOpen, loading]);
 
   const activeProfiles = useMemo(() => profiles.filter((p) => p.trashed_at === 0), [profiles]);
   const trashedProfiles = useMemo(() => profiles.filter((p) => p.trashed_at > 0), [profiles]);
@@ -240,29 +267,18 @@ export function App() {
     : activeSection === "trash" ? "cookies сохранены до очистки"
     : undefined;
 
-  const handleSaveSettings = useCallback(async (
-    patch: Partial<T.AppSettings> | ((latest: T.AppSettings) => T.AppSettings),
-  ): Promise<boolean> => {
-    const applyPatch = (base: T.AppSettings): T.AppSettings =>
-      typeof patch === "function" ? patch(base) : { ...base, ...patch };
+  const handleSaveSettings = useCallback(async (patch: Partial<T.AppSettings>): Promise<boolean> => {
     bumpSyncEpoch();
     pendingSettingsSavesRef.current += 1;
-    setSettings((cur) => applyPatch(cur));
+    setSettings((cur) => ({ ...cur, ...patch }));
     const task = settingsQueueRef.current.then(async () => {
-      let latest: T.AppSettings | null = null;
       try {
-        let saved: T.AppSettings;
-        if (typeof patch === "function") {
-          latest = await api.getSettings();
-          saved = await api.saveSettings(patch(latest));
-        } else {
-          saved = await api.patchSettings(patch);
-        }
+        const saved = await api.patchSettings(patch);
         bumpSyncEpoch();
         setSettings(saved);
         return true;
       } catch (err) {
-        const fresh = await api.getSettings().catch(() => latest);
+        const fresh = await api.getSettings().catch(() => null);
         if (fresh) {
           bumpSyncEpoch();
           setSettings(fresh);
@@ -280,6 +296,56 @@ export function App() {
       pendingSettingsSavesRef.current -= 1;
     }
   }, [bumpSyncEpoch, notify]);
+
+  const handleSetCustomChromiumPath = useCallback(async (path: string | null): Promise<T.RuntimeInfo | null> => {
+    bumpSyncEpoch();
+    pendingSettingsSavesRef.current += 1;
+    const task = settingsQueueRef.current.then(async () => {
+      const info = await api.setCustomChromiumPath(path);
+      const [freshSettings, freshRuntimes] = await Promise.all([api.getSettings(), api.listRuntimes()]);
+      bumpSyncEpoch();
+      setSettings(freshSettings);
+      setRuntimes(freshRuntimes);
+      return info;
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    try {
+      return await task;
+    } finally {
+      pendingSettingsSavesRef.current -= 1;
+    }
+  }, [bumpSyncEpoch]);
+
+  const handleDownloadRuntime = useCallback(async (kind: "patched" | "cft") => {
+    if (downloadClearTimerRef.current !== null) {
+      window.clearTimeout(downloadClearTimerRef.current);
+      downloadClearTimerRef.current = null;
+    }
+    setDownloadingKind(kind);
+    try {
+      const installed = kind === "patched" ? await api.downloadPatchedChromiumRuntime() : await api.downloadCftRuntime();
+      setRuntimes(await api.listRuntimes());
+      await handleSaveSettings({ active_runtime_id: installed.id });
+      notify(
+        "success",
+        kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен",
+        `${installed.name} (${installed.version})`,
+      );
+    } catch (err) {
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
+      setDownloadProgress(null);
+      notify(
+        "error",
+        kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium",
+        formatError(err),
+      );
+    } finally {
+      setDownloadingKind(null);
+    }
+  }, [handleSaveSettings, notify]);
 
   const handleSetDefaultAgentProfile = useCallback(async (id: string | null) => {
     bumpSyncEpoch();
@@ -400,25 +466,26 @@ export function App() {
     }
   }, [bumpSyncEpoch]);
 
-  const handleToggleProfileExtension = useCallback(async (profile: T.Profile, extensionId: string, enabled: boolean) => {
-    await runAction("Ошибка сохранения профиля", async () => {
+  const handleToggleProfileExtension = useCallback(async (profile: T.Profile, extensionId: string, enabled: boolean): Promise<boolean> => {
+    return runAction("Ошибка сохранения профиля", async () => {
       await enqueueProfileExtensionUpdate(profile.id, profile, extensionId, enabled);
     });
   }, [enqueueProfileExtensionUpdate, runAction]);
 
-  const handleBatchSetExtensionForProfiles = useCallback(async (extensionId: string, targets: T.Profile[], enabled: boolean) => {
-    let updatedCount = 0;
+  const handleBatchSetExtensionForProfiles = useCallback(async (extensionId: string, targets: T.Profile[], enabled: boolean): Promise<string[]> => {
+    const updatedIds: string[] = [];
     let failed = 0;
     for (const p of targets) {
       try {
         const u = await enqueueProfileExtensionUpdate(p.id, p, extensionId, enabled);
-        if (u) updatedCount += 1;
+        if (u) updatedIds.push(u.id);
       } catch {
         failed += 1;
       }
     }
-    if (failed > 0) notify("warning", "Часть профилей не обновлена", `Обновлено: ${updatedCount}, ошибок: ${failed}`);
-    else if (updatedCount > 0) notify("success", enabled ? "Расширение подключено ко всем профилям" : "Расширение отключено у всех профилей", `Обновлено профилей: ${updatedCount}`);
+    if (failed > 0) notify("warning", "Часть профилей не обновлена", `Обновлено: ${updatedIds.length}, ошибок: ${failed}`);
+    else if (updatedIds.length > 0) notify("success", enabled ? "Расширение подключено ко всем профилям" : "Расширение отключено у всех профилей", `Обновлено профилей: ${updatedIds.length}`);
+    return updatedIds;
   }, [enqueueProfileExtensionUpdate, notify]);
 
   const hasActiveFilters = Boolean(searchQuery.trim() || selectedGroup || selectedTag || activeSection !== "all");
@@ -430,31 +497,37 @@ export function App() {
         counts={counts} groups={groups} groupCounts={groupCounts} tags={tags}
         activeRuntime={activeRuntime} isPreviewMode={!isTauriRuntime()}
         onSelectSection={setActiveSection} onSelectGroup={setSelectedGroup} onSelectTag={setSelectedTag}
-        onCreateGroup={(name) => runAction("Не удалось создать папку", async () => {
-          bumpSyncEpoch();
-          const created = await api.createGroup(name);
-          bumpSyncEpoch();
-          setGroups((prev) => [...prev, created]);
-          notify("success", "Папка создана", created.name);
-        })}
-        onRenameGroup={(oldName, newName) => runAction("Не удалось переименовать папку", async () => {
-          bumpSyncEpoch();
-          await api.renameGroup(oldName, newName);
-          bumpSyncEpoch();
-          setGroups((prev) => prev.map((g) => (g.name === oldName ? { ...g, name: newName } : g)));
-          setProfiles((prev) => prev.map((p) => (p.group_name === oldName ? { ...p, group_name: newName } : p)));
-          if (selectedGroup === oldName) setSelectedGroup(newName);
-          notify("success", "Папка переименована", `${oldName} → ${newName}`);
-        })}
-        onDeleteGroup={(name) => runAction("Не удалось удалить папку", async () => {
-          bumpSyncEpoch();
-          await api.deleteGroup(name);
-          bumpSyncEpoch();
-          setGroups((prev) => prev.filter((g) => g.name !== name));
-          setProfiles((prev) => prev.map((p) => (p.group_name === name ? { ...p, group_name: "" } : p)));
-          if (selectedGroup === name) setSelectedGroup(null);
-          notify("info", "Папка удалена", "Профили перенесены в общий список");
-        })}
+        onCreateGroup={async (name) => {
+          await runAction("Не удалось создать папку", async () => {
+            bumpSyncEpoch();
+            const created = await api.createGroup(name);
+            bumpSyncEpoch();
+            setGroups((prev) => [...prev, created]);
+            notify("success", "Папка создана", created.name);
+          });
+        }}
+        onRenameGroup={async (oldName, newName) => {
+          await runAction("Не удалось переименовать папку", async () => {
+            bumpSyncEpoch();
+            await api.renameGroup(oldName, newName);
+            bumpSyncEpoch();
+            setGroups((prev) => prev.map((g) => (g.name === oldName ? { ...g, name: newName } : g)));
+            setProfiles((prev) => prev.map((p) => (p.group_name === oldName ? { ...p, group_name: newName } : p)));
+            if (selectedGroup === oldName) setSelectedGroup(newName);
+            notify("success", "Папка переименована", `${oldName} → ${newName}`);
+          });
+        }}
+        onDeleteGroup={async (name) => {
+          await runAction("Не удалось удалить папку", async () => {
+            bumpSyncEpoch();
+            await api.deleteGroup(name);
+            bumpSyncEpoch();
+            setGroups((prev) => prev.filter((g) => g.name !== name));
+            setProfiles((prev) => prev.map((p) => (p.group_name === name ? { ...p, group_name: "" } : p)));
+            if (selectedGroup === name) setSelectedGroup(null);
+            notify("info", "Папка удалена", "Профили перенесены в общий список");
+          });
+        }}
       />
 
       <main className="flex-1 min-w-0 h-full flex flex-col">
@@ -464,7 +537,8 @@ export function App() {
           searchQuery={searchQuery} searchPlaceholder={isExtensionsView ? "Поиск расширений…" : undefined}
           viewMode={viewMode} showViewSwitcher={!isExtensionsView} searchInputRef={searchInputRef}
           onSearchChange={setSearchQuery} onViewModeChange={setViewMode}
-          onNewProfile={() => { setEditingProfileId(null); setCreateOpen(true); }}
+          newProfileDisabled={loading}
+          onNewProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
           onOpenSettings={() => { setSettingsTab("general"); setSettingsOpen(true); }}
         />
 
@@ -529,7 +603,7 @@ export function App() {
               notify("info", "Профиль удалён навсегда", p.name);
             })}
             onResetFilters={() => { setSearchQuery(""); setSelectedGroup(null); setSelectedTag(null); setActiveSection("all"); }}
-            onCreateProfile={() => { setEditingProfileId(null); setCreateOpen(true); }}
+            onCreateProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
           />
         )}
       </main>
@@ -551,6 +625,20 @@ export function App() {
           onCreate={handleCreateProfile}
           onUpdate={handleEditProfileSave}
           onProfileReplaced={(u) => { bumpSyncEpoch(); setProfiles((prev) => prev.map((p) => (p.id === u.id ? u : p))); }}
+          onProxyCheckPersisted={(profileId, checkedProxy, res) => {
+            bumpSyncEpoch();
+            setProfiles((prev) =>
+              prev.map((p) =>
+                p.id === profileId && proxiesEqual(p.proxy, checkedProxy)
+                  ? {
+                      ...p,
+                      last_proxy_check: res,
+                      proxy_error: res.status === "failed" ? res.diagnostic_message : null,
+                    }
+                  : p,
+              ),
+            );
+          }}
           onOpenExtensionsWorkspace={() => {
             setCreateOpen(false); setEditingProfileId(null); setSelectedGroup(null);
             setSelectedTag(null); setSearchQuery(""); setActiveSection("extensions");
@@ -561,19 +649,25 @@ export function App() {
 
       {cloneTarget && (
         <CloneProfileModal
+          key={cloneTarget.id}
           profile={cloneTarget}
-          isRunning={runtimeById[cloneTarget.id]?.state === "running"}
-          onClose={() => setCloneTarget(null)}
+          isRunning={["running", "starting", "stopping"].includes(runtimeById[cloneTarget.id]?.state ?? "stopped")}
+          onClose={() => setCloneTarget((cur) => (cur?.id === cloneTarget.id ? null : cur))}
           onClone={handleCloneProfile}
         />
       )}
 
       {settingsOpen && (
         <SettingsModal
-          initialTab={settingsTab} settings={settings} runtimes={runtimes} downloadProgress={downloadProgress}
+          initialTab={settingsTab}
+          settings={settings}
+          runtimes={runtimes}
+          downloadProgress={downloadProgress}
+          downloadingKind={downloadingKind}
           onClose={() => setSettingsOpen(false)}
           onSaveSettings={handleSaveSettings}
-          onRefreshRuntimes={async () => setRuntimes(await api.listRuntimes())}
+          onDownloadRuntime={handleDownloadRuntime}
+          onSetCustomChromiumPath={handleSetCustomChromiumPath}
           onNotify={notify}
         />
       )}

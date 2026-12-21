@@ -386,6 +386,34 @@ export const mockApi = {
     settings.active_runtime_id = rt.id;
     return clone(rt);
   },
+  async setCustomChromiumPath(path: string | null): Promise<T.RuntimeInfo | null> {
+    const trimmed = path?.trim() ?? "";
+    if (!trimmed) {
+      settings.custom_chromium_path = null;
+      runtimes = runtimes.filter((r) => r.id !== "custom");
+      return null;
+    }
+    const rt: T.RuntimeInfo = {
+      id: "custom",
+      name: "Chromium 136",
+      version: "136.0.7103.92",
+      kind: "stock_chromium",
+      executable_path: trimmed,
+      sha256: null,
+      managed: false,
+      installed: true,
+      capabilities: {
+        supports_load_extension: true,
+        supports_native_fingerprint_flags: false,
+        supports_native_webrtc_ip: false,
+        supports_native_window_label: false,
+        supports_keep_alive: false,
+      },
+    };
+    settings.custom_chromium_path = rt.executable_path;
+    runtimes = [...runtimes.filter((r) => r.id !== "custom"), rt];
+    return clone(rt);
+  },
 
   getSettings: async () => clone(settings),
   saveSettings: async (next: T.AppSettings) => { settings = clone(next); return clone(settings); },

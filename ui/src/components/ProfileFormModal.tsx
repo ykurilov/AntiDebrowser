@@ -35,6 +35,7 @@ export interface ProfileFormModalProps {
     meta: { personaChanged: boolean; checkedProxyResult?: T.ProxyCheckResult | null },
   ) => Promise<void>;
   onProfileReplaced?: (profile: T.Profile) => void;
+  onProxyCheckPersisted?: (profileId: string, checkedProxy: T.ProxySpec, result: T.ProxyCheckResult) => void;
   onOpenExtensionsWorkspace?: () => void;
   onNotify?: (kind: T.ToastMessage["kind"], title: string, description?: string) => void;
 }
@@ -86,7 +87,7 @@ const screenStr = (raw: string | null | undefined, w: number, h: number) => (raw
 export function ProfileFormModal({
   editingProfile = null, runtime, activeRuntime = null, dataDir = "", groups, extensions,
   defaultGroupName = "", defaultWebRtcPolicy, defaultAgentProfileId = null, onSetDefaultAgentProfile,
-  onClose, onCreate, onUpdate, onProfileReplaced, onOpenExtensionsWorkspace, onNotify,
+  onClose, onCreate, onUpdate, onProfileReplaced, onProxyCheckPersisted, onOpenExtensionsWorkspace, onNotify,
 }: ProfileFormModalProps) {
   const isEdit = Boolean(editingProfile);
   const [activeTab, setActiveTab] = useState<T.ProfileModalTab>("general");
@@ -143,7 +144,8 @@ export function ProfileFormModal({
   const checkSeqRef = useRef(0);
   const parsedKeyRef = useRef<string | null>(editingProfile?.proxy ? proxyInputKey(initialProxyRaw.current, editingProfile.proxy.scheme) : null);
   const checkedKeyRef = useRef<string | null>(null);
-  const fpSeqRef = useRef(0);
+  const fpReqIdRef = useRef(0);
+  const initFpSnapRef = useRef<string | null>(editingProfile ? JSON.stringify(editingProfile.fingerprint) : null);
   const fingerprintRef = useRef(fingerprint);
   fingerprintRef.current = fingerprint;
   const mountedRef = useRef(true);
@@ -221,22 +223,25 @@ export function ProfileFormModal({
   }, [instanceKey, proxyRaw, defaultScheme]);
 
   const loadFingerprint = async (os: T.PlatformOs, tz?: string | null, loc?: string | null) => {
-    const seq = ++fpSeqRef.current;
+    const reqId = ++fpReqIdRef.current;
     setLoadingFp(true);
     try {
       const fp = await api.generateFingerprintPreview(os, tz, loc);
-      if (seq === fpSeqRef.current && mountedRef.current) {
+      if (reqId === fpReqIdRef.current && mountedRef.current) {
+        if (!isEdit && initFpSnapRef.current === null) {
+          initFpSnapRef.current = JSON.stringify(fp);
+        }
         setFingerprint(fp);
         setPlatformOs(fp.platform_os);
         setSubmitError((cur) => (cur?.includes("Отпечаток не соответствует") ? null : cur));
       }
     } catch (err) {
-      if (seq === fpSeqRef.current && mountedRef.current) {
+      if (reqId === fpReqIdRef.current && mountedRef.current) {
         if (fingerprintRef.current) setPlatformOs(fingerprintRef.current.platform_os);
         onNotify?.("error", "Не удалось сгенерировать отпечаток", formatError(err));
       }
     } finally {
-      if (seq === fpSeqRef.current && mountedRef.current) setLoadingFp(false);
+      if (reqId === fpReqIdRef.current && mountedRef.current) setLoadingFp(false);
     }
   };
 
@@ -323,11 +328,7 @@ export function ProfileFormModal({
       if (seq !== checkSeqRef.current || !mountedRef.current) return;
       checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
       if (isSaved && editingProfile && persisted) {
-        onProfileReplaced?.({
-          ...editingProfile,
-          last_proxy_check: res,
-          proxy_error: res.status === "failed" ? res.diagnostic_message : null,
-        });
+        onProxyCheckPersisted?.(editingProfile.id, spec, res);
       }
     } catch (err) {
       if (seq === checkSeqRef.current && mountedRef.current) setProxyParseErr(formatError(err));
@@ -338,7 +339,7 @@ export function ProfileFormModal({
 
   const handleApplyGeo = () => {
     const geo = proxyResult?.geo;
-    if (!geo || !fingerprint) return;
+    if (!geo || !fingerprint || loadingFp) return;
     const nextLocale = geo.locale || fingerprint.locale;
     const nextTz = geo.timezone || fingerprint.timezone;
     setFingerprint({
@@ -351,7 +352,7 @@ export function ProfileFormModal({
   };
 
   const handleCaptureFp = async () => {
-    if (!editingProfile) return;
+    if (!editingProfile || loadingFp || fpUnsaved) return;
     setCapturingFp(true);
     try {
       const res = await api.captureProfileFingerprint(editingProfile.id);
@@ -486,7 +487,7 @@ export function ProfileFormModal({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (submitting || loadingFp) return;
+    if (submitting || loadingFp || checkingProxy) return;
 
     const submitInstanceKey = instanceKeyRef.current;
     const isSameInstance = () => mountedRef.current && instanceKeyRef.current === submitInstanceKey;
@@ -653,6 +654,12 @@ export function ProfileFormModal({
     ...(webrtcPolicy === "disabled" ? [{ value: "disabled" as const, label: webrtcFullLabel("disabled"), hint: "Старое значение: Chromium применяет его так же, как «Только через прокси»." }] : []),
   ];
 
+  const fpUnsaved = Boolean(
+    isEdit &&
+    editBaselineRef.current &&
+    fingerprint &&
+    JSON.stringify(fingerprint) !== JSON.stringify(editBaselineRef.current.fingerprint),
+  );
   const fpSeedChanged = Boolean(isEdit && editingProfile && fingerprint && fingerprint.seed !== editingProfile.fingerprint.seed);
   const activeObserved = fpSeedChanged ? null : fpObserved;
   const activeVerdict = fpSeedChanged ? null : fpVerdict;
@@ -680,11 +687,16 @@ export function ProfileFormModal({
 
   const formSnapshot = JSON.stringify({
     name, groupName, platformOs, tags, tagInput, notes, selectedExts, proxyRaw, defaultScheme,
-    webrtcPolicy, keepOpen, blockAgentAccess, isDefaultAgent, closeCleanup, fingerprint: isEdit ? fingerprint : null,
+    webrtcPolicy, keepOpen, blockAgentAccess, isDefaultAgent, closeCleanup,
   });
   const initSnapRef = useRef<string | null>(null);
   if (initSnapRef.current === null) initSnapRef.current = formSnapshot;
-  const isDirty = !pendingDefaultRetry && (formSnapshot !== initSnapRef.current || hasUnsavedCredDraft || credForm.saving);
+  const fpDirty = Boolean(
+    initFpSnapRef.current !== null &&
+    fingerprint !== null &&
+    JSON.stringify(fingerprint) !== initFpSnapRef.current,
+  );
+  const isDirty = !pendingDefaultRetry && (formSnapshot !== initSnapRef.current || fpDirty || hasUnsavedCredDraft || credForm.saving);
 
   useEffect(() => {
     if (!isDirty && confirmOpenExtensions) setConfirmOpenExtensions(false);
@@ -821,7 +833,12 @@ export function ProfileFormModal({
           <button type="button" onClick={() => handleSafeClose(false)} disabled={isBusy} className="lg-btn lg-btn-md">
             {pendingDefaultRetry ? "Закрыть" : "Отмена"}
           </button>
-          <button type="submit" disabled={submitting || loadingFp || fpPlatformMismatch} className="lg-btn-primary lg-btn-md">
+          <button
+            type="submit"
+            disabled={submitting || loadingFp || checkingProxy || fpPlatformMismatch}
+            title={checkingProxy ? "Дождитесь завершения проверки прокси" : undefined}
+            className="lg-btn-primary lg-btn-md"
+          >
             {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isEdit ? <Check className="w-3.5 h-3.5 stroke-[2.4]" /> : <Plus className="w-3.5 h-3.5 stroke-[2.4]" />}
             {isEdit ? "Сохранить" : pendingDefaultRetry ? "Повторить назначение по умолчанию" : "Создать профиль"}
           </button>
@@ -1045,7 +1062,14 @@ export function ProfileFormModal({
             )}
           </div>
 
-          {proxyResult && <ModalProxyDiagnosticCard result={proxyResult} geoApplied={geoApplied} onApplyGeo={handleApplyGeo} />}
+          {proxyResult && (
+            <ModalProxyDiagnosticCard
+              result={proxyResult}
+              geoApplied={geoApplied}
+              disabledApplyGeo={fieldsLocked || loadingFp || !fingerprint}
+              onApplyGeo={handleApplyGeo}
+            />
+          )}
 
           <div className="space-y-2">
             <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]"><Shield className="w-3.5 h-3.5" />Политика WebRTC</div>
@@ -1078,12 +1102,28 @@ export function ProfileFormModal({
                 {loadingFp ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />}Новый отпечаток
               </button>
               {isEdit && editingProfile && (
-                <button type="button" disabled={!isRunning || capturingFp} title={isRunning ? "Снять реальный отпечаток через CDP" : "Запустите профиль для проверки в браузере"} onClick={() => void handleCaptureFp()} className="lg-btn-tinted flex-1">
+                <button
+                  type="button"
+                  disabled={!isRunning || capturingFp || loadingFp || fpUnsaved}
+                  title={
+                    fpUnsaved
+                      ? "Сохраните и перезапустите профиль"
+                      : isRunning
+                        ? "Снять реальный отпечаток через CDP"
+                        : "Запустите профиль для проверки в браузере"
+                  }
+                  onClick={() => void handleCaptureFp()}
+                  className="lg-btn-tinted flex-1"
+                >
                   {capturingFp ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Fingerprint className="w-3.5 h-3.5 shrink-0" />}Тест в браузере
                 </button>
               )}
             </div>
-            {isEdit && !isRunning && <p className="text-[11px] text-[var(--text-tertiary)]">Чтобы выполнить «Тест в браузере» через CDP, сначала запустите профиль.</p>}
+            {isEdit && fpUnsaved ? (
+              <p className="text-[11px] text-[var(--text-tertiary)]">Сохраните и перезапустите профиль, чтобы проверить новый отпечаток в браузере.</p>
+            ) : isEdit && !isRunning ? (
+              <p className="text-[11px] text-[var(--text-tertiary)]">Чтобы выполнить «Тест в браузере» через CDP, сначала запустите профиль.</p>
+            ) : null}
           </div>
 
           {(activeVerdict || activeObserved) && (
@@ -1153,7 +1193,13 @@ export function ProfileFormModal({
             <div className="lg-section-group p-3.5 space-y-2.5">
               <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Шум и MV3-защита</div>
               {FP_TOGGLES.map(({ key, label }) => (
-                <SwitchRow key={key} label={label} disabled={fieldsLocked} checked={fingerprint[key]} onChange={(v) => setFingerprint((p) => (p ? { ...p, [key]: v } : p))} />
+                <SwitchRow
+                  key={key}
+                  label={label}
+                  disabled={fieldsLocked || loadingFp}
+                  checked={fingerprint[key]}
+                  onChange={(v) => { if (!loadingFp) setFingerprint((p) => (p ? { ...p, [key]: v } : p)); }}
+                />
               ))}
             </div>
           )}
@@ -1188,7 +1234,15 @@ export function ProfileFormModal({
           {credForm.open && (
             <div
               className="lg-section-group p-3.5 space-y-3"
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); if (!credForm.saving) void handleSaveCredential(); } }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  const tag = (e.target as HTMLElement | null)?.tagName;
+                  if (tag !== "INPUT" && tag !== "TEXTAREA") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!credForm.saving) void handleSaveCredential();
+                }
+              }}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{credForm.editingId ? "Редактировать доступ" : "Новый доступ"}</span>
@@ -1421,7 +1475,11 @@ export function ProfileFormModal({
   );
 }
 
-function ModalProxyDiagnosticCard({ result, geoApplied, onApplyGeo }: { result: T.ProxyCheckResult; geoApplied: boolean; onApplyGeo: () => void }) {
+function ModalProxyDiagnosticCard({
+  result, geoApplied, disabledApplyGeo = false, onApplyGeo,
+}: {
+  result: T.ProxyCheckResult; geoApplied: boolean; disabledApplyGeo?: boolean; onApplyGeo: () => void;
+}) {
   if (result.status === "working") {
     return (
       <div className="lg-tone-success rounded-[12px] p-3.5 space-y-3">
@@ -1458,7 +1516,7 @@ function ModalProxyDiagnosticCard({ result, geoApplied, onApplyGeo }: { result: 
           </div>
         </div>
         {result.geo && (
-          <button type="button" onClick={onApplyGeo} className="lg-btn w-full">
+          <button type="button" disabled={disabledApplyGeo} onClick={onApplyGeo} className="lg-btn w-full">
             {geoApplied ? <Check className="w-3.5 h-3.5 stroke-[2.5] text-[var(--success-text)]" /> : <Globe className="w-3.5 h-3.5 text-[var(--success-text)]" />}
             {geoApplied ? "Пояс и язык применены к профилю" : "Применить пояс и язык к профилю"}
           </button>

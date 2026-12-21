@@ -14,6 +14,7 @@ interface ToolbarProps {
   onSearchChange: (q: string) => void;
   onViewModeChange: (mode: ViewMode) => void;
   onNewProfile: () => void;
+  newProfileDisabled?: boolean;
   onOpenSettings: () => void;
 }
 
@@ -34,6 +35,7 @@ export function Toolbar({
   onSearchChange,
   onViewModeChange,
   onNewProfile,
+  newProfileDisabled = false,
   onOpenSettings,
 }: ToolbarProps) {
   return (
@@ -118,6 +120,7 @@ export function Toolbar({
 
         <button
           type="button"
+          disabled={newProfileDisabled}
           onClick={onNewProfile}
           title="Новый профиль (⌘N)"
           className="lg-btn-primary lg-btn-md shrink-0"

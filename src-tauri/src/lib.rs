@@ -135,7 +135,8 @@ pub fn run() -> i32 {
             commands::check_locale_timezone_mismatch, commands::list_groups, commands::create_group,
             commands::rename_group, commands::delete_group, commands::list_extensions, commands::install_extension,
             commands::install_extension_from_webstore, commands::delete_extension, commands::list_runtimes,
-            commands::download_cft_runtime, commands::download_patched_chromium_runtime, commands::get_settings,
+            commands::download_cft_runtime, commands::download_patched_chromium_runtime,
+            commands::set_custom_chromium_path, commands::get_settings,
             commands::save_settings, commands::patch_settings, commands::get_mcp_status, commands::list_profile_credentials,
             commands::create_profile_credential, commands::update_profile_credential,
             commands::delete_profile_credential, commands::get_mcp_clients_status,
@@ -572,5 +573,139 @@ mod tests {
         commands::trash_profile_impl(&state, &profile.id).await.unwrap();
         commands::purge_profile_impl(&state, &profile.id).await.unwrap();
         assert!(state.store.get_profile(&profile.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reinstall_extension_rejects_when_referencing_profile_is_busy() {
+        let tmp = TempDataDir::new("ext-reinstall-guard");
+        let state = tmp.open_state();
+
+        let src_ext = tmp.0.join("reinstall_ext");
+        std::fs::create_dir_all(&src_ext).unwrap();
+        std::fs::write(
+            src_ext.join("manifest.json"),
+            br#"{"manifest_version": 3, "name": "Reinstall V1", "version": "1.0.0"}"#,
+        ).unwrap();
+        let rec_v1 = commands::install_extension_impl(&state, &src_ext.to_string_lossy()).await.unwrap();
+        assert_eq!(rec_v1.name, "Reinstall V1");
+
+        let profile = mk_profile(&state, ProfileCreateInput {
+            name: "Busy Reinstall Profile".into(),
+            extensions: vec![rec_v1.id.clone()],
+            ..Default::default()
+        });
+        state.store.upsert_launch(&LaunchRecord {
+            profile_id: profile.id.clone(), pid: 88891, debug_port: 9456, relay_port: None,
+            ws_url: "ws://127.0.0.1:9456/devtools/browser/test".into(), started_at: 1_700_000_000_000,
+            binary_path: "/usr/bin/true".into(), binary_sha256: "deadbeef".into(),
+            user_data_dir: state.profiles_root().join(&profile.id).to_string_lossy().into_owned(),
+            persona_digest: "abc".into(), persona_json: "{}".into(), headless: false,
+        }).unwrap();
+
+        // Modify source manifest to V2 and attempt reinstall while profile is busy
+        std::fs::write(
+            src_ext.join("manifest.json"),
+            br#"{"manifest_version": 3, "name": "Reinstall V2", "version": "2.0.0"}"#,
+        ).unwrap();
+        let err = commands::install_extension_impl(&state, &src_ext.to_string_lossy()).await.unwrap_err();
+        assert!(
+            err.into_string().contains("Сначала остановите профили с этим расширением перед его обновлением"),
+            "unexpected error message"
+        );
+
+        // Disk directory and store must still hold V1 untouched
+        let installed_manifest = std::fs::read_to_string(PathBuf::from(&rec_v1.load_dir).join("manifest.json")).unwrap();
+        assert!(installed_manifest.contains("Reinstall V1"));
+        assert_eq!(state.store.list_extensions().unwrap()[0].name, "Reinstall V1");
+
+        // Webstore reinstall for an existing extension ID must also be rejected while busy
+        let err_ws = commands::install_extension_from_webstore_impl(&state, &rec_v1.id, Some("http://127.0.0.1:1")).await.unwrap_err();
+        assert!(
+            err_ws.into_string().contains("Сначала остановите профили с этим расширением перед его обновлением"),
+            "unexpected webstore error message"
+        );
+
+        // Once profile stops, reinstall succeeds and updates to V2
+        state.store.delete_launch(&profile.id).unwrap();
+        let rec_v2 = commands::install_extension_impl(&state, &src_ext.to_string_lossy()).await.unwrap();
+        assert_eq!((rec_v2.id.as_str(), rec_v2.name.as_str()), (rec_v1.id.as_str(), "Reinstall V2"));
+        let updated_manifest = std::fs::read_to_string(PathBuf::from(&rec_v2.load_dir).join("manifest.json")).unwrap();
+        assert!(updated_manifest.contains("Reinstall V2"));
+    }
+
+    #[tokio::test]
+    async fn set_custom_chromium_path_symlink_validation_and_atomic_runtime_activation() {
+        let tmp = TempDataDir::new("custom-runtime-symlink");
+        let state = tmp.open_state();
+
+        // Seed a pacing domain rule that must survive runtime activation and custom path updates
+        state.store.patch_settings(&state.data_dir_str(), &AppSettingsPatch {
+            pacing: Some(PacingConfig {
+                default_mode: PacingMode::Normal,
+                domain_rules: vec![DomainPacingRule { domain: "instagram.com".into(), mode: PacingMode::Careful }],
+            }),
+            ..Default::default()
+        }).unwrap();
+
+        // Atomic runtime activation preserves pacing
+        let activated = commands::activate_runtime_id_impl(&state, "managed-patched-chromium-155").unwrap();
+        assert_eq!(activated.active_runtime_id.as_deref(), Some("managed-patched-chromium-155"));
+        assert_eq!(activated.pacing.domain_rules.len(), 1);
+        assert_eq!(activated.pacing.domain_rules[0].domain, "instagram.com");
+
+        // Create a valid fake Chromium binary and a symlink pointing to it
+        let real_bin = tmp.0.join("fake-chromium-real");
+        std::fs::write(&real_bin, b"#!/bin/sh\necho \"Chromium 155.0.8059.85\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&real_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&real_bin, perms).unwrap();
+        }
+        let symlink_bin = tmp.0.join("chromium-symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_bin, &symlink_bin).unwrap();
+
+        let info = commands::set_custom_chromium_path_impl(
+            &state,
+            Some(symlink_bin.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap()
+        .expect("expected validated RuntimeInfo");
+        let canon_real = std::fs::canonicalize(&real_bin).unwrap();
+        assert_eq!(info.id, "custom");
+        assert_eq!(PathBuf::from(&info.executable_path), canon_real);
+        let settings_after = state.store.get_settings(&state.data_dir_str()).unwrap();
+        assert_eq!(settings_after.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
+        assert_eq!(settings_after.pacing.domain_rules.len(), 1);
+        assert_eq!(settings_after.pacing.domain_rules[0].domain, "instagram.com");
+
+        // Invalid binary must be rejected without clobbering the previously valid custom_chromium_path
+        let bad_bin = tmp.0.join("not-a-browser");
+        std::fs::write(&bad_bin, b"#!/bin/sh\necho \"hello world\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bad_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bad_bin, perms).unwrap();
+        }
+        let err = commands::set_custom_chromium_path_impl(
+            &state,
+            Some(bad_bin.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.into_string().contains("Chromium"));
+        let settings_unchanged = state.store.get_settings(&state.data_dir_str()).unwrap();
+        assert_eq!(settings_unchanged.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
+
+        // Clearing custom path succeeds and preserves pacing
+        assert!(commands::set_custom_chromium_path_impl(&state, None).await.unwrap().is_none());
+        let settings_cleared = state.store.get_settings(&state.data_dir_str()).unwrap();
+        assert!(settings_cleared.custom_chromium_path.is_none());
+        assert_eq!(settings_cleared.pacing.domain_rules.len(), 1);
     }
 }
