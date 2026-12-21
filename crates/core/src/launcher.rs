@@ -803,18 +803,51 @@ impl Launcher {
         profile_id: &str,
         from_automation: bool,
     ) -> Result<CloseOutcome, LauncherError> {
+        self.stop_profile_if_started_at(profile_id, from_automation, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Atomically verifies `expected_started_at` (when provided) under the per-profile lock
+    /// before stopping the browser. Returns `(outcome, instance_changed)`.
+    pub async fn stop_profile_if_started_at(
+        &self,
+        profile_id: &str,
+        from_automation: bool,
+        expected_started_at: Option<i64>,
+    ) -> Result<(CloseOutcome, bool), LauncherError> {
         let lock = self.get_profile_lock(profile_id);
         let _guard = lock.lock().await;
 
         let profile_opt = self.store.get_profile(profile_id)?;
         let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
 
+        if let Some(expected) = expected_started_at {
+            let running_started_at = {
+                let map = self.running.read().await;
+                map.get(profile_id).map(|h| h.started_at)
+            };
+            if running_started_at != Some(expected) {
+                return Ok((
+                    CloseOutcome {
+                        closed: false,
+                        kept_open: false,
+                        keep_open,
+                    },
+                    true,
+                ));
+            }
+        }
+
         if from_automation && keep_open {
-            return Ok(CloseOutcome {
-                closed: false,
-                kept_open: true,
-                keep_open: true,
-            });
+            return Ok((
+                CloseOutcome {
+                    closed: false,
+                    kept_open: true,
+                    keep_open: true,
+                },
+                false,
+            ));
         }
 
         let handle_opt = {
@@ -839,11 +872,14 @@ impl Launcher {
                     None,
                 )
             } else {
-                return Ok(CloseOutcome {
-                    closed: false,
-                    kept_open: false,
-                    keep_open,
-                });
+                return Ok((
+                    CloseOutcome {
+                        closed: false,
+                        kept_open: false,
+                        keep_open,
+                    },
+                    false,
+                ));
             };
 
         self.broadcast_status(ProfileRuntimeView {
@@ -976,11 +1012,14 @@ impl Launcher {
             error: None,
         });
 
-        Ok(CloseOutcome {
-            closed: true,
-            kept_open: false,
-            keep_open,
-        })
+        Ok((
+            CloseOutcome {
+                closed: true,
+                kept_open: false,
+                keep_open,
+            },
+            false,
+        ))
     }
 
     /// Raises and focuses the browser window of a running profile (only for explicit user action).

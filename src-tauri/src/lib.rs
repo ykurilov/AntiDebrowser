@@ -185,6 +185,7 @@ pub fn run() -> i32 {
 
             // Subscribe BEFORE spawning startup reconciliation so recovered survivor events are never missed.
             let mut status_rx = app_state.launcher.subscribe_status();
+            let profiles_changed_rx = app_state.subscribe_profiles_changed();
             let cancel_bg = app_state.cancel_bg.clone();
             let startup_launcher = Arc::clone(&app_state.launcher);
             let startup_store = Arc::clone(&app_state.store);
@@ -192,6 +193,31 @@ pub fn run() -> i32 {
 
             // Register state before building the window so initial UI IPC calls always succeed.
             app.manage(app_state);
+
+            // Forward profile CRUD changes made via the local MCP control API to the UI.
+            if let Some(mut profiles_rx) = profiles_changed_rx {
+                let profiles_app = app.handle().clone();
+                let profiles_cancel = cancel_bg.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = profiles_cancel.cancelled() => break,
+                            recv = profiles_rx.recv() => {
+                                match recv {
+                                    Ok(()) => {
+                                        let _ = profiles_app.emit("profiles:changed", ());
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(skipped, "local_api profiles:changed receiver lagged");
+                                        let _ = profiles_app.emit("profiles:changed", ());
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                });
+            }
 
             // Forward real-time Chromium lifecycle updates to the UI over Tauri events.
             let status_app = app.handle().clone();

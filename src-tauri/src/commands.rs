@@ -70,6 +70,7 @@ impl From<StoreError> for CommandError {
                 format!("Нельзя удалить группу '{name}', пока в ней есть подгруппы")
             }
             StoreError::NotFound(what) => format!("Запись не найдена: {what}"),
+            StoreError::AlreadyExists(id) => format!("Профиль с ID '{id}' уже существует"),
             StoreError::InvalidInput(reason) => format!("Некорректные данные: {reason}"),
             StoreError::ProfileId(e) => format!("Некорректный ID профиля: {e}"),
             other => other.to_string(),
@@ -306,6 +307,8 @@ pub(crate) async fn trash_profile_impl(
     state: &AppState,
     profile_id: &str,
 ) -> Result<Profile, CommandError> {
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = lock.lock().await;
     if state.launcher.is_profile_busy(profile_id).await {
         return Err(CommandError::msg(
             "Сначала остановите профиль перед перемещением в корзину",
@@ -325,6 +328,8 @@ pub(crate) async fn purge_profile_impl(
     state: &AppState,
     profile_id: &str,
 ) -> Result<(), CommandError> {
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = lock.lock().await;
     state.launcher.wait_for_cache_clear(profile_id).await;
     let is_busy = state.launcher.is_profile_busy(profile_id).await;
     state
@@ -339,6 +344,12 @@ pub(crate) async fn clone_profile_impl(
     new_name: Option<String>,
     mode: CloneMode,
 ) -> Result<Profile, CommandError> {
+    let _guard = if mode == CloneMode::WithSessionData {
+        let lock = state.launcher.get_profile_lock(profile_id);
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
     let is_running = if mode == CloneMode::WithSessionData {
         state.launcher.wait_for_cache_clear(profile_id).await;
         state.launcher.is_profile_busy(profile_id).await

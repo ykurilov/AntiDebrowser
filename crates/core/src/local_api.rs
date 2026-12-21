@@ -1061,6 +1061,9 @@ async fn handle_update_profile(id: &str, body: &[u8], state: &LocalApiState) -> 
 }
 
 async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse {
+    let lock = state.launcher.get_profile_lock(id);
+    let _guard = lock.lock().await;
+
     match state.store.get_profile(id) {
         Ok(Some(_)) => {}
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
@@ -1163,38 +1166,25 @@ async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> H
         }
     };
 
-    let profile = match state.store.get_profile(id) {
+    let _profile = match state.store.get_profile(id) {
         Ok(Some(p)) => p,
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
         Err(err) => return map_store_error(err),
     };
 
-    if let Some(expected) = req.expected_started_at {
-        let running_started_at = state.launcher.runtime_view(id).await.and_then(|v| v.started_at);
-        if running_started_at != Some(expected) {
-            // The caller's instance is gone; whatever runs now was opened by someone else.
-            return HttpResponse::json(
-                200,
-                &json!({
-                    "profile_id": id,
-                    "closed": false,
-                    "kept_open": false,
-                    "keep_open": profile.keep_open,
-                    "instance_changed": true,
-                }),
-            );
-        }
-    }
-
-    match state.launcher.stop_profile(id, true).await {
-        Ok(outcome) => HttpResponse::json(
+    match state
+        .launcher
+        .stop_profile_if_started_at(id, true, req.expected_started_at)
+        .await
+    {
+        Ok((outcome, instance_changed)) => HttpResponse::json(
             200,
             &json!({
                 "profile_id": id,
                 "closed": outcome.closed,
                 "kept_open": outcome.kept_open,
                 "keep_open": outcome.keep_open,
-                "instance_changed": false,
+                "instance_changed": instance_changed,
             }),
         ),
         Err(err) => map_launcher_error(err),
@@ -1249,6 +1239,9 @@ async fn handle_profile_status(id: &str, state: &LocalApiState) -> HttpResponse 
 fn map_store_error(err: StoreError) -> HttpResponse {
     match err {
         StoreError::NotFound(msg) => HttpResponse::error(404, "not_found", msg),
+        StoreError::AlreadyExists(id) => {
+            HttpResponse::error(409, "already_exists", format!("profile '{id}' already exists"))
+        }
         StoreError::ProfileTrashed(msg) => HttpResponse::error(409, "profile_trashed", msg),
         StoreError::ProfileBusy(msg) => HttpResponse::error(409, "profile_busy", msg),
         StoreError::InvalidInput(msg) => HttpResponse::error(400, "invalid_input", msg),
@@ -1731,6 +1724,35 @@ mod tests {
             .expect("plain close json");
         assert_eq!(plain["closed"], false);
         assert_eq!(plain["instance_changed"], false);
+
+        api.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_api_create_duplicate_id_returns_409_already_exists() {
+        let (dir, _store, api, client, auth) = start_test_api("dup-id").await;
+        let base = format!("http://127.0.0.1:{}", api.port());
+
+        let first = client
+            .post(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .json(&json!({ "id": "dup_profile_1", "name": "First" }))
+            .send()
+            .await
+            .expect("first create");
+        assert_eq!(first.status(), 201);
+
+        let second = client
+            .post(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .json(&json!({ "id": "dup_profile_1", "name": "Second" }))
+            .send()
+            .await
+            .expect("second create");
+        assert_eq!(second.status(), 409);
+        let body: Value = second.json().await.expect("conflict json");
+        assert_eq!(body["code"], "already_exists");
 
         api.shutdown().await;
         let _ = fs::remove_dir_all(&dir);

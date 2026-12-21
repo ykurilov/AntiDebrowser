@@ -87,6 +87,15 @@ impl AppState {
             .map(LocalApiHandle::port)
     }
 
+    /// Subscribes to profile mutation events emitted by the local control API, if active.
+    pub fn subscribe_profiles_changed(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
+        self.local_api
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(LocalApiHandle::subscribe_profiles_changed)
+    }
+
     /// Returns `data_dir` as a UTF-8 string (lossy fallback for non-UTF-8 OS paths).
     pub fn data_dir_str(&self) -> String {
         self.data_dir.to_string_lossy().into_owned()
