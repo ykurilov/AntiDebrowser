@@ -139,6 +139,8 @@ export const api = {
   downloadCftRuntime: () => call<T.RuntimeInfo>("download_cft_runtime", undefined, () => mockApi.downloadCftRuntime()),
   downloadPatchedChromiumRuntime: () =>
     call<T.RuntimeInfo>("download_patched_chromium_runtime", undefined, () => mockApi.downloadPatchedChromiumRuntime()),
+  setCustomChromiumPath: (path: string | null) =>
+    call<T.RuntimeInfo | null>("set_custom_chromium_path", { path }, () => mockApi.setCustomChromiumPath(path)),
 
   getSettings: () => call<T.AppSettings>("get_settings", undefined, () => mockApi.getSettings()),
   saveSettings: (settings: T.AppSettings) => call<T.AppSettings>("save_settings", { settings }, () => mockApi.saveSettings(settings)),

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, Check, Copy, Database, Loader2, Sliders } from "lucide-react";
 import { formatError } from "../api/client";
 import type { CloneMode, Profile } from "../types";
@@ -31,21 +31,59 @@ export function CloneProfileModal({ profile, isRunning, onClose, onClone }: Clon
   const [mode, setMode] = useState<CloneMode>("settings_only");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const profileIdRef = useRef(profile.id);
+  profileIdRef.current = profile.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isRunning && mode === "with_session_data") setMode("settings_only");
+  }, [isRunning, mode]);
+
+  const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  escapeHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!submitting) onClose();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => escapeHandlerRef.current(e);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const clean = newName.trim();
     if (!clean) return setError("Введите название нового профиля");
+    if (mode === "with_session_data" && isRunning) {
+      return setError("Остановите профиль перед копированием сессии");
+    }
+    const targetId = profile.id;
+    const isSameInstance = () => mountedRef.current && profileIdRef.current === targetId;
     setSubmitting(true);
     setError(null);
     try {
-      await onClone(profile.id, clean, mode);
-      onClose();
+      await onClone(targetId, clean, mode);
+      if (isSameInstance()) onClose();
     } catch (err) {
-      setError(formatError(err));
+      if (isSameInstance()) setError(formatError(err));
     } finally {
-      setSubmitting(false);
+      if (isSameInstance()) setSubmitting(false);
     }
+  };
+
+  const handleSafeClose = () => {
+    if (!submitting) onClose();
   };
 
   return (
@@ -53,11 +91,13 @@ export function CloneProfileModal({ profile, isRunning, onClose, onClone }: Clon
       title="Клонировать профиль"
       subtitle={`Исходник: ${profile.name}`}
       maxWidthClass="max-w-[460px]"
-      onClose={onClose}
+      onClose={handleSafeClose}
+      closeDisabled={submitting}
+      onBackdropClick={handleSafeClose}
       onSubmit={(e) => void handleSubmit(e)}
       footer={
         <>
-          <button type="button" onClick={onClose} className="lg-btn lg-btn-md">
+          <button type="button" disabled={submitting} onClick={handleSafeClose} className="lg-btn lg-btn-md">
             Отмена
           </button>
           <button type="submit" disabled={submitting} className="lg-btn-primary lg-btn-md">
@@ -78,6 +118,7 @@ export function CloneProfileModal({ profile, isRunning, onClose, onClone }: Clon
         <input
           autoFocus
           type="text"
+          disabled={submitting}
           value={newName}
           onChange={(e) => setNewName(e.target.value)}
           className="hig-input w-full rounded-[10px] px-3 py-2 text-[13px]"
@@ -87,7 +128,7 @@ export function CloneProfileModal({ profile, isRunning, onClose, onClone }: Clon
       <div className="space-y-2.5">
         <span className="block text-[11.5px] font-semibold text-[var(--text-secondary)]">Режим клонирования</span>
         {CLONE_MODES.map(({ id, title, hint, icon: Icon }) => {
-          const disabled = id === "with_session_data" && isRunning;
+          const disabled = (id === "with_session_data" && isRunning) || submitting;
           const active = mode === id;
           return (
             <button
@@ -116,7 +157,7 @@ export function CloneProfileModal({ profile, isRunning, onClose, onClone }: Clon
                     {active && <Check className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />}
                   </div>
                   <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">{hint}</p>
-                  {disabled && (
+                  {id === "with_session_data" && isRunning && (
                     <div style={{ color: "var(--warning-text)" }} className="mt-1.5 flex items-center gap-1.5 text-[11px] font-semibold">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                       Профиль сейчас запущен — остановите его для копирования сессии.

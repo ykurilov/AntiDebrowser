@@ -13,9 +13,11 @@ interface SettingsModalProps {
   settings: T.AppSettings;
   runtimes: T.RuntimeInfo[];
   downloadProgress: T.RuntimeDownloadProgress | null;
+  downloadingKind: "patched" | "cft" | null;
   onClose: () => void;
-  onSaveSettings: (patch: Partial<T.AppSettings> | ((latest: T.AppSettings) => T.AppSettings)) => Promise<boolean>;
-  onRefreshRuntimes: () => Promise<void>;
+  onSaveSettings: (patch: Partial<T.AppSettings>) => Promise<boolean>;
+  onDownloadRuntime: (kind: "patched" | "cft") => Promise<void>;
+  onSetCustomChromiumPath: (path: string | null) => Promise<T.RuntimeInfo | null>;
   onNotify: (kind: T.ToastMessage["kind"], title: string, description?: string) => void;
 }
 
@@ -53,21 +55,11 @@ const FALLBACK_MCP_JSON = JSON.stringify(
   2,
 );
 
-const normalizeFsPath = (p: string) =>
-  p.trim().replace(/\/+$/, "").replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, "$1");
-
-const matchesPickedCustomPath = (executablePath: string, picked: string): boolean => {
-  const normExec = normalizeFsPath(executablePath);
-  const normPicked = normalizeFsPath(picked);
-  return Boolean(normPicked) && (normExec === normPicked || normExec.startsWith(`${normPicked}/`));
-};
-
 export function SettingsModal({
-  initialTab = "runtime", settings, runtimes, downloadProgress,
-  onClose, onSaveSettings, onRefreshRuntimes, onNotify,
+  initialTab = "runtime", settings, runtimes, downloadProgress, downloadingKind,
+  onClose, onSaveSettings, onDownloadRuntime, onSetCustomChromiumPath, onNotify,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<T.SettingsTab>(initialTab);
-  const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
   const [copiedKey, setCopiedKey] = useState<"dir" | "bin" | "json" | null>(null);
   const [mcpStatus, setMcpStatus] = useState<T.McpStatusPayload | null>(null);
   const [mcpLoading, setMcpLoading] = useState(false);
@@ -111,42 +103,18 @@ export function SettingsModal({
     (settings.active_runtime_id && runtimes.some((r) => r.id === settings.active_runtime_id) && settings.active_runtime_id) ||
     runtimes[0]?.id || null;
 
-  const handleDownload = async (kind: "patched" | "cft") => {
-    setDownloadingKind(kind);
-    try {
-      const installed = kind === "patched" ? await api.downloadPatchedChromiumRuntime() : await api.downloadCftRuntime();
-      await onRefreshRuntimes();
-      await onSaveSettings({ active_runtime_id: installed.id });
-      onNotify("success", kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен", `${installed.name} (${installed.version})`);
-    } catch (err) {
-      onNotify("error", kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium", formatError(err));
-    } finally {
-      setDownloadingKind(null);
-    }
-  };
+  const handleDownload = (kind: "patched" | "cft") => onDownloadRuntime(kind);
 
   const handlePickCustomBinary = async () => {
     const picked = await api.pickFile({ title: "Выберите бинарник Chromium или .app" });
     if (!picked) return;
     try {
-      const previousCustomPath = (await api.getSettings()).custom_chromium_path;
-      const saved = await onSaveSettings({ custom_chromium_path: picked });
-      if (!saved) return;
-      await onRefreshRuntimes();
-      const [latestSettings, list] = await Promise.all([api.getSettings(), api.listRuntimes()]);
-      const customRt = list.find((r) => r.id === "custom");
-      const matchesPicked =
-        Boolean(customRt) &&
-        latestSettings.custom_chromium_path === picked &&
-        matchesPickedCustomPath(customRt!.executable_path, picked);
-      if (!matchesPicked) {
-        await onSaveSettings({ custom_chromium_path: previousCustomPath });
-        await onRefreshRuntimes();
-        return onNotify("error", "Кастомный Chromium не подключён", "Выбранный путь не похож на исполняемый файл или .app Chromium");
+      const customRt = await onSetCustomChromiumPath(picked);
+      if (customRt) {
+        onNotify("success", "Кастомный Chromium подключён", customRt.executable_path);
       }
-      onNotify("success", "Кастомный Chromium подключён", customRt!.executable_path);
     } catch (err) {
-      onNotify("error", "Не удалось подключить кастомный Chromium", formatError(err));
+      onNotify("error", "Кастомный Chromium не подключён", formatError(err));
     }
   };
 
@@ -181,10 +149,8 @@ export function SettingsModal({
   const updatePacing = async (updater: (current: T.PacingConfig) => T.PacingConfig) => {
     setSavingPacing(true);
     try {
-      return await onSaveSettings((latest) => ({
-        ...latest,
-        pacing: updater(latest.pacing ?? defaultPacing),
-      }));
+      const nextPacing = updater(pacing);
+      return await onSaveSettings({ pacing: nextPacing });
     } finally {
       setSavingPacing(false);
     }

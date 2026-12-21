@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use antidebrowser_core::extensions::{
     install_extension_from_archive, install_extension_from_dir,
-    install_extension_from_webstore as core_install_webstore, ExtensionError,
+    install_extension_from_webstore as core_install_webstore, parse_webstore_extension_id,
+    ExtensionError,
 };
 use antidebrowser_core::fingerprint::regenerate_fingerprint_with_seed;
 use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, LauncherError};
@@ -18,7 +19,8 @@ use antidebrowser_core::models::{
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
 use antidebrowser_core::runtime::{
-    discover_runtimes, download_chrome_for_testing, download_patched_chromium, RuntimeError,
+    discover_runtimes, download_chrome_for_testing, download_patched_chromium,
+    validate_custom_runtime_path, RuntimeError,
 };
 use antidebrowser_core::store::{ProfileListFilter, StoreError};
 use antidebrowser_core::{health_check, CoreHealth};
@@ -87,6 +89,9 @@ impl From<RuntimeError> for CommandError {
         Self(match err {
             RuntimeError::NoRuntimeAvailable => {
                 "Не найден движок Chromium. Установите Chrome for Testing в настройках или укажите путь к бинарнику".into()
+            }
+            RuntimeError::InvalidBinary(detail) => {
+                format!("Выбранный путь не является подходящим движком Chromium: {detail}")
             }
             other => other.to_string(),
         })
@@ -267,6 +272,110 @@ pub(crate) fn generate_fingerprint_preview_impl(
     )
 }
 
+const EXT_REINSTALL_BUSY_MSG: &str = "Сначала остановите профили с этим расширением перед его обновлением";
+
+struct StageDirGuard(PathBuf);
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn lock_and_ensure_extension_idle(
+    state: &AppState,
+    id: &str,
+    busy_msg: &str,
+    loaded_msg: &str,
+) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, CommandError> {
+    let mut locked_ids: Vec<String> = Vec::new();
+    let mut guards = Vec::new();
+
+    loop {
+        let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
+        let mut referencing: Vec<String> = profiles
+            .into_iter()
+            .filter(|p| p.extensions.iter().any(|ext_id| ext_id == id))
+            .map(|p| p.id)
+            .collect();
+        referencing.sort();
+        referencing.dedup();
+
+        if referencing.iter().all(|pid| locked_ids.binary_search(pid).is_ok()) {
+            for pid in &referencing {
+                if state.launcher.is_profile_busy(pid).await {
+                    return Err(CommandError::msg(busy_msg));
+                }
+            }
+            if state.launcher.is_extension_loaded_in_any_running(id).await {
+                return Err(CommandError::msg(loaded_msg));
+            }
+            return Ok(guards);
+        }
+
+        guards.clear();
+        for pid in &referencing {
+            if locked_ids.binary_search(pid).is_err() {
+                locked_ids.push(pid.clone());
+            }
+        }
+        locked_ids.sort();
+        locked_ids.dedup();
+        for pid in &locked_ids {
+            guards.push(state.launcher.get_profile_lock(pid).lock_owned().await);
+        }
+    }
+}
+
+fn replace_extension_dir_atomic(stage_dir: &Path, final_dir: &Path) -> Result<Option<PathBuf>, CommandError> {
+    let backup = if final_dir.exists() {
+        let name = final_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let bak = final_dir.with_file_name(format!(".old-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::rename(final_dir, &bak)?;
+        Some(bak)
+    } else {
+        None
+    };
+    if let Err(err) = std::fs::rename(stage_dir, final_dir) {
+        if let Some(ref bak) = backup {
+            let _ = std::fs::rename(bak, final_dir);
+        }
+        return Err(CommandError::from(err));
+    }
+    Ok(backup)
+}
+
+async fn commit_staged_extension(
+    state: &AppState,
+    mut record: ExtensionRecord,
+    staged_dir: &Path,
+) -> Result<ExtensionRecord, CommandError> {
+    let ext_root = state.extensions_root();
+    std::fs::create_dir_all(&ext_root)?;
+    let final_dir = ext_root.join(&record.id);
+    let already_exists = state.store.list_extensions()?.iter().any(|e| e.id == record.id) || final_dir.exists();
+    let guards = if already_exists {
+        lock_and_ensure_extension_idle(state, &record.id, EXT_REINSTALL_BUSY_MSG, EXT_REINSTALL_BUSY_MSG).await?
+    } else {
+        Vec::new()
+    };
+
+    let backup = replace_extension_dir_atomic(staged_dir, &final_dir)?;
+    record.load_dir = canonicalize_or_abs(&final_dir).to_string_lossy().into_owned();
+    if let Err(err) = state.store.upsert_extension(&record) {
+        let _ = std::fs::remove_dir_all(&final_dir);
+        if let Some(ref bak) = backup {
+            let _ = std::fs::rename(bak, &final_dir);
+        }
+        drop(guards);
+        return Err(CommandError::from(err));
+    }
+    if let Some(bak) = backup {
+        let _ = std::fs::remove_dir_all(bak);
+    }
+    drop(guards);
+    Ok(record)
+}
+
 pub(crate) async fn install_extension_impl(state: &AppState, raw_path: &str) -> Result<ExtensionRecord, CommandError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -276,20 +385,23 @@ pub(crate) async fn install_extension_impl(state: &AppState, raw_path: &str) -> 
     if !src.exists() {
         return Err(CommandError::msg(format!("Путь расширения не найден: {}", src.display())));
     }
-    let root = state.extensions_root();
+    let ext_root = state.extensions_root();
+    std::fs::create_dir_all(&ext_root)?;
+    let stage_root = StageDirGuard(ext_root.join(format!(".install-stage-{:016x}", rand::random::<u64>())));
+    let stage_path = stage_root.0.clone();
     let record = tokio::task::spawn_blocking(move || {
         if src.is_dir() {
-            install_extension_from_dir(&src, &root).map_err(CommandError::from)
+            install_extension_from_dir(&src, &stage_path).map_err(CommandError::from)
         } else if src.is_file() {
-            install_extension_from_archive(&src, &root).map_err(CommandError::from)
+            install_extension_from_archive(&src, &stage_path).map_err(CommandError::from)
         } else {
             Err(CommandError::msg("Ожидалась распакованная папка расширения или файл .zip / .crx"))
         }
     })
     .await
     .map_err(|e| CommandError::msg(format!("Сбой фоновой задачи установки расширения: {e}")))??;
-    state.store.upsert_extension(&record)?;
-    Ok(record)
+    let staged_dir = PathBuf::from(&record.load_dir);
+    commit_staged_extension(state, record, &staged_dir).await
 }
 
 pub(crate) async fn install_extension_from_webstore_impl(
@@ -297,9 +409,25 @@ pub(crate) async fn install_extension_from_webstore_impl(
     input: &str,
     endpoint_override: Option<&str>,
 ) -> Result<ExtensionRecord, CommandError> {
-    let record = core_install_webstore(input, &state.extensions_root(), endpoint_override).await?;
-    state.store.upsert_extension(&record)?;
-    Ok(record)
+    let expected_id = parse_webstore_extension_id(input)?;
+    let ext_root = state.extensions_root();
+    let already_exists = state.store.list_extensions()?.iter().any(|e| e.id == expected_id)
+        || ext_root.join(&expected_id).exists();
+    if already_exists {
+        let _guards = lock_and_ensure_extension_idle(
+            state,
+            &expected_id,
+            EXT_REINSTALL_BUSY_MSG,
+            EXT_REINSTALL_BUSY_MSG,
+        )
+        .await?;
+    }
+
+    std::fs::create_dir_all(&ext_root)?;
+    let stage_root = StageDirGuard(ext_root.join(format!(".install-stage-{:016x}", rand::random::<u64>())));
+    let record = core_install_webstore(input, &stage_root.0, endpoint_override).await?;
+    let staged_dir = PathBuf::from(&record.load_dir);
+    commit_staged_extension(state, record, &staged_dir).await
 }
 
 #[cfg(test)]
@@ -320,47 +448,13 @@ pub(crate) fn ensure_extension_not_in_use(
 }
 
 pub(crate) async fn delete_extension_impl(state: &AppState, id: &str) -> Result<(), CommandError> {
-    let mut locked_ids: Vec<String> = Vec::new();
-    let mut guards = Vec::new();
-
-    loop {
-        let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
-        let mut referencing: Vec<String> = profiles
-            .into_iter()
-            .filter(|p| p.extensions.iter().any(|ext_id| ext_id == id))
-            .map(|p| p.id)
-            .collect();
-        referencing.sort();
-        referencing.dedup();
-
-        if referencing.iter().all(|pid| locked_ids.binary_search(pid).is_ok()) {
-            for pid in &referencing {
-                if state.launcher.is_profile_busy(pid).await {
-                    return Err(CommandError::msg(
-                        "Сначала остановите запущенные или запускающиеся профили с этим расширением",
-                    ));
-                }
-            }
-            if state.launcher.is_extension_loaded_in_any_running(id).await {
-                return Err(CommandError::msg(
-                    "Сначала перезапустите профили, в которых ещё загружено это расширение",
-                ));
-            }
-            break;
-        }
-
-        guards.clear();
-        for pid in &referencing {
-            if locked_ids.binary_search(pid).is_err() {
-                locked_ids.push(pid.clone());
-            }
-        }
-        locked_ids.sort();
-        locked_ids.dedup();
-        for pid in &locked_ids {
-            guards.push(state.launcher.get_profile_lock(pid).lock_owned().await);
-        }
-    }
+    let guards = lock_and_ensure_extension_idle(
+        state,
+        id,
+        "Сначала остановите запущенные или запускающиеся профили с этим расширением",
+        "Сначала перезапустите профили, в которых ещё загружено это расширение",
+    )
+    .await?;
 
     let existing = state.store.list_extensions()?.into_iter().find(|e| e.id == id);
     state.store.delete_extension(id)?;
@@ -399,6 +493,46 @@ pub(crate) fn patch_settings_impl(state: &AppState, mut patch: AppSettingsPatch)
         patch.data_dir = Some(default_dir.clone());
     }
     Ok(state.store.patch_settings(&default_dir, &patch)?)
+}
+
+pub(crate) fn activate_runtime_id_impl(state: &AppState, runtime_id: &str) -> Result<AppSettings, CommandError> {
+    Ok(state.store.patch_settings(
+        &state.data_dir_str(),
+        &AppSettingsPatch {
+            active_runtime_id: Some(Some(runtime_id.to_owned())),
+            ..Default::default()
+        },
+    )?)
+}
+
+pub(crate) async fn set_custom_chromium_path_impl(
+    state: &AppState,
+    path: Option<String>,
+) -> Result<Option<RuntimeInfo>, CommandError> {
+    let Some(raw) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
+        state.store.patch_settings(
+            &state.data_dir_str(),
+            &AppSettingsPatch {
+                custom_chromium_path: Some(None),
+                ..Default::default()
+            },
+        )?;
+        return Ok(None);
+    };
+
+    let info = tokio::task::spawn_blocking(move || validate_custom_runtime_path(Path::new(&raw)))
+        .await
+        .map_err(|e| CommandError::msg(format!("Не удалось проверить бинарник Chromium: {e}")))?
+        .map_err(CommandError::from)?;
+
+    state.store.patch_settings(
+        &state.data_dir_str(),
+        &AppSettingsPatch {
+            custom_chromium_path: Some(Some(info.executable_path.clone())),
+            ..Default::default()
+        },
+    )?;
+    Ok(Some(info))
 }
 
 pub(crate) fn resolve_mcp_binary_path_from(current_exe: Option<&Path>) -> String {
@@ -615,10 +749,16 @@ pub async fn download_cft_runtime(app: AppHandle, state: State<'_, AppState>) ->
 #[tauri::command]
 pub async fn download_patched_chromium_runtime(app: AppHandle, state: State<'_, AppState>) -> Result<RuntimeInfo, CommandError> {
     let installed = download_patched_chromium(&state.data_dir, move |p| { let _ = app.emit("runtime:download-progress", p); }).await?;
-    let mut settings = state.store.get_settings(&state.data_dir_str())?;
-    settings.active_runtime_id = Some(installed.id.clone());
-    state.store.save_settings(&settings)?;
+    activate_runtime_id_impl(&state, &installed.id)?;
     Ok(installed)
+}
+
+#[tauri::command]
+pub async fn set_custom_chromium_path(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<Option<RuntimeInfo>, CommandError> {
+    set_custom_chromium_path_impl(&state, path).await
 }
 
 #[tauri::command]

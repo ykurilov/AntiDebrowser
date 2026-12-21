@@ -16,9 +16,9 @@ interface ExtensionsWorkspaceProps {
   searchQuery: string;
   onResetSearch: () => void;
   onExtensionsChanged: () => Promise<void>;
-  onDeleteExtension: (ext: ExtensionRecord) => Promise<void>;
-  onToggleProfileExtension: (profile: Profile, extensionId: string, enabled: boolean) => Promise<void>;
-  onBatchSetExtensionForProfiles: (extensionId: string, targetProfiles: Profile[], enabled: boolean) => Promise<void>;
+  onDeleteExtension: (ext: ExtensionRecord) => Promise<boolean>;
+  onToggleProfileExtension: (profile: Profile, extensionId: string, enabled: boolean) => Promise<boolean>;
+  onBatchSetExtensionForProfiles: (extensionId: string, targetProfiles: Profile[], enabled: boolean) => Promise<string[]>;
   onNotify: (kind: ToastMessage["kind"], title: string, description?: string) => void;
 }
 
@@ -45,8 +45,13 @@ export function ExtensionsWorkspace({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [profileSearch, setProfileSearch] = useState("");
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
-  const [batchBusy, setBatchBusy] = useState<"all" | "none" | null>(null);
+  const [batchBusy, setBatchBusy] = useState<{ extId: string; mode: "all" | "none" } | null>(null);
   const [restartTouched, setRestartTouched] = useState<Record<string, boolean>>({});
+
+  const isExtMutating = (extId: string) =>
+    deletingId === extId ||
+    batchBusy?.extId === extId ||
+    Boolean(togglingKey && togglingKey.endsWith(`:${extId}`));
 
   const activeProfiles = useMemo(() => profiles.filter((p) => p.trashed_at === 0), [profiles]);
   const filteredExtensions = useMemo(() => {
@@ -113,26 +118,35 @@ export function ExtensionsWorkspace({
   };
 
   const handleSwitchProfile = async (profile: Profile, ext: ExtensionRecord, next: boolean) => {
+    if (isExtMutating(ext.id)) return;
     const key = `${profile.id}:${ext.id}`;
     setTogglingKey(key);
     try {
-      await onToggleProfileExtension(profile, ext.id, next);
-      if (runtimeById[profile.id]?.state === "running") setRestartTouched((p) => ({ ...p, [profile.id]: true }));
+      const ok = await onToggleProfileExtension(profile, ext.id, next);
+      if (ok && runtimeById[profile.id]?.state === "running") {
+        setRestartTouched((p) => ({ ...p, [profile.id]: true }));
+      }
     } finally {
       setTogglingKey((p) => (p === key ? null : p));
     }
   };
 
   const handleBatchAttach = async (ext: ExtensionRecord, enabled: boolean) => {
+    if (isExtMutating(ext.id)) return;
     const targets = activeProfiles.filter((p) => (enabled ? !p.extensions.includes(ext.id) : p.extensions.includes(ext.id)));
     if (targets.length === 0) return;
-    setBatchBusy(enabled ? "all" : "none");
+    setBatchBusy({ extId: ext.id, mode: enabled ? "all" : "none" });
     try {
-      await onBatchSetExtensionForProfiles(ext.id, targets, enabled);
-      const touched = Object.fromEntries(targets.filter((p) => runtimeById[p.id]?.state === "running").map((p) => [p.id, true]));
+      const updatedIds = await onBatchSetExtensionForProfiles(ext.id, targets, enabled);
+      const updatedSet = new Set(updatedIds);
+      const touched = Object.fromEntries(
+        targets
+          .filter((p) => updatedSet.has(p.id) && runtimeById[p.id]?.state === "running")
+          .map((p) => [p.id, true]),
+      );
       if (Object.keys(touched).length) setRestartTouched((p) => ({ ...p, ...touched }));
     } finally {
-      setBatchBusy(null);
+      setBatchBusy((cur) => (cur?.extId === ext.id ? null : cur));
     }
   };
 
@@ -220,6 +234,7 @@ export function ExtensionsWorkspace({
                 const srcBadge = extensionSourceMeta(ext.source);
                 const attached = profilesByExtension.get(ext.id) ?? [];
                 const isDeleting = deletingId === ext.id;
+                const isBusyExt = isExtMutating(ext.id);
                 return (
                   <article
                     key={ext.id}
@@ -265,10 +280,16 @@ export function ExtensionsWorkspace({
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
-                              disabled={isDeleting}
+                              disabled={isBusyExt}
                               onClick={async () => {
+                                if (isExtMutating(ext.id)) return;
                                 setDeletingId(ext.id);
-                                try { await onDeleteExtension(ext); setConfirmDeleteId(null); } finally { setDeletingId(null); }
+                                try {
+                                  const ok = await onDeleteExtension(ext);
+                                  if (ok) setConfirmDeleteId((cur) => (cur === ext.id ? null : cur));
+                                } finally {
+                                  setDeletingId((cur) => (cur === ext.id ? null : cur));
+                                }
                               }}
                               className="lg-btn-danger-solid"
                             >
@@ -279,7 +300,7 @@ export function ExtensionsWorkspace({
                             </button>
                           </div>
                         ) : (
-                          <button type="button" onClick={() => setConfirmDeleteId(ext.id)} title="Удалить расширение" aria-label="Удалить расширение" className="lg-btn-icon lg-btn-icon-danger">
+                          <button type="button" disabled={isBusyExt} onClick={() => setConfirmDeleteId(ext.id)} title="Удалить расширение" aria-label="Удалить расширение" className="lg-btn-icon lg-btn-icon-danger">
                             <Trash2 className="w-3 h-3" />
                           </button>
                         )}
@@ -314,11 +335,11 @@ export function ExtensionsWorkspace({
             </div>
 
             <div className="grid grid-cols-2 gap-2">
-              <button type="button" disabled={activeProfiles.length === 0 || attachedCount === activeProfiles.length || batchBusy !== null} onClick={() => void handleBatchAttach(selectedExtension, true)} className="lg-btn-tinted w-full">
-                {batchBusy === "all" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCheck className="w-3.5 h-3.5" />}Все профили
+              <button type="button" disabled={activeProfiles.length === 0 || attachedCount === activeProfiles.length || isExtMutating(selectedExtension.id)} onClick={() => void handleBatchAttach(selectedExtension, true)} className="lg-btn-tinted w-full">
+                {batchBusy?.extId === selectedExtension.id && batchBusy.mode === "all" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCheck className="w-3.5 h-3.5" />}Все профили
               </button>
-              <button type="button" disabled={attachedCount === 0 || batchBusy !== null} onClick={() => void handleBatchAttach(selectedExtension, false)} className="lg-btn w-full">
-                {batchBusy === "none" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MinusCircle className="w-3.5 h-3.5 text-[var(--text-secondary)]" />}Снять все
+              <button type="button" disabled={attachedCount === 0 || isExtMutating(selectedExtension.id)} onClick={() => void handleBatchAttach(selectedExtension, false)} className="lg-btn w-full">
+                {batchBusy?.extId === selectedExtension.id && batchBusy.mode === "none" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MinusCircle className="w-3.5 h-3.5 text-[var(--text-secondary)]" />}Снять все
               </button>
             </div>
 
@@ -375,7 +396,7 @@ export function ExtensionsWorkspace({
                       </div>
                       <AppleSwitch
                         checked={isAttached}
-                        disabled={togglingKey === `${profile.id}:${selectedExtension.id}` || batchBusy !== null}
+                        disabled={togglingKey === `${profile.id}:${selectedExtension.id}` || isExtMutating(selectedExtension.id)}
                         ariaLabel={`Подключить ${selectedExtension.name} к ${profile.name}`}
                         onChange={(next) => void handleSwitchProfile(profile, selectedExtension, next)}
                       />
