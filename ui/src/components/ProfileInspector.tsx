@@ -14,6 +14,7 @@ import {
   Folder,
   Globe,
   HardDrive,
+  Info,
   Loader2,
   Pencil,
   Pin,
@@ -42,6 +43,7 @@ import type {
   ProxyCheckResult,
   ProxyScheme,
   ProxySpec,
+  RuntimeInfo,
   WebRtcPolicy,
 } from "../types";
 import {
@@ -69,6 +71,7 @@ import { ProxyInput } from "./ProxyInput";
 interface ProfileInspectorProps {
   profile: Profile;
   runtime: ProfileRuntimeView | undefined;
+  activeRuntime?: RuntimeInfo | null;
   groups: GroupRecord[];
   extensions: ExtensionRecord[];
   dataDir: string;
@@ -99,6 +102,7 @@ interface ProfileInspectorProps {
 export function ProfileInspector({
   profile,
   runtime,
+  activeRuntime = null,
   groups,
   extensions,
   dataDir,
@@ -582,6 +586,45 @@ export function ProfileInspector({
   const isolationPath = dataDir
     ? `${dataDir.replace(/\/$/, "")}/profiles/${profile.id}`
     : `~/Library/Application Support/com.antidebrowser.desktop/profiles/${profile.id}`;
+
+  const observed = profile.fp_observed;
+  const hasObserved = observed !== null;
+  const isPatchedRuntime = Boolean(
+    activeRuntime?.capabilities.supports_native_fingerprint_flags ||
+      activeRuntime?.kind === "patched_chromium",
+  );
+  const formatScreenDims = (
+    raw: string | null | undefined,
+    width: number,
+    height: number,
+  ) => (raw ? raw.replace(/x/gi, "×") : `${width}×${height}`);
+
+  const displayUa = observed?.ua || profile.fingerprint.user_agent;
+  const displayUaChBrands =
+    observed && observed.ua_ch_brands.length > 0
+      ? observed.ua_ch_brands
+      : profile.fingerprint.ua_ch_brands;
+  const displayPlatformMeta = [
+    observed?.ua_ch_platform || profile.fingerprint.ua_ch_platform,
+    observed?.ua_ch_platform_version ||
+      profile.fingerprint.ua_ch_platform_version,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const displayScreen = `${formatScreenDims(
+    observed?.screen,
+    profile.fingerprint.screen_width,
+    profile.fingerprint.screen_height,
+  )} (доступно ${formatScreenDims(
+    observed?.available_screen,
+    profile.fingerprint.avail_width,
+    profile.fingerprint.avail_height,
+  )}) · ${observed?.device_pixel_ratio ?? profile.fingerprint.device_pixel_ratio}x`;
+  const displayWebgl = `${observed?.webgl_vendor || profile.fingerprint.webgl_vendor} · ${observed?.webgl_renderer || profile.fingerprint.webgl_renderer}`;
+  const displayResources = `${observed?.hardware_concurrency ?? profile.fingerprint.hardware_concurrency} ядер · ${observed?.device_memory ?? profile.fingerprint.device_memory} ГБ RAM`;
+  const displayLocale =
+    observed?.languages[0] || observed?.language || profile.fingerprint.locale;
+  const displayTzAndLocale = `${observed?.timezone || profile.fingerprint.timezone} · ${displayLocale}`;
 
   return (
     <aside
@@ -1383,6 +1426,26 @@ export function ProfileInspector({
               </div>
             )}
 
+            {/* PatchedChromium estimated-values notice before first attestation */}
+            {!hasObserved && isPatchedRuntime && (
+              <div
+                style={{
+                  backgroundColor: "var(--accent-soft)",
+                  border: "1px solid var(--accent-border)",
+                  color: "var(--text-secondary)",
+                }}
+                className="rounded-[11px] px-3 py-2.5 flex items-start gap-2 text-[11.5px] leading-snug"
+              >
+                <Info
+                  className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                  style={{ color: "var(--accent)" }}
+                />
+                <span>
+                  Ориентировочный — точный отпечаток движок выдаёт по Seed; нажмите «Тест в браузере» после запуска
+                </span>
+              </div>
+            )}
+
             {/* Structured Fingerprint Parameters Table */}
             <div
               style={{
@@ -1391,19 +1454,49 @@ export function ProfileInspector({
               }}
               className="rounded-[12px] divide-y divide-[var(--border-hairline)] text-[12px]"
             >
+              {(hasObserved || isPatchedRuntime) && (
+                <div className="px-3.5 py-2 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    Характеристики
+                  </span>
+                  {hasObserved ? (
+                    <span
+                      style={{
+                        backgroundColor: "var(--success-soft)",
+                        border: "1px solid var(--success-border)",
+                        color: "var(--success-text)",
+                      }}
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap"
+                    >
+                      Фактический (из движка)
+                    </span>
+                  ) : (
+                    <span
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        border: "1px solid var(--accent-border)",
+                        color: "var(--accent)",
+                      }}
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap"
+                    >
+                      Ориентировочный
+                    </span>
+                  )}
+                </div>
+              )}
               <FpRow
                 label="ОС и платформа"
-                value={`${platformLabel(profile.fingerprint.platform_os)} (${profile.fingerprint.ua_ch_platform} ${profile.fingerprint.ua_ch_platform_version})`}
+                value={`${platformLabel(profile.fingerprint.platform_os)} (${displayPlatformMeta})`}
               />
               <FpRow
                 label="User-Agent"
-                value={profile.fingerprint.user_agent}
+                value={displayUa}
                 mono
                 stacked
               />
               <FpRow
                 label="Client Hints (Sec-CH-UA)"
-                value={profile.fingerprint.ua_ch_brands
+                value={displayUaChBrands
                   .map((b) => `"${b.brand}";v="${b.version}"`)
                   .join(", ")}
                 mono
@@ -1411,22 +1504,22 @@ export function ProfileInspector({
               />
               <FpRow
                 label="Экран и DPR"
-                value={`${profile.fingerprint.screen_width}×${profile.fingerprint.screen_height} (доступно ${profile.fingerprint.avail_width}×${profile.fingerprint.avail_height}) · ${profile.fingerprint.device_pixel_ratio}x`}
+                value={displayScreen}
                 mono
               />
               <FpRow
                 label="WebGL"
-                value={`${profile.fingerprint.webgl_vendor} · ${profile.fingerprint.webgl_renderer}`}
+                value={displayWebgl}
                 stacked
               />
               <FpRow
                 label="Ресурсы"
-                value={`${profile.fingerprint.hardware_concurrency} ядер · ${profile.fingerprint.device_memory} ГБ RAM`}
+                value={displayResources}
                 mono
               />
               <FpRow
                 label="Пояс и локаль"
-                value={`${profile.fingerprint.timezone} · ${profile.fingerprint.locale}`}
+                value={displayTzAndLocale}
                 mono
               />
               <FpRow

@@ -1,9 +1,215 @@
-//! Offline ISO-3166-1 alpha-2 -> BCP-47 locale, IANA timezone -> ISO country,
+//! Offline ISO-3166-1 alpha-2 -> Chromium-consistent BCP-47 locale, IANA timezone -> ISO country,
 //! mismatch detection, and approximate city coordinates for consistent geolocation.
 
-/// Maps an ISO-3166-1 alpha-2 country code (case-insensitive) to its primary BCP-47 locale.
-/// Zero heap allocations on lookup.
+/// Normalizes any BCP-47 locale tag to an exact Chromium `.lproj`/V8/ICU locale tag that preserves
+/// a 1-to-1 match across `navigator.language`, `navigator.languages[0]`, `Accept-Language`,
+/// `Intl.DateTimeFormat().resolvedOptions().locale`, and `WorkerGlobalScope` inside Patched
+/// Chromium (avoiding CreepJS Worker `bold-fail` and BrowserScan `Intl` mismatches).
+///
+/// Empirically verified on Patched Chromium 155 (55 supported `.lproj` packs):
+/// - 7 regional packs preserved with region: `en-US`, `en-GB`, `es-419`, `pt-BR`, `pt-PT`, `zh-CN`, `zh-TW`.
+/// - 48 single-subtag packs where V8/ICU strips the region: `de`, `fr`, `es`, `ru`, `ja`, `ko`, `id`,
+///   `th`, `vi`, `tr`, `pl`, `nl`, `it`, `uk`, `ar`, `he`, `fa`, etc.
+/// - Unsupported languages fall back to `en-US` (matching V8/ICU's own fallback).
+pub fn normalize_chromium_locale_static(locale: &str) -> &'static str {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return "en-US";
+    }
+    // Strip optional POSIX encoding suffix such as `.UTF-8` or `@euro`.
+    let base = trimmed
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return "en-US";
+    }
+
+    let mut parts = base.split(['-', '_']).filter(|s| !s.is_empty());
+    let Some(raw_lang) = parts.next() else {
+        return "en-US";
+    };
+
+    let mut script: Option<&str> = None;
+    let mut region: Option<&str> = None;
+    for subtag in parts {
+        if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if script.is_none() {
+                script = Some(subtag);
+            }
+        } else if (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if region.is_none() {
+                region = Some(subtag);
+            }
+        }
+    }
+
+    let lang = raw_lang.to_ascii_lowercase();
+    let region_upper = region.map(str::to_ascii_uppercase);
+    let script_lower = script.map(str::to_ascii_lowercase);
+
+    match lang.as_str() {
+        "en" => match region_upper.as_deref() {
+            // US and US-aligned territories resolve to en-US in Chromium ICU.
+            None
+            | Some("US" | "PH" | "GU" | "AS" | "MP" | "VI" | "PR" | "UM" | "MH" | "FM" | "PW") => {
+                "en-US"
+            }
+            // All other English regional tags (GB, SG, IE, AU, CA, NZ, IN, ZA, Caribbean, Africa, Oceania)
+            // resolve to en-GB inside Chromium V8/ICU.
+            Some(_) => "en-GB",
+        },
+        "es" => match region_upper.as_deref() {
+            Some(
+                "419" | "AR" | "BO" | "BZ" | "CL" | "CO" | "CR" | "CU" | "DO" | "EC" | "GT" | "HN"
+                | "MX" | "NI" | "PA" | "PE" | "PR" | "PY" | "SV" | "US" | "UY" | "VE",
+            ) => "es-419",
+            _ => "es",
+        },
+        "pt" => match region_upper.as_deref() {
+            None | Some("BR") => "pt-BR",
+            Some(_) => "pt-PT",
+        },
+        "zh" => {
+            if script_lower.as_deref() == Some("hant")
+                || matches!(region_upper.as_deref(), Some("TW" | "HK" | "MO"))
+            {
+                "zh-TW"
+            } else {
+                "zh-CN"
+            }
+        }
+        // Legacy BCP-47 primary subtag aliases
+        "no" | "nb" => "nb",
+        "iw" | "he" => "he",
+        "in" | "id" => "id",
+        "tl" | "fil" => "fil",
+        // All 48 Chromium single-subtag `.lproj` packs verified 1-to-1 in main thread + Worker
+        "af" => "af",
+        "am" => "am",
+        "ar" => "ar",
+        "bg" => "bg",
+        "bn" => "bn",
+        "ca" => "ca",
+        "cs" => "cs",
+        "da" => "da",
+        "de" => "de",
+        "el" => "el",
+        "et" => "et",
+        "fa" => "fa",
+        "fi" => "fi",
+        "fr" => "fr",
+        "gu" => "gu",
+        "hi" => "hi",
+        "hr" => "hr",
+        "hu" => "hu",
+        "it" => "it",
+        "ja" => "ja",
+        "kn" => "kn",
+        "ko" => "ko",
+        "lt" => "lt",
+        "lv" => "lv",
+        "ml" => "ml",
+        "mr" => "mr",
+        "ms" => "ms",
+        "nl" => "nl",
+        "pl" => "pl",
+        "ro" => "ro",
+        "ru" => "ru",
+        "sk" => "sk",
+        "sl" => "sl",
+        "sr" => "sr",
+        "sv" => "sv",
+        "sw" => "sw",
+        "ta" => "ta",
+        "te" => "te",
+        "th" => "th",
+        "tr" => "tr",
+        "uk" => "uk",
+        "ur" => "ur",
+        "vi" => "vi",
+        _ => "en-US",
+    }
+}
+
+/// Owned wrapper around [`normalize_chromium_locale_static`].
+pub fn normalize_chromium_locale(locale: &str) -> String {
+    normalize_chromium_locale_static(locale).to_owned()
+}
+
+/// Maps any BCP-47 locale (including Chromium base tags like `"de"` or `"es-419"`) to a valid
+/// POSIX UTF-8 locale string suitable for `LANG` and `LC_ALL`.
+pub fn posix_utf8_locale(locale: &str) -> &'static str {
+    match normalize_chromium_locale_static(locale) {
+        "en-US" => "en_US.UTF-8",
+        "en-GB" => "en_GB.UTF-8",
+        "es-419" => "es_MX.UTF-8",
+        "pt-BR" => "pt_BR.UTF-8",
+        "pt-PT" => "pt_PT.UTF-8",
+        "zh-CN" => "zh_CN.UTF-8",
+        "zh-TW" => "zh_TW.UTF-8",
+        "af" => "af_ZA.UTF-8",
+        "am" => "am_ET.UTF-8",
+        "ar" => "ar_AE.UTF-8",
+        "bg" => "bg_BG.UTF-8",
+        "bn" => "bn_BD.UTF-8",
+        "ca" => "ca_ES.UTF-8",
+        "cs" => "cs_CZ.UTF-8",
+        "da" => "da_DK.UTF-8",
+        "de" => "de_DE.UTF-8",
+        "el" => "el_GR.UTF-8",
+        "es" => "es_ES.UTF-8",
+        "et" => "et_EE.UTF-8",
+        "fa" => "fa_IR.UTF-8",
+        "fi" => "fi_FI.UTF-8",
+        "fil" => "fil_PH.UTF-8",
+        "fr" => "fr_FR.UTF-8",
+        "gu" => "gu_IN.UTF-8",
+        "he" => "he_IL.UTF-8",
+        "hi" => "hi_IN.UTF-8",
+        "hr" => "hr_HR.UTF-8",
+        "hu" => "hu_HU.UTF-8",
+        "id" => "id_ID.UTF-8",
+        "it" => "it_IT.UTF-8",
+        "ja" => "ja_JP.UTF-8",
+        "kn" => "kn_IN.UTF-8",
+        "ko" => "ko_KR.UTF-8",
+        "lt" => "lt_LT.UTF-8",
+        "lv" => "lv_LV.UTF-8",
+        "ml" => "ml_IN.UTF-8",
+        "mr" => "mr_IN.UTF-8",
+        "ms" => "ms_MY.UTF-8",
+        "nb" => "nb_NO.UTF-8",
+        "nl" => "nl_NL.UTF-8",
+        "pl" => "pl_PL.UTF-8",
+        "ro" => "ro_RO.UTF-8",
+        "ru" => "ru_RU.UTF-8",
+        "sk" => "sk_SK.UTF-8",
+        "sl" => "sl_SI.UTF-8",
+        "sr" => "sr_RS.UTF-8",
+        "sv" => "sv_SE.UTF-8",
+        "sw" => "sw_TZ.UTF-8",
+        "ta" => "ta_IN.UTF-8",
+        "te" => "te_IN.UTF-8",
+        "th" => "th_TH.UTF-8",
+        "tr" => "tr_TR.UTF-8",
+        "uk" => "uk_UA.UTF-8",
+        "ur" => "ur_PK.UTF-8",
+        "vi" => "vi_VN.UTF-8",
+        _ => "en_US.UTF-8",
+    }
+}
+
+/// Maps an ISO-3166-1 alpha-2 country code (case-insensitive) to its Chromium-consistent BCP-47 locale.
+/// Zero heap allocations on lookup; every returned tag is guaranteed to match `normalize_chromium_locale`.
 pub fn locale_for_country(iso2: &str) -> Option<&'static str> {
+    raw_locale_for_country(iso2).map(normalize_chromium_locale_static)
+}
+
+fn raw_locale_for_country(iso2: &str) -> Option<&'static str> {
     let bytes = iso2.trim().as_bytes();
     if bytes.len() != 2 {
         return None;
@@ -86,7 +292,8 @@ pub fn locale_for_country(iso2: &str) -> Option<&'static str> {
         b"LV" => Some("lv-LV"),
         b"LT" => Some("lt-LT"),
         b"UA" => Some("uk-UA"),
-        b"BY" => Some("be-BY"),
+        // Belarus uses Russian widely and Chromium does not ship a `be` locale pack.
+        b"BY" => Some("ru-RU"),
         b"MD" => Some("ro-MD"),
         b"RU" => Some("ru-RU"),
         // Caucasus & Central Asia
@@ -516,19 +723,17 @@ pub fn locale_for_country_or_tz(country: Option<&str>, tz: Option<&str>) -> Stri
         .to_owned()
 }
 
-/// Builds a realistic `navigator.languages` / `Accept-Language` list for a BCP-47 locale.
+/// Builds a realistic, Chromium-consistent `navigator.languages` / `Accept-Language` list
+/// for a BCP-47 locale (normalized first through [`normalize_chromium_locale_static`]).
 ///
 /// Examples:
-/// - `"ru-RU"` -> `["ru-RU", "ru", "en-US", "en"]`
+/// - `"ru-RU"` / `"ru"` -> `["ru", "en-US", "en"]`
 /// - `"en-US"` -> `["en-US", "en"]`
-/// - `"en-GB"` -> `["en-GB", "en"]`
+/// - `"en-GB"` / `"en-SG"` -> `["en-GB", "en"]`
+/// - `"es-MX"` / `"es-419"` -> `["es-419", "es", "en-US", "en"]`
+/// - `"pt-BR"` -> `["pt-BR", "pt", "en-US", "en"]`
 pub fn languages_for_locale(locale: &str) -> Vec<String> {
-    let trimmed = locale.trim();
-    if trimmed.is_empty() {
-        return vec!["en-US".to_owned(), "en".to_owned()];
-    }
-
-    let normalized = trimmed.replace('_', "-");
+    let normalized = normalize_chromium_locale_static(locale);
     let primary = normalized
         .split('-')
         .next()
@@ -536,7 +741,7 @@ pub fn languages_for_locale(locale: &str) -> Vec<String> {
         .to_ascii_lowercase();
 
     let mut out = Vec::with_capacity(4);
-    push_unique(&mut out, normalized);
+    push_unique(&mut out, normalized.to_owned());
     if !primary.is_empty() {
         push_unique(&mut out, primary.clone());
     }
@@ -547,17 +752,41 @@ pub fn languages_for_locale(locale: &str) -> Vec<String> {
     out
 }
 
-/// Returns a human-readable warning if the country region in `locale` (e.g. `RU` in `ru-RU`)
-/// does not match the country of `timezone` (e.g. `US` in `America/New_York`).
-/// Returns `None` when countries match or when either side lacks a known country.
+/// Returns a human-readable warning if `locale` does not match the country of `timezone`
+/// (e.g. `ru-RU` or `ru` with `America/New_York`).
+/// Returns `None` when the normalized locale matches the timezone's country locale (e.g.
+/// `en-GB` with `Asia/Singapore`, `es-419` with `America/Mexico_City`, `de` with `Europe/Berlin`),
+/// or when either side lacks a known country.
 pub fn locale_timezone_mismatch(locale: &str, timezone: &str) -> Option<String> {
-    let locale_country = extract_locale_region(locale)?;
     let tz_country = country_for_timezone(timezone)?;
-    if locale_country.eq_ignore_ascii_case(tz_country) {
+    let normalized_locale = normalize_chromium_locale_static(locale);
+    if locale_for_country(tz_country) == Some(normalized_locale) {
+        return None;
+    }
+
+    if let Some(locale_country) = extract_locale_region(locale) {
+        if locale_country.eq_ignore_ascii_case(tz_country) {
+            return None;
+        }
+        return Some(format!(
+            "Locale '{locale}' (country {locale_country}) does not match timezone '{timezone}' (country {tz_country})"
+        ));
+    }
+
+    // Bare language tags (e.g. "ru", "de", "ja"): generic "en" is allowed anywhere,
+    // otherwise compare against the timezone country's expected primary language.
+    let trimmed = locale.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("en") {
+        return None;
+    }
+    let expected_for_tz = locale_for_country(tz_country)?;
+    let locale_primary = normalized_locale.split('-').next().unwrap_or("");
+    let expected_primary = expected_for_tz.split('-').next().unwrap_or("");
+    if locale_primary.eq_ignore_ascii_case(expected_primary) {
         None
     } else {
         Some(format!(
-            "Locale '{locale}' (country {locale_country}) does not match timezone '{timezone}' (country {tz_country})"
+            "Locale '{locale}' does not match timezone '{timezone}' (country {tz_country})"
         ))
     }
 }
@@ -732,60 +961,173 @@ mod tests {
             ("US", "en-US"),
             ("us", "en-US"),
             ("GB", "en-GB"),
-            ("DE", "de-DE"),
-            ("FR", "fr-FR"),
-            ("RU", "ru-RU"),
-            ("KZ", "ru-KZ"),
-            ("ID", "id-ID"),
-            ("SG", "en-SG"),
-            ("JP", "ja-JP"),
-            ("KR", "ko-KR"),
-            ("NL", "nl-NL"),
-            ("ES", "es-ES"),
-            ("IT", "it-IT"),
-            ("PL", "pl-PL"),
-            ("UA", "uk-UA"),
-            ("TR", "tr-TR"),
-            ("AE", "ar-AE"),
+            ("DE", "de"),
+            ("FR", "fr"),
+            ("RU", "ru"),
+            ("KZ", "ru"),
+            ("BY", "ru"),
+            ("ID", "id"),
+            ("SG", "en-GB"),
+            ("JP", "ja"),
+            ("KR", "ko"),
+            ("NL", "nl"),
+            ("ES", "es"),
+            ("IT", "it"),
+            ("PL", "pl"),
+            ("UA", "uk"),
+            ("TR", "tr"),
+            ("AE", "ar"),
             ("BR", "pt-BR"),
-            ("CA", "en-CA"),
-            ("AU", "en-AU"),
-            ("IN", "en-IN"),
-            ("TH", "th-TH"),
-            ("VN", "vi-VN"),
-            ("CZ", "cs-CZ"),
-            ("SE", "sv-SE"),
-            ("NO", "nb-NO"),
-            ("FI", "fi-FI"),
-            ("CH", "de-CH"),
-            ("AT", "de-AT"),
-            ("IL", "he-IL"),
-            ("MX", "es-MX"),
-            ("AR", "es-AR"),
-            ("HK", "zh-HK"),
+            ("CA", "en-GB"),
+            ("AU", "en-GB"),
+            ("IN", "en-GB"),
+            ("TH", "th"),
+            ("VN", "vi"),
+            ("CZ", "cs"),
+            ("SE", "sv"),
+            ("NO", "nb"),
+            ("FI", "fi"),
+            ("CH", "de"),
+            ("AT", "de"),
+            ("IL", "he"),
+            ("MX", "es-419"),
+            ("AR", "es-419"),
+            ("HK", "zh-TW"),
             ("TW", "zh-TW"),
             ("CN", "zh-CN"),
-            ("MY", "ms-MY"),
-            ("PH", "en-PH"),
-            ("GE", "ka-GE"),
-            ("AM", "hy-AM"),
-            ("BY", "be-BY"),
-            ("UZ", "uz-UZ"),
-            ("CY", "el-CY"),
-            ("GR", "el-GR"),
+            ("MY", "ms"),
+            ("PH", "en-US"),
+            ("GE", "en-US"),
+            ("AM", "en-US"),
+            ("UZ", "en-US"),
+            ("CY", "el"),
+            ("GR", "el"),
             ("PT", "pt-PT"),
-            ("BE", "nl-BE"),
-            ("DK", "da-DK"),
-            ("IE", "en-IE"),
-            ("NZ", "en-NZ"),
-            ("ZA", "en-ZA"),
+            ("BE", "nl"),
+            ("DK", "da"),
+            ("IE", "en-GB"),
+            ("NZ", "en-GB"),
+            ("ZA", "en-GB"),
+            ("JM", "en-GB"),
+            ("TT", "en-GB"),
+            ("BS", "en-GB"),
+            ("BB", "en-GB"),
+            ("BZ", "en-GB"),
+            ("GY", "en-GB"),
+            ("ME", "sr"),
         ];
         for (iso2, expected) in cases {
             assert_eq!(locale_for_country(iso2), Some(expected), "iso2={iso2}");
+            // Every country mapping must be idempotent under Chromium normalization.
+            assert_eq!(
+                normalize_chromium_locale(expected),
+                expected,
+                "locale_for_country({iso2}) must already be normalized"
+            );
         }
         assert_eq!(locale_for_country("XX"), None);
         assert_eq!(locale_for_country("USA"), None);
         assert_eq!(locale_for_country(""), None);
+    }
+
+    #[test]
+    fn normalize_chromium_locale_maps_rare_regional_and_base_locales_to_exact_chromium_packs() {
+        let cases = [
+            // 7 regional packs preserved 1-to-1 in Patched Chromium 155
+            ("en-US", "en-US"),
+            ("en-GB", "en-GB"),
+            ("es-419", "es-419"),
+            ("pt-BR", "pt-BR"),
+            ("pt-PT", "pt-PT"),
+            ("zh-CN", "zh-CN"),
+            ("zh-TW", "zh-TW"),
+            // Rare English regional tags -> en-GB / en-US (verified on Patched Chromium 155)
+            ("en-SG", "en-GB"),
+            ("en-IE", "en-GB"),
+            ("en-AU", "en-GB"),
+            ("en-CA", "en-GB"),
+            ("en-NZ", "en-GB"),
+            ("en-IN", "en-GB"),
+            ("en-ZA", "en-GB"),
+            ("en-JM", "en-GB"),
+            ("en-TT", "en-GB"),
+            ("en-GY", "en-GB"),
+            ("en-BS", "en-GB"),
+            ("en-BB", "en-GB"),
+            ("en-BZ", "en-GB"),
+            ("en-NG", "en-GB"),
+            ("en-KE", "en-GB"),
+            ("en-PH", "en-US"),
+            ("en-GU", "en-US"),
+            ("en", "en-US"),
+            // Latin American Spanish -> es-419; Spain -> es
+            ("es-MX", "es-419"),
+            ("es-AR", "es-419"),
+            ("es-CO", "es-419"),
+            ("es-ES", "es"),
+            ("es", "es"),
+            // Chinese script / Hong Kong / Macau
+            ("zh-HK", "zh-TW"),
+            ("zh-MO", "zh-TW"),
+            ("zh-Hant-TW", "zh-TW"),
+            ("zh-Hans-CN", "zh-CN"),
+            // Portuguese variants
+            ("pt-AO", "pt-PT"),
+            ("pt-MZ", "pt-PT"),
+            ("pt", "pt-BR"),
+            // Single-subtag Chromium packs (V8/ICU strips region from these)
+            ("de-DE", "de"),
+            ("de-AT", "de"),
+            ("de-CH", "de"),
+            ("fr-FR", "fr"),
+            ("fr-CA", "fr"),
+            ("ru-RU", "ru"),
+            ("ru-KZ", "ru"),
+            ("ja-JP", "ja"),
+            ("ko-KR", "ko"),
+            ("id-ID", "id"),
+            ("th-TH", "th"),
+            ("vi-VN", "vi"),
+            ("tr-TR", "tr"),
+            ("pl-PL", "pl"),
+            ("nl-NL", "nl"),
+            ("it-IT", "it"),
+            ("uk-UA", "uk"),
+            ("ar-AE", "ar"),
+            ("he-IL", "he"),
+            ("nb-NO", "nb"),
+            ("no-NO", "nb"),
+            ("sr-ME", "sr"),
+            // Unsupported Chromium packs -> en-US
+            ("ka-GE", "en-US"),
+            ("hy-AM", "en-US"),
+            ("is-IS", "en-US"),
+            ("be-BY", "en-US"),
+            ("", "en-US"),
+            // Underscore / POSIX encoding tolerance
+            ("en_SG.UTF-8", "en-GB"),
+            ("de_DE.UTF-8", "de"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_chromium_locale(input),
+                expected,
+                "normalize_chromium_locale({input:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_utf8_locale_produces_valid_utf8_env_tags() {
+        assert_eq!(posix_utf8_locale("en-SG"), "en_GB.UTF-8");
+        assert_eq!(posix_utf8_locale("en-US"), "en_US.UTF-8");
+        assert_eq!(posix_utf8_locale("de"), "de_DE.UTF-8");
+        assert_eq!(posix_utf8_locale("de-DE"), "de_DE.UTF-8");
+        assert_eq!(posix_utf8_locale("ru"), "ru_RU.UTF-8");
+        assert_eq!(posix_utf8_locale("ja"), "ja_JP.UTF-8");
+        assert_eq!(posix_utf8_locale("es-419"), "es_MX.UTF-8");
+        assert_eq!(posix_utf8_locale("zh-CN"), "zh_CN.UTF-8");
+        assert_eq!(posix_utf8_locale("zh-HK"), "zh_TW.UTF-8");
     }
 
     #[test]
@@ -822,15 +1164,19 @@ mod tests {
     fn locale_for_country_or_tz_prioritizes_country_then_tz_then_en_us() {
         assert_eq!(
             locale_for_country_or_tz(Some("DE"), Some("America/New_York")),
-            "de-DE"
+            "de"
         );
         assert_eq!(
             locale_for_country_or_tz(None, Some("Asia/Makassar")),
-            "id-ID"
+            "id"
+        );
+        assert_eq!(
+            locale_for_country_or_tz(Some("SG"), Some("Asia/Singapore")),
+            "en-GB"
         );
         assert_eq!(
             locale_for_country_or_tz(Some("ZZ"), Some("Europe/Kiev")),
-            "uk-UA"
+            "uk"
         );
         assert_eq!(locale_for_country_or_tz(None, None), "en-US");
         assert_eq!(locale_for_country_or_tz(None, Some("Etc/UTC")), "en-US");
@@ -840,13 +1186,22 @@ mod tests {
     fn languages_for_locale_formats_fallbacks_correctly() {
         assert_eq!(
             languages_for_locale("ru-RU"),
-            vec!["ru-RU", "ru", "en-US", "en"]
+            vec!["ru", "en-US", "en"]
+        );
+        assert_eq!(
+            languages_for_locale("ru"),
+            vec!["ru", "en-US", "en"]
         );
         assert_eq!(languages_for_locale("en-US"), vec!["en-US", "en"]);
         assert_eq!(languages_for_locale("en-GB"), vec!["en-GB", "en"]);
+        assert_eq!(languages_for_locale("en-SG"), vec!["en-GB", "en"]);
+        assert_eq!(
+            languages_for_locale("es-MX"),
+            vec!["es-419", "es", "en-US", "en"]
+        );
         assert_eq!(
             languages_for_locale("zh-Hans-CN"),
-            vec!["zh-Hans-CN", "zh", "en-US", "en"]
+            vec!["zh-CN", "zh", "en-US", "en"]
         );
         assert_eq!(languages_for_locale(""), vec!["en-US", "en"]);
     }
@@ -854,7 +1209,13 @@ mod tests {
     #[test]
     fn locale_timezone_mismatch_warns_only_on_real_discrepancy() {
         assert!(locale_timezone_mismatch("en-US", "America/New_York").is_none());
+        assert!(locale_timezone_mismatch("en-GB", "Asia/Singapore").is_none());
+        assert!(locale_timezone_mismatch("en-GB", "Australia/Sydney").is_none());
+        assert!(locale_timezone_mismatch("es-419", "America/Mexico_City").is_none());
         assert!(locale_timezone_mismatch("ru-RU", "Europe/Moscow").is_none());
+        assert!(locale_timezone_mismatch("ru", "Europe/Moscow").is_none());
+        assert!(locale_timezone_mismatch("de", "Europe/Berlin").is_none());
+        assert!(locale_timezone_mismatch("de-DE", "Europe/Berlin").is_none());
         assert!(locale_timezone_mismatch("id-ID", "Asia/Makassar").is_none());
         assert!(locale_timezone_mismatch("zh-Hans-CN", "Asia/Shanghai").is_none());
         assert!(locale_timezone_mismatch("en", "Europe/Berlin").is_none());
@@ -865,6 +1226,11 @@ mod tests {
         assert!(warn.contains("RU"));
         assert!(warn.contains("US"));
         assert!(warn.contains("America/New_York"));
+
+        let warn_bare = locale_timezone_mismatch("ru", "America/New_York")
+            .expect("expected mismatch warning for bare ru in US");
+        assert!(warn_bare.contains("US"));
+        assert!(warn_bare.contains("America/New_York"));
     }
 
     #[test]

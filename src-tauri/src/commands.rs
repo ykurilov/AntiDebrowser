@@ -413,18 +413,18 @@ pub(crate) async fn check_proxy_spec_impl(
     .await;
 
     if let Some(ref mut geo) = result.geo {
-        let locale_missing = geo
+        let normalized_existing = geo
             .locale
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-        if locale_missing {
-            geo.locale = Some(locale::locale_for_country_or_tz(
+            .filter(|s| !s.is_empty())
+            .map(locale::normalize_chromium_locale);
+        geo.locale = Some(normalized_existing.unwrap_or_else(|| {
+            locale::locale_for_country_or_tz(
                 geo.country_code.as_deref(),
                 geo.timezone.as_deref(),
-            ));
-        }
+            )
+        }));
     }
 
     if let Some(pid) = profile_id

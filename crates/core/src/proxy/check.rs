@@ -799,7 +799,7 @@ mod tests {
         let geo = res.geo.expect("geoip populated via relay");
         assert_eq!(geo.country_code.as_deref(), Some("DE"));
         assert_eq!(geo.timezone.as_deref(), Some("Europe/Berlin"));
-        assert_eq!(geo.locale.as_deref(), Some("de-DE"));
+        assert_eq!(geo.locale.as_deref(), Some("de"));
     }
 
     #[tokio::test]

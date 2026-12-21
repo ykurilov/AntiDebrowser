@@ -394,7 +394,7 @@ pub fn regenerate_fingerprint_with_seed(
     let resolved_locale = locale_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+        .map(locale::normalize_chromium_locale)
         .unwrap_or_else(|| locale::locale_for_country_or_tz(None, Some(&tz)));
 
     let languages = locale::languages_for_locale(&resolved_locale);
@@ -1103,8 +1103,8 @@ mod tests {
             assert!(fp1.hardware_concurrency >= 2);
             assert_eq!(fp1.device_memory, 8);
             assert_eq!(fp1.timezone, "Europe/Berlin");
-            assert_eq!(fp1.locale, "de-DE");
-            assert_eq!(fp1.languages, vec!["de-DE", "de", "en-US", "en"]);
+            assert_eq!(fp1.locale, "de");
+            assert_eq!(fp1.languages, vec!["de", "en-US", "en"]);
             assert!(fp1.geolocation.is_some());
             assert!(fp1.canvas_noise);
             assert!(fp1.audio_noise);

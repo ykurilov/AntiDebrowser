@@ -379,74 +379,15 @@ where
     }
 }
 
-/// Compact offline ISO-3166-1 alpha-2 -> BCP-47 locale fallback mapping.
-/// Higher layers may further enrich this using `crate::locale`.
+/// Compact offline ISO-3166-1 alpha-2 -> Chromium-consistent BCP-47 locale fallback mapping.
+/// Delegates to `crate::locale::locale_for_country` (with legacy `"UK"` alias support) so GeoIP
+/// results always match Chromium's supported `.lproj`/V8/ICU locales.
 pub fn fallback_locale_for_country(iso2: &str) -> Option<&'static str> {
-    match iso2.trim().to_ascii_uppercase().as_str() {
-        "US" => Some("en-US"),
-        "GB" | "UK" => Some("en-GB"),
-        "CA" => Some("en-CA"),
-        "AU" => Some("en-AU"),
-        "NZ" => Some("en-NZ"),
-        "IE" => Some("en-IE"),
-        "SG" => Some("en-SG"),
-        "ZA" => Some("en-ZA"),
-        "IN" => Some("en-IN"),
-        "PH" => Some("en-PH"),
-        "DE" => Some("de-DE"),
-        "AT" => Some("de-AT"),
-        "CH" => Some("de-CH"),
-        "FR" => Some("fr-FR"),
-        "BE" => Some("nl-BE"),
-        "NL" => Some("nl-NL"),
-        "ES" => Some("es-ES"),
-        "MX" => Some("es-MX"),
-        "AR" => Some("es-AR"),
-        "CL" => Some("es-CL"),
-        "CO" => Some("es-CO"),
-        "IT" => Some("it-IT"),
-        "PT" => Some("pt-PT"),
-        "BR" => Some("pt-BR"),
-        "RU" => Some("ru-RU"),
-        "KZ" => Some("ru-KZ"),
-        "BY" => Some("ru-BY"),
-        "UA" => Some("uk-UA"),
-        "PL" => Some("pl-PL"),
-        "CZ" => Some("cs-CZ"),
-        "SK" => Some("sk-SK"),
-        "HU" => Some("hu-HU"),
-        "RO" => Some("ro-RO"),
-        "BG" => Some("bg-BG"),
-        "HR" => Some("hr-HR"),
-        "SI" => Some("sl-SI"),
-        "RS" => Some("sr-RS"),
-        "GR" => Some("el-GR"),
-        "CY" => Some("el-CY"),
-        "SE" => Some("sv-SE"),
-        "NO" => Some("nb-NO"),
-        "FI" => Some("fi-FI"),
-        "DK" => Some("da-DK"),
-        "EE" => Some("et-EE"),
-        "LV" => Some("lv-LV"),
-        "LT" => Some("lt-LT"),
-        "TR" => Some("tr-TR"),
-        "IL" => Some("he-IL"),
-        "AE" => Some("ar-AE"),
-        "SA" => Some("ar-SA"),
-        "JP" => Some("ja-JP"),
-        "KR" => Some("ko-KR"),
-        "CN" => Some("zh-CN"),
-        "TW" => Some("zh-TW"),
-        "HK" => Some("zh-HK"),
-        "ID" => Some("id-ID"),
-        "TH" => Some("th-TH"),
-        "VN" => Some("vi-VN"),
-        "MY" => Some("ms-MY"),
-        "GE" => Some("ka-GE"),
-        "AM" => Some("hy-AM"),
-        "UZ" => Some("uz-UZ"),
-        _ => None,
+    let trimmed = iso2.trim();
+    if trimmed.eq_ignore_ascii_case("UK") {
+        return crate::locale::locale_for_country("GB");
     }
+    crate::locale::locale_for_country(trimmed)
 }
 
 #[cfg(test)]
@@ -521,7 +462,7 @@ mod tests {
         assert_eq!(info.source, "geojs");
         assert_eq!(info.city.as_deref(), Some("Frankfurt"));
         assert_eq!(info.country_code.as_deref(), Some("DE"));
-        assert_eq!(info.locale.as_deref(), Some("de-DE"));
+        assert_eq!(info.locale.as_deref(), Some("de"));
         assert_eq!(info.latitude, Some(50.1109));
     }
 
@@ -604,7 +545,7 @@ mod tests {
         assert_eq!(info.source, "v6.ipinfo");
         assert_eq!(info.ip, "2001:db8::1");
         assert_eq!(info.country_code.as_deref(), Some("NL"));
-        assert_eq!(info.locale.as_deref(), Some("nl-NL"));
+        assert_eq!(info.locale.as_deref(), Some("nl"));
         assert_eq!(info.latitude, Some(52.3676));
         assert_eq!(info.longitude, Some(4.9041));
         assert_eq!(v6_hits.load(Ordering::SeqCst), 1);

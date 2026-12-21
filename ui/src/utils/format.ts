@@ -318,11 +318,14 @@ export function formatBytes(bytes: number): string {
 }
 
 export function languagesForLocale(locale: string): string[] {
-  const clean = locale.trim();
+  const clean = locale.trim().replace(/_/g, "-");
   if (!clean) return ["en-US", "en"];
-  const primary = clean.split("-")[0] ?? "en";
-  if (primary.toLowerCase() === "en") {
-    return clean === "en" ? ["en-US", "en"] : [clean, "en"];
+  const primary = (clean.split("-")[0] ?? "en").toLowerCase();
+  if (primary === "en") {
+    return clean.toLowerCase() === "en" ? ["en-US", "en"] : [clean, "en"];
   }
-  return [clean, primary, "en-US", "en"];
+  const out = [clean];
+  if (primary && !out.includes(primary)) out.push(primary);
+  out.push("en-US", "en");
+  return out;
 }

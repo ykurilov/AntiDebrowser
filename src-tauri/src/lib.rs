@@ -683,7 +683,7 @@ mod tests {
         assert!(fp.seed >= 1);
         assert_eq!(fp.platform_os, PlatformOs::Windows);
         assert_eq!(fp.timezone, "Europe/Berlin");
-        assert_eq!(fp.locale, "de-DE");
+        assert_eq!(fp.locale, "de");
         assert!(fp.user_agent.contains("Windows NT 10.0"));
 
         // Locale/timezone mismatch helper

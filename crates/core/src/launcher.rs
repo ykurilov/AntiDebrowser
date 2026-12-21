@@ -242,10 +242,11 @@ pub fn build_chromium_command_spec(
     extension_dirs: &[PathBuf],
     headless: bool,
     has_session: bool,
-    exit_ip: Option<&str>,
+    _exit_ip: Option<&str>,
     host_cores: u32,
 ) -> ChromiumCommandSpec {
-    let locale_utf8 = locale_to_utf8_env(&profile.fingerprint.locale);
+    let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
+    let locale_utf8 = locale_to_utf8_env(&effective_locale);
     let env_set = vec![
         ("GOOGLE_API_KEY".to_owned(), "no".to_owned()),
         ("TZ".to_owned(), profile.fingerprint.timezone.clone()),
@@ -291,7 +292,7 @@ pub fn build_chromium_command_spec(
         format!("--disk-cache-size={DISK_CACHE_SIZE_BYTES}"),
         format!("--window-size={win_w},{win_h}"),
         "--window-position=0,0".to_owned(),
-        format!("--lang={}", profile.fingerprint.locale),
+        format!("--lang={effective_locale}"),
         format!(
             "--force-webrtc-ip-handling-policy={}",
             effective_webrtc.as_chromium_flag_value()
@@ -343,19 +344,22 @@ pub fn build_chromium_command_spec(
             profile.fingerprint.timezone
         ));
         args.push(format!(
-            "--fingerprint-locale={}",
-            profile.fingerprint.locale
+            "--fingerprint-locale={effective_locale}"
         ));
         args.push(format!(
             "--fingerprint-hardware-concurrency={clamped_cores}"
         ));
         args.push("--fingerprint-noise".to_owned());
 
-        if runtime.capabilities.supports_native_webrtc_ip {
-            if let Some(ip) = exit_ip.map(str::trim).filter(|s| !s.is_empty()) {
-                args.push(format!("--fingerprint-webrtc-ip={ip}"));
-            }
-        }
+        // Intentionally do NOT emit `--fingerprint-webrtc-ip=<exit_ip>` until upstream
+        // `aliasmode-chromium` fixes ICE `foundation` hashing: live A/B testing on Patched
+        // Chromium 155 confirmed that `--fingerprint-webrtc-ip` emits `typ host` candidates
+        // whose `foundation` is still hashed from the host's real RFC 1918 LAN IP (allowing
+        // CreepJS to recover `192.168.x.x` / `10.x.x.x` and BrowserLeaks to flag a local IP
+        // exposure), whereas pure `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`
+        // + MV3 privacy shield produces 0 candidates and 0 leaks.
+        let _ = runtime.capabilities.supports_native_webrtc_ip;
+
         if runtime.capabilities.supports_native_window_label && !profile.name.trim().is_empty() {
             args.push(format!("--aliasmode-window-label={}", profile.name.trim()));
         }
@@ -606,20 +610,26 @@ impl Launcher {
         let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
 
         let effective_webrtc = effective_webrtc_policy(&profile);
+        let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
+        let effective_languages =
+            effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
 
         // Prepare Default/Preferences atomically (repairs corrupt prefs, cleans Singleton*, disables browser sign-in).
         prepare_profile_preferences(
             &user_data_dir,
             effective_webrtc,
-            &profile.fingerprint.languages,
+            &effective_languages,
             true,
         )?;
 
-        // Generate built-in MV3 stealth & WebRTC privacy shield extension.
+        // Generate built-in MV3 stealth & WebRTC privacy shield extension using normalized locale/languages.
+        let mut launch_fp = profile.fingerprint.clone();
+        launch_fp.locale = effective_locale;
+        launch_fp.languages = effective_languages;
         let builtin_ext_dir = user_data_dir.join("_antidebrowser_stealth");
         generate_stealth_extension(
             &builtin_ext_dir,
-            &profile.fingerprint,
+            &launch_fp,
             effective_webrtc,
             runtime.capabilities.supports_native_fingerprint_flags,
         )?;
@@ -1750,18 +1760,18 @@ impl Launcher {
         mut geo: GeoIpInfo,
         explicit_sync: bool,
     ) {
-        let locale_missing = geo
+        let normalized_existing_locale = geo
             .locale
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-        if locale_missing {
-            geo.locale = Some(locale::locale_for_country_or_tz(
+            .filter(|s| !s.is_empty())
+            .map(locale::normalize_chromium_locale);
+        geo.locale = Some(normalized_existing_locale.unwrap_or_else(|| {
+            locale::locale_for_country_or_tz(
                 geo.country_code.as_deref(),
                 geo.timezone.as_deref(),
-            ));
-        }
+            )
+        }));
 
         if !profile.fingerprint.timezone_manual {
             if let Some(tz) = geo
@@ -2101,19 +2111,19 @@ fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
 }
 
 fn locale_to_utf8_env(locale_tag: &str) -> String {
-    let trimmed = locale_tag.trim();
-    if trimmed.is_empty() {
-        return "en_US.UTF-8".to_owned();
-    }
-    if trimmed.contains(".UTF-8") || trimmed.contains(".utf8") {
-        return trimmed.replace('-', "_");
-    }
-    let normalized = trimmed.replace('-', "_");
-    if normalized.contains('_') {
-        format!("{normalized}.UTF-8")
+    locale::posix_utf8_locale(locale_tag).to_owned()
+}
+
+/// Ensures launch-time `intl.accept_languages` and stealth `navigator.languages` start with
+/// the normalized Chromium locale (fixing legacy SQLite profiles stored with e.g. `en-SG` or `de-DE`).
+fn effective_launch_languages(effective_locale: &str, stored_languages: &[String]) -> Vec<String> {
+    if stored_languages
+        .first()
+        .is_some_and(|first| first == effective_locale)
+    {
+        stored_languages.to_vec()
     } else {
-        let full = locale::locale_for_country(&normalized.to_uppercase()).unwrap_or("en-US");
-        format!("{}.UTF-8", full.replace('-', "_"))
+        locale::languages_for_locale(effective_locale)
     }
 }
 
@@ -2485,15 +2495,93 @@ mod tests {
             .args
             .contains(&"--restore-last-session".to_owned()));
         assert!(patched_spec.args.contains(&"--fingerprint-noise".to_owned()));
+        assert!(
+            !patched_spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("--fingerprint-webrtc-ip=")),
+            "--fingerprint-webrtc-ip must NOT be emitted while upstream computes ICE foundation from real LAN IP"
+        );
         assert!(patched_spec
             .args
-            .contains(&"--fingerprint-webrtc-ip=203.0.113.42".to_owned()));
+            .contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned()));
         assert!(patched_spec
             .args
             .contains(&"--fingerprint-hardware-concurrency=4".to_owned()));
         assert!(patched_spec
             .args
             .contains(&"--aliasmode-window-label=Spec Profile".to_owned()));
+
+        // Legacy profile stored with rare regional locale (e.g. en-SG) must normalize at launch
+        // across --lang, --fingerprint-locale, LANG, LC_ALL, and effective_launch_languages.
+        let mut legacy_sg_profile = high_core_profile.clone();
+        legacy_sg_profile.fingerprint.locale = "en-SG".to_owned();
+        legacy_sg_profile.fingerprint.languages = vec!["en-SG".to_owned(), "en".to_owned()];
+
+        let sg_spec = build_chromium_command_spec(
+            &patched_rt,
+            &legacy_sg_profile,
+            &user_dir,
+            9458,
+            Some(51234),
+            &ext_dirs,
+            false,
+            false,
+            Some("203.0.113.42"),
+            8,
+        );
+        assert!(sg_spec.args.contains(&"--lang=en-GB".to_owned()));
+        assert!(sg_spec.args.contains(&"--fingerprint-locale=en-GB".to_owned()));
+        assert!(sg_spec
+            .env_set
+            .iter()
+            .any(|(k, v)| k == "LANG" && v == "en_GB.UTF-8"));
+        assert!(sg_spec
+            .env_set
+            .iter()
+            .any(|(k, v)| k == "LC_ALL" && v == "en_GB.UTF-8"));
+        assert_eq!(
+            effective_launch_languages(
+                &locale::normalize_chromium_locale(&legacy_sg_profile.fingerprint.locale),
+                &legacy_sg_profile.fingerprint.languages
+            ),
+            vec!["en-GB", "en"]
+        );
+
+        // Single-subtag Chromium pack (e.g. de-DE -> de) keeps valid POSIX LANG/LC_ALL (de_DE.UTF-8).
+        let mut legacy_de_profile = high_core_profile.clone();
+        legacy_de_profile.fingerprint.locale = "de-DE".to_owned();
+        legacy_de_profile.fingerprint.languages = vec!["de-DE".to_owned(), "de".to_owned()];
+
+        let de_spec = build_chromium_command_spec(
+            &patched_rt,
+            &legacy_de_profile,
+            &user_dir,
+            9459,
+            None,
+            &ext_dirs,
+            false,
+            false,
+            None,
+            8,
+        );
+        assert!(de_spec.args.contains(&"--lang=de".to_owned()));
+        assert!(de_spec.args.contains(&"--fingerprint-locale=de".to_owned()));
+        assert!(de_spec
+            .env_set
+            .iter()
+            .any(|(k, v)| k == "LANG" && v == "de_DE.UTF-8"));
+        assert!(de_spec
+            .env_set
+            .iter()
+            .any(|(k, v)| k == "LC_ALL" && v == "de_DE.UTF-8"));
+        assert_eq!(
+            effective_launch_languages(
+                &locale::normalize_chromium_locale(&legacy_de_profile.fingerprint.locale),
+                &legacy_de_profile.fingerprint.languages
+            ),
+            vec!["de", "en-US", "en"]
+        );
 
         let patched_windowed_spec = build_chromium_command_spec(
             &patched_rt,

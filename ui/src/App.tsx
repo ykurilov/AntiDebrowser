@@ -983,6 +983,7 @@ export function App() {
           key={selectedProfile.id}
           profile={selectedProfile}
           runtime={runtimeById[selectedProfile.id]}
+          activeRuntime={activeRuntime}
           groups={groups}
           extensions={extensions}
           dataDir={settings.data_dir}
