@@ -3,8 +3,12 @@
 //! Strict stdio discipline:
 //! - stdout is reserved EXCLUSIVELY for newline-delimited JSON-RPC 2.0 responses.
 //! - All tracing/diagnostic logs go strictly to stderr.
-//! - On stdin EOF, SIGTERM or SIGINT, shuts down cleanly and closes ONLY profiles owned by this
-//!   MCP connection (never closing `keep_open`, user-opened or since-relaunched profiles).
+//! - On stdin EOF, SIGTERM or SIGINT, shuts down cleanly:
+//!   - Closes ONLY profiles owned by this MCP connection (never closing `keep_open`, user-opened,
+//!     or since-relaunched profiles).
+//!   - For profiles that remain open (`keep_open` or opened externally), closes ONLY the tabs
+//!     created by this MCP session (`owned_tab_ids`) via `Target.closeTarget`, leaving user and
+//!     other-agent tabs untouched.
 
 use antidebrowser_mcp::protocol::McpServer;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};

@@ -40,6 +40,16 @@ impl FakeLocalApi {
     where
         F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
     {
+        Self::start_with_default(None, handler).await
+    }
+
+    pub async fn start_with_default<F>(
+        default_agent_profile_id: Option<String>,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind fake api");
         let port = listener.local_addr().expect("addr").port();
         let data_dir = std::env::temp_dir().join(format!(
@@ -64,11 +74,13 @@ impl FakeLocalApi {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler: Arc<Handler> = Arc::new(handler);
         let recorded = requests.clone();
+        let default_id = Arc::new(default_agent_profile_id);
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
                 let handler = handler.clone();
                 let recorded = recorded.clone();
-                tokio::spawn(serve_http(sock, handler, recorded));
+                let default_id = default_id.clone();
+                tokio::spawn(serve_http(sock, handler, recorded, default_id));
             }
         });
 
@@ -95,14 +107,19 @@ async fn serve_http(
     mut sock: TcpStream,
     handler: Arc<Handler>,
     recorded: Arc<Mutex<Vec<(String, Value)>>>,
+    default_agent_profile_id: Arc<Option<String>>,
 ) {
     let Some((route, body)) = read_http_request(&mut sock).await else {
         return;
     };
     if route == "GET /v1/health" {
         let health = json!({
-            "ok": true, "app_version": "test", "pid": 1,
-            "generation": "g", "active_profiles": 0
+            "ok": true,
+            "app_version": "test",
+            "pid": 1,
+            "generation": "g",
+            "active_profiles": 0,
+            "default_agent_profile_id": default_agent_profile_id.as_ref(),
         });
         write_http_json(&mut sock, 200, &health).await;
         return;
@@ -216,18 +233,24 @@ pub struct FakeCdpOptions {
     pub hang_wait_checks: bool,
 }
 
-#[derive(Default)]
 struct FakePageState {
     loaded: bool,
     title: String,
+    targets: Vec<(String, String, String)>,
+    next_target_num: usize,
+    closed_targets: Vec<String>,
 }
 
-/// Minimal fake CDP endpoint with one page target `T1` attached as session `S1`.
+/// Minimal fake CDP endpoint with an initial page target `T1` attached as session `S1`,
+/// plus dynamic `Target.createTarget` / `Target.closeTarget` and event injection for unit tests.
 pub struct FakeCdp {
     pub ws_url: String,
     methods: Arc<Mutex<Vec<String>>>,
+    commands: Arc<Mutex<Vec<Value>>>,
+    page: Arc<Mutex<FakePageState>>,
     connections: Arc<AtomicUsize>,
     drop_all: Arc<Notify>,
+    event_tx: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl FakeCdp {
@@ -236,34 +259,74 @@ impl FakeCdp {
         let port = listener.local_addr().expect("addr").port();
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/fake-{}", uuid::Uuid::new_v4());
         let methods = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
         let drop_all = Arc::new(Notify::new());
+        let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(2048);
         let page = Arc::new(Mutex::new(FakePageState {
             loaded: true,
             title: "Old".to_owned(),
+            targets: vec![(
+                "T1".to_owned(),
+                "Fake".to_owned(),
+                "https://fake.test/".to_owned(),
+            )],
+            next_target_num: 2,
+            closed_targets: Vec::new(),
         }));
 
-        let (m, c, d) = (methods.clone(), connections.clone(), drop_all.clone());
+        let (m, cmds, c, d, p, ev_tx) = (
+            methods.clone(),
+            commands.clone(),
+            connections.clone(),
+            drop_all.clone(),
+            page.clone(),
+            event_tx.clone(),
+        );
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
                 let Ok(ws) = tokio_tungstenite::accept_async(sock).await else {
                     continue;
                 };
                 c.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(serve_cdp(ws, options, m.clone(), d.clone(), page.clone()));
+                let ev_rx = ev_tx.subscribe();
+                tokio::spawn(serve_cdp(
+                    ws,
+                    options,
+                    m.clone(),
+                    cmds.clone(),
+                    d.clone(),
+                    p.clone(),
+                    ev_rx,
+                ));
             }
         });
 
         Self {
             ws_url,
             methods,
+            commands,
+            page,
             connections,
             drop_all,
+            event_tx,
         }
     }
 
     pub fn methods(&self) -> Vec<String> {
         self.methods.lock().unwrap().clone()
+    }
+
+    pub fn commands(&self) -> Vec<Value> {
+        self.commands.lock().unwrap().clone()
+    }
+
+    pub fn closed_targets(&self) -> Vec<String> {
+        self.page.lock().unwrap().closed_targets.clone()
+    }
+
+    pub fn emit_event(&self, event: Value) {
+        let _ = self.event_tx.send(event);
     }
 
     pub fn connections(&self) -> usize {
@@ -280,14 +343,27 @@ async fn serve_cdp(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     options: FakeCdpOptions,
     methods: Arc<Mutex<Vec<String>>>,
+    commands: Arc<Mutex<Vec<Value>>>,
     drop_all: Arc<Notify>,
     page: Arc<Mutex<FakePageState>>,
+    mut event_rx: tokio::sync::broadcast::Receiver<Value>,
 ) {
     let (mut tx, mut rx) = ws.split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     loop {
         tokio::select! {
             _ = drop_all.notified() => return,
+            ev_res = event_rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if tx.send(Message::Text(ev.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
             Some(msg) = out_rx.recv() => {
                 if tx.send(Message::Text(msg.to_string().into())).await.is_err() {
                     return;
@@ -298,6 +374,7 @@ async fn serve_cdp(
                 let Ok(cmd) = serde_json::from_str::<Value>(text.as_ref()) else { continue };
                 let method = cmd["method"].as_str().unwrap_or("").to_owned();
                 methods.lock().unwrap().push(method.clone());
+                commands.lock().unwrap().push(cmd.clone());
                 for reply in fake_cdp_replies(&cmd, &method, options, &page, &out_tx) {
                     if tx.send(Message::Text(reply.to_string().into())).await.is_err() {
                         return;
@@ -318,27 +395,92 @@ fn fake_cdp_replies(
     let id = cmd["id"].clone();
     let ok = |result: Value| json!({ "id": id, "result": result, "sessionId": cmd.get("sessionId") });
     match method {
-        "Target.getTargets" => vec![ok(json!({ "targetInfos": [
-            { "targetId": "T1", "type": "page", "title": "Fake", "url": "https://fake.test/" }
-        ]}))],
-        "Target.attachToTarget" => vec![ok(json!({ "sessionId": "S1" }))],
+        "Target.getTargets" => {
+            let st = page.lock().unwrap();
+            let infos: Vec<Value> = st
+                .targets
+                .iter()
+                .map(|(tid, title, url)| {
+                    json!({
+                        "targetId": tid,
+                        "type": "page",
+                        "title": title,
+                        "url": url,
+                    })
+                })
+                .collect();
+            vec![ok(json!({ "targetInfos": infos }))]
+        }
+        "Target.createTarget" => {
+            let url = cmd
+                .pointer("/params/url")
+                .and_then(Value::as_str)
+                .unwrap_or("about:blank")
+                .to_owned();
+            let mut st = page.lock().unwrap();
+            let tid = format!("T{}", st.next_target_num);
+            st.next_target_num += 1;
+            st.targets.push((tid.clone(), "New Tab".to_owned(), url));
+            vec![ok(json!({ "targetId": tid }))]
+        }
+        "Target.closeTarget" => {
+            if let Some(tid) = cmd.pointer("/params/targetId").and_then(Value::as_str) {
+                let mut st = page.lock().unwrap();
+                st.closed_targets.push(tid.to_owned());
+                st.targets.retain(|(id, _, _)| id != tid);
+            }
+            vec![ok(json!({ "success": true }))]
+        }
+        "Target.attachToTarget" => {
+            let tid = cmd
+                .pointer("/params/targetId")
+                .and_then(Value::as_str)
+                .unwrap_or("T1");
+            let sid = if tid == "T1" {
+                "S1".to_owned()
+            } else {
+                format!("S_{tid}")
+            };
+            vec![ok(json!({ "sessionId": sid }))]
+        }
+        "DOM.getDocument" => vec![ok(json!({ "root": { "nodeId": 1 } }))],
+        "DOM.querySelector" => vec![ok(json!({ "nodeId": 42 }))],
+        "DOM.querySelectorAll" => vec![ok(json!({ "nodeIds": [42] }))],
+        "DOM.describeNode" => vec![ok(json!({
+            "node": {
+                "nodeId": 42,
+                "nodeName": "INPUT",
+                "attributes": ["type", "file"]
+            }
+        }))],
+        "DOM.setFileInputFiles" => vec![ok(json!({}))],
         // "PNGDATA" in base64.
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
         "Page.enable" => {
             let mut out = Vec::new();
+            let sid = cmd
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("S1");
             if options.stale_load_event_on_page_enable {
-                out.push(json!({ "method": "Page.loadEventFired", "sessionId": "S1", "params": { "timestamp": 1.0 } }));
+                out.push(json!({ "method": "Page.loadEventFired", "sessionId": sid, "params": { "timestamp": 1.0 } }));
             }
             out.push(ok(json!({})));
             out
         }
-        "Runtime.enable" => vec![
-            // V8 replays stored console messages when Runtime is enabled.
-            json!({ "method": "Runtime.consoleAPICalled", "sessionId": "S1", "params": {
-                "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }]
-            }}),
-            ok(json!({})),
-        ],
+        "Runtime.enable" => {
+            let sid = cmd
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("S1");
+            vec![
+                // V8 replays stored console messages when Runtime is enabled.
+                json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": {
+                    "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }]
+                }}),
+                ok(json!({})),
+            ]
+        }
         "Page.navigate" => {
             {
                 let mut st = page.lock().unwrap();
@@ -347,6 +489,11 @@ fn fake_cdp_replies(
             let page = page.clone();
             let out_tx = out_tx.clone();
             let delay = options.navigation_delay_ms;
+            let sid = cmd
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("S1")
+                .to_owned();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 {
@@ -354,7 +501,7 @@ fn fake_cdp_replies(
                     st.loaded = true;
                     st.title = "New".to_owned();
                 }
-                let _ = out_tx.send(json!({ "method": "Page.loadEventFired", "sessionId": "S1", "params": { "timestamp": 2.0 } }));
+                let _ = out_tx.send(json!({ "method": "Page.loadEventFired", "sessionId": sid, "params": { "timestamp": 2.0 } }));
             });
             vec![ok(json!({ "frameId": "F1", "loaderId": "L1" }))]
         }
