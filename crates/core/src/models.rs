@@ -469,6 +469,8 @@ pub struct Profile {
     pub webrtc_policy: WebRtcPolicy,
     pub keep_open: bool,
     #[serde(default)]
+    pub block_agent_access: bool,
+    #[serde(default)]
     pub close_cleanup: CloseCleanupPolicy,
     pub extensions: Vec<String>,
     pub trashed_at: i64,
@@ -501,6 +503,8 @@ pub struct ProfileCreateInput {
     pub webrtc_policy: Option<WebRtcPolicy>,
     #[serde(default)]
     pub keep_open: bool,
+    #[serde(default)]
+    pub block_agent_access: bool,
     #[serde(default)]
     pub close_cleanup: Option<CloseCleanupPolicy>,
     #[serde(default)]
@@ -540,6 +544,8 @@ pub struct ProfileUpdateInput {
     pub webrtc_policy: Option<WebRtcPolicy>,
     #[serde(default)]
     pub keep_open: Option<bool>,
+    #[serde(default)]
+    pub block_agent_access: Option<bool>,
     #[serde(default)]
     pub close_cleanup: Option<CloseCleanupPolicy>,
     #[serde(default)]
@@ -910,6 +916,7 @@ mod tests {
             }),
             webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
             keep_open: true,
+            block_agent_access: true,
             close_cleanup: CloseCleanupPolicy {
                 clear_history: true,
                 clear_tabs: false,

@@ -181,6 +181,7 @@ export interface Profile {
   fp_verdict: FingerprintVerdict | null;
   webrtc_policy: WebRtcPolicy;
   keep_open: boolean;
+  block_agent_access: boolean;
   close_cleanup: CloseCleanupPolicy;
   extensions: string[];
   trashed_at: number;
@@ -203,6 +204,7 @@ export interface ProfileCreateInput {
   fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null;
   keep_open?: boolean;
+  block_agent_access?: boolean;
   close_cleanup?: CloseCleanupPolicy | null;
   extensions?: string[];
 }
@@ -223,6 +225,7 @@ export interface ProfileUpdateInput {
   fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null;
   keep_open?: boolean | null;
+  block_agent_access?: boolean | null;
   close_cleanup?: CloseCleanupPolicy | null;
   extensions?: string[] | null;
 }

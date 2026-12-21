@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Shield,
   ShieldAlert,
+  ShieldOff,
   Trash2,
   Wifi,
   X,
@@ -117,6 +118,9 @@ export function ProfileFormModal({
   );
   const [keepOpen, setKeepOpen] = useState(
     () => editingProfile?.keep_open ?? false,
+  );
+  const [blockAgentAccess, setBlockAgentAccess] = useState(
+    () => editingProfile?.block_agent_access ?? false,
   );
   const [closeCleanup, setCloseCleanup] = useState<CloseCleanupPolicy>(() => ({
     ...DEFAULT_CLOSE_CLEANUP,
@@ -394,6 +398,7 @@ export function ProfileFormModal({
           notes: notes.trim(),
           webrtc_policy: webrtcPolicy,
           keep_open: keepOpen,
+          block_agent_access: blockAgentAccess,
           close_cleanup: closeCleanup,
           extensions: selectedExtensions,
         };
@@ -451,6 +456,7 @@ export function ProfileFormModal({
           fingerprint,
           webrtc_policy: webrtcPolicy,
           keep_open: keepOpen,
+          block_agent_access: blockAgentAccess,
           close_cleanup: closeCleanup,
           extensions: selectedExtensions,
         });
@@ -481,6 +487,7 @@ export function ProfileFormModal({
     platformOs,
     webrtcPolicy,
     keepOpen,
+    blockAgentAccess,
     closeCleanup,
     selectedExtensions,
     tagsText,
@@ -876,6 +883,37 @@ export function ProfileFormModal({
                 ariaLabel="Постоянный профиль"
               />
             </div>
+          </div>
+
+          {/* 5a. Block Agent Access (MCP) */}
+          <div
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-hairline)",
+            }}
+            className="rounded-[12px] px-3 py-2.5 flex items-center justify-between gap-3"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <ShieldOff
+                  className="w-3.5 h-3.5 shrink-0"
+                  style={{
+                    color: blockAgentAccess
+                      ? "var(--warning-text)"
+                      : "var(--text-secondary)",
+                  }}
+                />
+                Запретить доступ агентам (MCP)
+              </div>
+              <p className="text-[11px] text-[var(--text-tertiary)]">
+                Скрыть профиль от ИИ-агентов и запретить подключение через MCP
+              </p>
+            </div>
+            <AppleSwitch
+              checked={blockAgentAccess}
+              onChange={setBlockAgentAccess}
+              ariaLabel="Запретить доступ агентам (MCP)"
+            />
           </div>
 
           {/* 5b. Close Cleanup Policy */}

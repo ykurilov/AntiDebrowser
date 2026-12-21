@@ -342,6 +342,7 @@ let mockProfiles: Profile[] = [
     },
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: true,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-cookie-editor", "ext-stealth-guard"],
     trashed_at: 0,
@@ -399,6 +400,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-cookie-editor", "ext-stealth-guard", "ext-ublock-lite"],
     trashed_at: 0,
@@ -443,6 +445,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-stealth-guard"],
     trashed_at: 0,
@@ -486,6 +489,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: [],
     trashed_at: 0,
@@ -510,6 +514,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "default_public_interface_only",
     keep_open: false,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-stealth-guard"],
     trashed_at: 0,
@@ -534,6 +539,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    block_agent_access: false,
     close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: [],
     trashed_at: NOW - 86400,
@@ -671,6 +677,7 @@ export const mockApi = {
       fp_verdict: null,
       webrtc_policy: input.webrtc_policy ?? mockSettings.default_webrtc_policy,
       keep_open: Boolean(input.keep_open),
+      block_agent_access: Boolean(input.block_agent_access),
       close_cleanup: input.close_cleanup
         ? { ...input.close_cleanup }
         : { ...DEFAULT_CLOSE_CLEANUP },
@@ -719,6 +726,10 @@ export const mockApi = {
         patch.keep_open !== undefined && patch.keep_open !== null
           ? patch.keep_open
           : current.keep_open,
+      block_agent_access:
+        patch.block_agent_access !== undefined && patch.block_agent_access !== null
+          ? patch.block_agent_access
+          : current.block_agent_access,
       close_cleanup:
         patch.close_cleanup !== undefined && patch.close_cleanup !== null
           ? { ...patch.close_cleanup }

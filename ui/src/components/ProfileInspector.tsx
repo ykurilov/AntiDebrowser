@@ -25,6 +25,7 @@ import {
   RotateCcw,
   Shield,
   ShieldAlert,
+  ShieldOff,
   Sparkles,
   Square,
   Trash2,
@@ -850,6 +851,44 @@ export function ProfileInspector({
                 disabled={isTrashed}
                 ariaLabel="Постоянный профиль"
                 onChange={(next) => void onSetKeepOpen(profile.id, next)}
+              />
+            </div>
+
+            {/* Block Agent Access (MCP) Card */}
+            <div
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                border: "1px solid var(--border-hairline)",
+              }}
+              className="rounded-[12px] p-3.5 flex items-start justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)]">
+                  <ShieldOff
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{
+                      color: profile.block_agent_access
+                        ? "var(--warning-text)"
+                        : "var(--text-secondary)",
+                    }}
+                  />
+                  Запретить доступ агентам (MCP)
+                </div>
+                <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                  Скрыть профиль от ИИ-агентов и запретить подключение через MCP.
+                </p>
+              </div>
+              <AppleSwitch
+                checked={Boolean(profile.block_agent_access)}
+                disabled={isTrashed}
+                ariaLabel="Запретить доступ агентам (MCP)"
+                onChange={(next) =>
+                  void onUpdateProfile(
+                    profile.id,
+                    { block_agent_access: next },
+                    true,
+                  )
+                }
               />
             </div>
 

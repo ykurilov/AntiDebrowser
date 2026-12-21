@@ -550,6 +550,7 @@ fn status_reason(status: u16) -> &'static str {
         201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -871,8 +872,27 @@ async fn route_request(req: HttpRequest, state: &LocalApiState) -> HttpResponse 
     }
 }
 
+fn agent_access_blocked_response() -> HttpResponse {
+    HttpResponse::error(
+        403,
+        "agent_access_blocked",
+        "Доступ к этому профилю закрыт для ИИ-агентов",
+    )
+}
+
 async fn handle_health(state: &LocalApiState) -> HttpResponse {
-    let active_profiles = state.launcher.runtime_views().await.len();
+    let views = state.launcher.runtime_views().await;
+    let active_profiles = views
+        .iter()
+        .filter(|v| {
+            !state
+                .store
+                .get_profile(&v.profile_id)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.block_agent_access)
+        })
+        .count();
     HttpResponse::json(
         200,
         &json!({
@@ -937,6 +957,9 @@ async fn handle_list_profiles(raw_query: Option<&str>, state: &LocalApiState) ->
 
     let mut out = Vec::with_capacity(profiles.len());
     for profile in profiles {
+        if profile.block_agent_access {
+            continue;
+        }
         if let Some(expected) = keep_open_exact {
             if profile.keep_open != expected {
                 continue;
@@ -989,6 +1012,7 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
         fingerprint: None,
         webrtc_policy: req.webrtc_policy,
         keep_open: req.keep_open.unwrap_or(false),
+        block_agent_access: false,
         close_cleanup: None,
         extensions: req.extensions.unwrap_or_default(),
         last_proxy_check: None,
@@ -1008,6 +1032,15 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
 }
 
 async fn handle_update_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+    match state.store.get_profile(id) {
+        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return HttpResponse::error(404, "not_found", format!("profile '{id}' not found"));
+        }
+        Err(err) => return map_store_error(err),
+    }
+
     let req: ApiUpdateProfileRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
@@ -1066,6 +1099,7 @@ async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse 
     let _guard = lock.lock().await;
 
     match state.store.get_profile(id) {
+        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
         Ok(Some(_)) => {}
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
         Err(err) => return map_store_error(err),
@@ -1096,6 +1130,15 @@ async fn handle_delete_profile(id: &str, state: &LocalApiState) -> HttpResponse 
 }
 
 async fn handle_open_profile(id: &str, body: &[u8], state: &LocalApiState) -> HttpResponse {
+    match state.store.get_profile(id) {
+        Ok(Some(p)) if p.block_agent_access => return agent_access_blocked_response(),
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return HttpResponse::error(404, "not_found", format!("profile '{id}' not found"));
+        }
+        Err(err) => return map_store_error(err),
+    }
+
     let req: ApiOpenProfileRequest = if body.is_empty() {
         ApiOpenProfileRequest::default()
     } else {
@@ -1167,11 +1210,14 @@ async fn handle_close_profile(id: &str, body: &[u8], state: &LocalApiState) -> H
         }
     };
 
-    let _profile = match state.store.get_profile(id) {
+    let profile = match state.store.get_profile(id) {
         Ok(Some(p)) => p,
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
         Err(err) => return map_store_error(err),
     };
+    if profile.block_agent_access {
+        return agent_access_blocked_response();
+    }
 
     match state
         .launcher
@@ -1198,6 +1244,9 @@ async fn handle_profile_status(id: &str, state: &LocalApiState) -> HttpResponse 
         Ok(None) => return HttpResponse::error(404, "not_found", format!("profile '{id}' not found")),
         Err(err) => return map_store_error(err),
     };
+    if profile.block_agent_access {
+        return agent_access_blocked_response();
+    }
 
     let view = state.launcher.runtime_view(id).await;
     let launch_rec = state.store.get_launch(id).ok().flatten();
@@ -1754,6 +1803,140 @@ mod tests {
         assert_eq!(second.status(), 409);
         let body: Value = second.json().await.expect("conflict json");
         assert_eq!(body["code"], "already_exists");
+
+        api.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_api_blocks_agent_access_profiles_everywhere() {
+        let (dir, store, api, client, auth) = start_test_api("block-agent").await;
+        let base = format!("http://127.0.0.1:{}", api.port());
+
+        let visible = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Visible Profile".to_owned(),
+                    block_agent_access: false,
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .expect("create visible");
+        let blocked = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Private Profile".to_owned(),
+                    block_agent_access: true,
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .expect("create blocked");
+
+        // 1. Blocked profile is excluded from GET /v1/profiles
+        let list: Value = client
+            .get(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("list json");
+        let items = list["profiles"].as_array().expect("profiles array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], visible.id);
+
+        // 2. GET /status, POST /open, POST /close, PATCH, DELETE all return 403 agent_access_blocked
+        for (label, resp) in [
+            (
+                "GET /status",
+                client
+                    .get(format!("{base}/v1/profiles/{}/status", blocked.id))
+                    .header("Authorization", &auth)
+                    .send()
+                    .await
+                    .expect("status"),
+            ),
+            (
+                "POST /open",
+                client
+                    .post(format!("{base}/v1/profiles/{}/open", blocked.id))
+                    .header("Authorization", &auth)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .expect("open"),
+            ),
+            (
+                "POST /close",
+                client
+                    .post(format!("{base}/v1/profiles/{}/close", blocked.id))
+                    .header("Authorization", &auth)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .expect("close"),
+            ),
+            (
+                "PATCH",
+                client
+                    .patch(format!("{base}/v1/profiles/{}", blocked.id))
+                    .header("Authorization", &auth)
+                    .json(&json!({ "name": "Hacked", "block_agent_access": false }))
+                    .send()
+                    .await
+                    .expect("patch"),
+            ),
+            (
+                "DELETE",
+                client
+                    .delete(format!("{base}/v1/profiles/{}", blocked.id))
+                    .header("Authorization", &auth)
+                    .send()
+                    .await
+                    .expect("delete"),
+            ),
+        ] {
+            assert_eq!(resp.status(), 403, "{label} must return 403");
+            let text = resp.text().await.expect("body text");
+            assert!(!text.contains("ws_url"), "{label} must not leak ws_url");
+            assert!(!text.contains("debug_port"), "{label} must not leak debug_port");
+            let body: Value = serde_json::from_str(&text).expect("error json");
+            assert_eq!(body["code"], "agent_access_blocked", "{label} error code");
+        }
+
+        // 3. Blocked profile remains untouched and still blocked in store
+        let still_blocked = store
+            .get_profile(&blocked.id)
+            .expect("get blocked")
+            .expect("blocked exists");
+        assert!(still_blocked.block_agent_access);
+        assert_eq!(still_blocked.name, "Private Profile");
+        assert_eq!(still_blocked.trashed_at, 0);
+
+        // 4. POST /v1/profiles ignores block_agent_access=true
+        let created_resp = client
+            .post(format!("{base}/v1/profiles"))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "Agent Created", "block_agent_access": true }))
+            .send()
+            .await
+            .expect("create via api");
+        assert_eq!(created_resp.status(), 201);
+        let created_json: Value = created_resp.json().await.expect("created json");
+        let created_id = created_json["profile"]["id"].as_str().expect("id");
+        let stored_created = store
+            .get_profile(created_id)
+            .expect("get created")
+            .expect("created exists");
+        assert!(
+            !stored_created.block_agent_access,
+            "agents must not create blocked profiles via Local API"
+        );
 
         api.shutdown().await;
         let _ = fs::remove_dir_all(&dir);

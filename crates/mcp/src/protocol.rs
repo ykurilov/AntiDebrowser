@@ -306,11 +306,15 @@ impl McpServer {
                 copy_opt_field(&args, &mut payload, "notes");
                 copy_opt_field(&args, &mut payload, "keep_open");
                 copy_opt_field(&args, &mut payload, "webrtc_policy");
-                let profile = self
-                    .bridge
-                    .update_profile(profile_id, payload)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let profile = match self.bridge.update_profile(profile_id, payload).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if err.is_agent_access_blocked() {
+                            self.revoke_blocked_profile(profile_id).await;
+                        }
+                        return Err(err.to_string());
+                    }
+                };
                 if let Some(meta) = self.profile_meta.get_mut(profile_id) {
                     meta.keep_open = profile.keep_open;
                     if profile.keep_open {
@@ -321,11 +325,15 @@ impl McpServer {
             }
             "antidebrowser_profile_delete" => {
                 let profile_id = req_str(&args, "profile_id")?;
-                let res = self
-                    .bridge
-                    .delete_profile(profile_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let res = match self.bridge.delete_profile(profile_id).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if err.is_agent_access_blocked() {
+                            self.revoke_blocked_profile(profile_id).await;
+                        }
+                        return Err(err.to_string());
+                    }
+                };
                 self.owned_profiles.remove(profile_id);
                 self.profile_meta.remove(profile_id);
                 if self.selected_profile_id.as_deref() == Some(profile_id) {
@@ -343,11 +351,19 @@ impl McpServer {
                     .get("sync_geoip")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let opened: OpenProfileResponse = self
+                let opened: OpenProfileResponse = match self
                     .bridge
                     .open_profile(profile_id, headless, sync_geoip)
                     .await
-                    .map_err(|e| e.to_string())?;
+                {
+                    Ok(o) => o,
+                    Err(err) => {
+                        if err.is_agent_access_blocked() {
+                            self.revoke_blocked_profile(profile_id).await;
+                        }
+                        return Err(err.to_string());
+                    }
+                };
 
                 self.selected_profile_id = Some(opened.profile_id.clone());
                 self.update_ownership_after_open(&opened);
@@ -376,11 +392,15 @@ impl McpServer {
             }
             "antidebrowser_browser_select" => {
                 let profile_id = req_str(&args, "profile_id")?;
-                let status = self
-                    .bridge
-                    .profile_status(profile_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let status = match self.bridge.profile_status(profile_id).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if err.is_agent_access_blocked() {
+                            self.revoke_blocked_profile(profile_id).await;
+                        }
+                        return Err(err.to_string());
+                    }
+                };
                 if status.state != "running" {
                     return Err(format!(
                         "profile '{}' is not running (state={}); call antidebrowser_browser_open first",
@@ -411,19 +431,30 @@ impl McpServer {
             }
             "antidebrowser_browser_status" => {
                 if let Some(pid) = opt_str(&args, "profile_id") {
-                    let status = self
-                        .bridge
-                        .profile_status(pid)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let status = match self.bridge.profile_status(pid).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if err.is_agent_access_blocked() {
+                                self.revoke_blocked_profile(pid).await;
+                            }
+                            return Err(err.to_string());
+                        }
+                    };
                     return Ok(tool_json_result(&json!({
                         "selected_profile_id": self.selected_profile_id,
                         "status": status,
                     })));
                 }
 
-                let active_status = if let Some(ref pid) = self.selected_profile_id {
-                    self.bridge.profile_status(pid).await.ok()
+                let active_status = if let Some(pid) = self.selected_profile_id.clone() {
+                    match self.bridge.profile_status(&pid).await {
+                        Ok(status) => Some(status),
+                        Err(err) if err.is_agent_access_blocked() => {
+                            self.revoke_blocked_profile(&pid).await;
+                            None
+                        }
+                        Err(_) => None,
+                    }
                 } else {
                     None
                 };
@@ -447,11 +478,15 @@ impl McpServer {
                 self.forget_session(&profile_id).await;
 
                 // Ownership is released only after a successful close, so `shutdown()` can retry.
-                let closed = self
-                    .bridge
-                    .close_profile(&profile_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let closed = match self.bridge.close_profile(&profile_id).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if err.is_agent_access_blocked() {
+                            self.revoke_blocked_profile(&profile_id).await;
+                        }
+                        return Err(err.to_string());
+                    }
+                };
                 self.owned_profiles.remove(&profile_id);
 
                 if closed.closed {
@@ -704,35 +739,56 @@ impl McpServer {
         }
     }
 
+    async fn revoke_blocked_profile(&mut self, profile_id: &str) {
+        self.forget_session(profile_id).await;
+        self.profile_meta.remove(profile_id);
+        self.owned_profiles.remove(profile_id);
+        if self.selected_profile_id.as_deref() == Some(profile_id) {
+            self.selected_profile_id = None;
+        }
+    }
+
     async fn active_cdp_session(&mut self) -> Result<&mut CdpBrowserSession, String> {
         let profile_id = self.selected_profile_id.clone().ok_or_else(|| {
             "no browser profile selected; call antidebrowser_browser_open or antidebrowser_browser_select first".to_owned()
         })?;
 
+        // Always verify live agent access via local loopback API so toggling `block_agent_access`
+        // immediately revokes any already-open CDP session.
+        let live_status = match self.bridge.profile_status(&profile_id).await {
+            Ok(status) => status,
+            Err(err) if err.is_agent_access_blocked() => {
+                self.revoke_blocked_profile(&profile_id).await;
+                return Err(err.to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+
         if !self.sessions.contains_key(&profile_id) {
             let (ws_url, debug_port) = if let Some(meta) = self.profile_meta.get(&profile_id) {
                 (meta.ws_url.clone(), meta.debug_port)
             } else {
-                let status = self
-                    .bridge
-                    .profile_status(&profile_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if status.state != "running" {
+                if live_status.state != "running" {
                     return Err(format!("profile '{profile_id}' is not running"));
                 }
-                (status.ws_url.unwrap_or_default(), status.debug_port)
+                (
+                    live_status.ws_url.unwrap_or_default(),
+                    live_status.debug_port,
+                )
             };
 
             let session = match CdpBrowserSession::connect(&ws_url, debug_port).await {
                 Ok(s) => s,
                 Err(CdpSessionError::Connection(_)) | Err(CdpSessionError::WebSocket(_)) => {
                     // Re-fetch fresh status from local API in case profile was restarted.
-                    let status = self
-                        .bridge
-                        .profile_status(&profile_id)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let status = match self.bridge.profile_status(&profile_id).await {
+                        Ok(s) => s,
+                        Err(err) if err.is_agent_access_blocked() => {
+                            self.revoke_blocked_profile(&profile_id).await;
+                            return Err(err.to_string());
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    };
                     if status.state != "running" {
                         return Err(format!("profile '{profile_id}' is no longer running"));
                     }
@@ -1633,6 +1689,82 @@ mod tests {
         assert!(inside.is_file());
 
         let _ = std::fs::remove_dir_all(&outside_dir);
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enabling_block_agent_access_mid_session_immediately_revokes_cdp_and_selection() {
+        use std::sync::atomic::AtomicBool;
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let blocked_flag = blocked.clone();
+
+        let fake = FakeLocalApi::start(move |route, _| {
+            let is_blocked = blocked_flag.load(Ordering::SeqCst);
+            if is_blocked && route.contains("/v1/profiles/p1") {
+                return FakeReply::Json(
+                    403,
+                    json!({
+                        "error": "Доступ к этому профилю закрыт для ИИ-агентов",
+                        "code": "agent_access_blocked"
+                    }),
+                );
+            }
+            match route {
+                "POST /v1/profiles/p1/open" => {
+                    FakeReply::Json(200, open_response(P1, &ws, true, false, 1))
+                }
+                "GET /v1/profiles/p1/status" => {
+                    FakeReply::Json(200, status_response(P1, Some(&ws)))
+                }
+                "POST /v1/profiles/p1/close" => {
+                    FakeReply::Json(200, close_response(P1, true, false))
+                }
+                _ => FakeReply::Json(404, json!({ "error": "nope", "code": "not_found" })),
+            }
+        })
+        .await;
+
+        let mut srv = server_for(&fake);
+
+        // 1. Open profile and establish an active CDP session.
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        let tabs = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(tabs["tabs"][0]["target_id"], "T1");
+        let methods_before = cdp.methods().len();
+
+        // 2. User enables block_agent_access on the fly.
+        blocked.store(true, Ordering::SeqCst);
+
+        // 3. Next browser_* call must immediately fail with agent_access_blocked without hitting CDP.
+        let denied = call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await;
+        assert_eq!(denied["isError"], true);
+        let denied_text = denied["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            denied_text.contains("agent_access_blocked"),
+            "expected agent_access_blocked error, got: {denied_text}"
+        );
+        assert_eq!(
+            cdp.methods().len(),
+            methods_before,
+            "CDP must not be called once profile is blocked"
+        );
+
+        // 4. Selection and cached session must be cleared immediately.
+        let status = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await);
+        assert!(status["selected_profile_id"].is_null());
+        assert_eq!(status["owned_profiles"], json!([]));
+
+        let after_clear = call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await;
+        assert_eq!(after_clear["isError"], true);
+        let after_text = after_clear["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            after_text.contains("no browser profile selected"),
+            "expected cleared selection, got: {after_text}"
+        );
+
         srv.shutdown().await;
     }
 }

@@ -53,6 +53,14 @@ pub enum BridgeError {
     InvalidJson(String),
 }
 
+impl BridgeError {
+    /// Returns `true` when the local API denied access because `block_agent_access` is enabled.
+    pub fn is_agent_access_blocked(&self) -> bool {
+        matches!(self, Self::Api { status: 403, .. })
+            || matches!(self, Self::Api { code, .. } if code == "agent_access_blocked")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HealthResponse {
     pub ok: bool,
@@ -634,8 +642,18 @@ mod tests {
             code: "unauthorized".to_owned(),
             message: String::new(),
         };
+        let forbidden = BridgeError::Api {
+            status: 403,
+            code: "agent_access_blocked".to_owned(),
+            message: "Доступ к этому профилю закрыт для ИИ-агентов".to_owned(),
+        };
+        assert!(forbidden.is_agent_access_blocked());
         assert!(is_safe_to_retry(&Method::POST, &connect));
         assert!(is_safe_to_retry(&Method::POST, &unauthorized));
+        assert!(!is_safe_to_retry(&Method::GET, &forbidden));
+        assert!(!is_safe_to_retry(&Method::POST, &forbidden));
+        assert!(!is_safe_to_retry(&Method::PATCH, &forbidden));
+        assert!(!is_safe_to_retry(&Method::DELETE, &forbidden));
         assert!(!is_safe_to_retry(&Method::POST, &after_send));
         assert!(!is_safe_to_retry(&Method::PATCH, &after_send));
         assert!(!is_safe_to_retry(&Method::DELETE, &after_send));

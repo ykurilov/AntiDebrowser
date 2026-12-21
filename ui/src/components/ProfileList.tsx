@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  ShieldOff,
   Square,
   Trash2,
 } from "lucide-react";
@@ -259,6 +260,19 @@ export function ProfileList({
                                 <Pin className="w-2.5 h-2.5" />
                               </span>
                             )}
+                            {profile.block_agent_access && (
+                              <span
+                                title="Доступ агентам (MCP) запрещён"
+                                style={{
+                                  backgroundColor: "var(--bg-segmented)",
+                                  color: "var(--text-secondary)",
+                                  border: "1px solid var(--border-hairline)",
+                                }}
+                                className="inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0"
+                              >
+                                <ShieldOff className="w-2.5 h-2.5" />
+                              </span>
+                            )}
                             {rt?.needs_restart && (
                               <span
                                 style={{
@@ -467,6 +481,21 @@ export function ProfileList({
                       >
                         <Pin className="w-2.5 h-2.5" />
                         Постоянный
+                      </span>
+                    )}
+
+                    {profile.block_agent_access && (
+                      <span
+                        title="Доступ агентам (MCP) запрещён"
+                        style={{
+                          backgroundColor: "var(--bg-segmented)",
+                          color: "var(--text-secondary)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-[2px] rounded-full text-[11px] font-medium"
+                      >
+                        <ShieldOff className="w-2.5 h-2.5" />
+                        Без MCP
                       </span>
                     )}
 

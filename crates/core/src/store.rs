@@ -165,6 +165,7 @@ impl Store {
                 fp_verdict_json TEXT,
                 webrtc_policy TEXT NOT NULL DEFAULT 'disable_non_proxied_udp',
                 keep_open INTEGER NOT NULL DEFAULT 0,
+                block_agent_access INTEGER NOT NULL DEFAULT 0,
                 close_cleanup_json TEXT NOT NULL DEFAULT '{}',
                 extensions_json TEXT NOT NULL DEFAULT '[]',
                 trashed_at INTEGER NOT NULL DEFAULT 0,
@@ -205,22 +206,30 @@ impl Store {
                 value_json TEXT NOT NULL
             );",
         )?;
-        let has_close_cleanup_col = {
+        let (has_close_cleanup_col, has_block_agent_access_col) = {
             let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
             let mut rows = stmt.query([])?;
-            let mut found = false;
+            let mut found_close_cleanup = false;
+            let mut found_block_agent_access = false;
             while let Some(row) = rows.next()? {
                 let col_name: String = row.get(1)?;
                 if col_name == "close_cleanup_json" {
-                    found = true;
-                    break;
+                    found_close_cleanup = true;
+                } else if col_name == "block_agent_access" {
+                    found_block_agent_access = true;
                 }
             }
-            found
+            (found_close_cleanup, found_block_agent_access)
         };
         if !has_close_cleanup_col {
             conn.execute(
                 "ALTER TABLE profiles ADD COLUMN close_cleanup_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
+        if !has_block_agent_access_col {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN block_agent_access INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -302,7 +311,7 @@ impl Store {
                 hardware_concurrency, locale, timezone, timezone_manual,
                 stealth_ext_enabled, fingerprint_json,
                 fp_expected_json, fp_observed_json, fp_verdict_json,
-                webrtc_policy, keep_open, close_cleanup_json, extensions_json,
+                webrtc_policy, keep_open, block_agent_access, close_cleanup_json, extensions_json,
                 trashed_at, created_at, updated_at, last_open_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
@@ -311,7 +320,7 @@ impl Store {
                 ?12, ?13, ?14, ?15,
                 ?16, ?17,
                 NULL, NULL, NULL,
-                ?18, ?19, ?23, ?20,
+                ?18, ?19, ?24, ?23, ?20,
                 0, ?21, ?21, NULL
             )",
             params![
@@ -338,6 +347,7 @@ impl Store {
                 now,
                 &last_proxy_check_json,
                 &close_cleanup_json,
+                bool_to_int(input.block_agent_access),
             ],
         )?;
 
@@ -535,6 +545,10 @@ impl Store {
             profile.keep_open = keep_open;
         }
 
+        if let Some(block_agent_access) = patch.block_agent_access {
+            profile.block_agent_access = block_agent_access;
+        }
+
         if let Some(close_cleanup) = patch.close_cleanup {
             profile.close_cleanup = close_cleanup;
         }
@@ -591,7 +605,8 @@ impl Store {
                 fp_expected_json = ?24,
                 fp_observed_json = ?25,
                 fp_verdict_json = ?26,
-                close_cleanup_json = ?27
+                close_cleanup_json = ?27,
+                block_agent_access = ?28
             WHERE id = ?1",
             params![
                 &profile.id,
@@ -621,6 +636,7 @@ impl Store {
                 &fp_observed_json,
                 &fp_verdict_json,
                 &close_cleanup_json,
+                bool_to_int(profile.block_agent_access),
             ],
         )?;
 
@@ -799,6 +815,7 @@ impl Store {
             fingerprint: Some(cloned_fp),
             webrtc_policy: Some(source.webrtc_policy),
             keep_open: false,
+            block_agent_access: source.block_agent_access,
             close_cleanup: Some(source.close_cleanup),
             extensions: source.extensions,
             last_proxy_check: None,
@@ -1359,7 +1376,7 @@ const PROFILE_SELECT_COLS: &str = "
     proxy_json, proxy_error, last_proxy_check_json,
     fingerprint_json, fp_expected_json, fp_observed_json, fp_verdict_json,
     webrtc_policy, keep_open, close_cleanup_json, extensions_json,
-    trashed_at, created_at, updated_at, last_open_at
+    trashed_at, created_at, updated_at, last_open_at, block_agent_access
 ";
 
 fn fetch_profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>, StoreError> {
@@ -1392,6 +1409,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     let created_at: i64 = row.get(19)?;
     let updated_at: i64 = row.get(20)?;
     let last_open_at: Option<i64> = row.get(21)?;
+    let block_agent_access: i64 = row.get(22)?;
 
     let tags: Vec<String> = parse_json_col(&tags_json, 5)?;
     let proxy: Option<ProxySpec> = proxy_json
@@ -1436,6 +1454,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         fp_verdict,
         webrtc_policy,
         keep_open: keep_open != 0,
+        block_agent_access: block_agent_access != 0,
         close_cleanup,
         extensions,
         trashed_at,
@@ -2670,5 +2689,130 @@ mod tests {
             store.get_profile(&cloned.id).unwrap().unwrap().close_cleanup,
             updated_policy
         );
+    }
+
+    #[test]
+    fn migrate_adds_block_agent_access_column_to_legacy_database_idempotently() {
+        let tmp = TempDirGuard::new("store-migrate-block-agent-access");
+        let db_path = tmp.path().join("legacy_no_block_agent.sqlite");
+        let fp = generate_fingerprint("legacy_agent_prof", PlatformOs::MacOs, 136, 8, None, None);
+        let fp_json = serde_json::to_string(&fp).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY,
+                    custom_no TEXT,
+                    name TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT '',
+                    proxy_json TEXT,
+                    proxy_error TEXT,
+                    last_proxy_check_json TEXT,
+                    fingerprint_seed INTEGER NOT NULL,
+                    platform_os TEXT NOT NULL,
+                    screen_width INTEGER NOT NULL,
+                    screen_height INTEGER NOT NULL,
+                    hardware_concurrency INTEGER NOT NULL,
+                    locale TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    timezone_manual INTEGER NOT NULL DEFAULT 0,
+                    stealth_ext_enabled INTEGER NOT NULL DEFAULT 1,
+                    fingerprint_json TEXT NOT NULL,
+                    fp_expected_json TEXT,
+                    fp_observed_json TEXT,
+                    fp_verdict_json TEXT,
+                    webrtc_policy TEXT NOT NULL DEFAULT 'disable_non_proxied_udp',
+                    keep_open INTEGER NOT NULL DEFAULT 0,
+                    close_cleanup_json TEXT NOT NULL DEFAULT '{}',
+                    extensions_json TEXT NOT NULL DEFAULT '[]',
+                    trashed_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_open_at INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO profiles (
+                    id, name, fingerprint_seed, platform_os, screen_width, screen_height,
+                    hardware_concurrency, locale, timezone, fingerprint_json, created_at, updated_at
+                ) VALUES (?1, 'Legacy Agent', ?2, 'macos', 1440, 900, 8, 'en-US', 'UTC', ?3, 1, 1)",
+                params!["legacy_agent_prof", i64::from(fp.seed), &fp_json],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let profile = store.get_profile("legacy_agent_prof").unwrap().unwrap();
+        assert!(!profile.block_agent_access);
+
+        // Re-opening must remain idempotent.
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        let again = reopened.get_profile("legacy_agent_prof").unwrap().unwrap();
+        assert!(!again.block_agent_access);
+    }
+
+    #[test]
+    fn block_agent_access_round_trips_across_create_update_list_and_clone() {
+        let tmp = TempDirGuard::new("store-block-agent-roundtrip");
+        let profiles_root = tmp.path().join("profiles");
+        let store = Store::open_in_memory().unwrap();
+
+        let created = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Private Profile".to_owned(),
+                    block_agent_access: true,
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert!(created.block_agent_access);
+
+        let updated = store
+            .update_profile(
+                &created.id,
+                ProfileUpdateInput {
+                    block_agent_access: Some(false),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.block_agent_access);
+
+        let reblocked = store
+            .update_profile(
+                &created.id,
+                ProfileUpdateInput {
+                    block_agent_access: Some(true),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert!(reblocked.block_agent_access);
+
+        let listed = store.list_profiles(&ProfileListFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].block_agent_access);
+
+        let cloned = store
+            .clone_profile(
+                &created.id,
+                Some("Private Copy".to_owned()),
+                CloneMode::SettingsOnly,
+                &profiles_root,
+                false,
+                136,
+                8,
+            )
+            .unwrap();
+        assert!(cloned.block_agent_access);
+        assert!(store.get_profile(&cloned.id).unwrap().unwrap().block_agent_access);
     }
 }
