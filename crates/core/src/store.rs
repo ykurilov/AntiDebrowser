@@ -18,7 +18,7 @@ use crate::models::{
     AppSettings, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
     CredentialUpdateInput, DomainPacingRule, ExtensionRecord, FingerprintVerdict, GroupRecord,
     LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode, Profile, ProfileCreateInput,
-    ProfileUpdateInput, ProxyCheckResult, RedactedString, WebRtcPolicy,
+    ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus, RedactedString, WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
@@ -82,10 +82,19 @@ pub struct Store {
 
 impl Store {
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+        let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            std::fs::create_dir_all(dir)?;
+            enforce_dir_mode_0700(dir);
+            cleanup_orphaned_deleting_dirs(&dir.join("profiles"));
         }
-        Self::init(Connection::open(db_path)?, "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        precreate_file_mode_0600(db_path);
+        let store = Self::init(
+            Connection::open(db_path)?,
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )?;
+        enforce_sqlite_permissions(db_path);
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -194,6 +203,7 @@ impl Store {
             ensure_group_exists(&conn, &group_name, now)?;
         }
         let last_check = input.proxy.as_ref().and(input.last_proxy_check.as_ref());
+        let proxy_error = last_check.and_then(proxy_error_from_check);
         conn.execute(
             "INSERT INTO profiles (
                 id, custom_no, name, group_name, tags_json, notes, proxy_json, proxy_error,
@@ -202,10 +212,10 @@ impl Store {
                 fingerprint_json, fp_expected_json, fp_observed_json, fp_verdict_json,
                 webrtc_policy, keep_open, block_agent_access, close_cleanup_json, extensions_json,
                 trashed_at, created_at, updated_at, last_open_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,NULL,NULL,NULL,?19,?20,?21,?22,?23,0,?24,?24,NULL)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,NULL,NULL,?20,?21,?22,?23,?24,0,?25,?25,NULL)",
             params![
                 &id, &custom_no, &name, &group_name, serde_json::to_string(&tags)?, &input.notes,
-                to_json_opt(input.proxy.as_ref())?, to_json_opt(last_check)?,
+                to_json_opt(input.proxy.as_ref())?, &proxy_error, to_json_opt(last_check)?,
                 i64::from(fingerprint.seed), fingerprint.platform_os.as_str(),
                 i64::from(fingerprint.screen_width), i64::from(fingerprint.screen_height),
                 i64::from(fingerprint.hardware_concurrency), &fingerprint.locale, &fingerprint.timezone,
@@ -388,7 +398,7 @@ impl Store {
         let mut conn = self.lock()?;
         require_profile(&conn, id)?;
 
-        let doomed = dir.with_file_name(format!("{id}.deleting"));
+        let doomed = dir.with_file_name(format!("{id}.deleting-{}", Uuid::new_v4().simple()));
         let has_dir = std::fs::symlink_metadata(&dir).is_ok();
         if has_dir {
             remove_path_any(&doomed)?;
@@ -406,7 +416,12 @@ impl Store {
             if has_dir { let _ = std::fs::rename(&doomed, &dir); }
             return Err(err);
         }
-        if has_dir { remove_path_any(&doomed)?; }
+        if has_dir {
+            if let Err(err) = remove_path_any(&doomed) {
+                eprintln!("[antidebrowser] warning: failed to remove purged profile dir '{}': {err}", doomed.display());
+                tracing::warn!(path = %doomed.display(), error = %err, "failed to remove purged profile directory after DB commit");
+            }
+        }
         Ok(())
     }
 
@@ -491,8 +506,36 @@ impl Store {
     pub fn save_proxy_check(&self, id: &str, result: &ProxyCheckResult) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
         require_profile(&conn, id)?;
-        conn.execute("UPDATE profiles SET last_proxy_check_json = ?2, updated_at = ?3 WHERE id = ?1", params![id, serde_json::to_string(result)?, now_ms()])?;
+        let proxy_error = proxy_error_from_check(result);
+        conn.execute(
+            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, serde_json::to_string(result)?, &proxy_error, now_ms()],
+        )?;
         require_profile(&conn, id)
+    }
+
+    /// Saves `result` (and updates/clears `proxy_error`) only if the profile's current proxy
+    /// still matches `expected_proxy` by identity key under the store lock.
+    pub fn save_proxy_check_if_matching(
+        &self,
+        profile_id: &str,
+        expected_proxy: &ProxySpec,
+        result: &ProxyCheckResult,
+    ) -> Result<bool, StoreError> {
+        let expected_key = proxy_identity_key(expected_proxy);
+        let conn = self.lock()?;
+        let Some(profile) = fetch_profile_by_id(&conn, profile_id)? else {
+            return Ok(false);
+        };
+        if profile.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(expected_key.as_str()) {
+            return Ok(false);
+        }
+        let proxy_error = proxy_error_from_check(result);
+        conn.execute(
+            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+            params![profile_id, serde_json::to_string(result)?, &proxy_error, now_ms()],
+        )?;
+        Ok(true)
     }
 
     pub fn save_fingerprint_attestation(
@@ -759,10 +802,18 @@ impl Store {
         let mut conn = self.lock()?;
         let mut settings = read_settings_with_conn(&conn, data_dir)?;
         let mut pacing = normalize_pacing_config(&settings.pacing)?;
-        if let Some(existing) = pacing.domain_rules.iter_mut().find(|r| r.domain == norm) {
-            if !allow_weaken && existing.mode > mode {
-                return Err(StoreError::CannotWeakenPacingRule { domain: norm, existing: existing.mode, requested: mode });
+        if !allow_weaken {
+            let probe_url = format!("https://{norm}/");
+            let current_effective = pacing.effective_mode_for_url(Some(&probe_url), None);
+            if mode < current_effective {
+                return Err(StoreError::CannotWeakenPacingRule {
+                    domain: norm,
+                    existing: current_effective,
+                    requested: mode,
+                });
             }
+        }
+        if let Some(existing) = pacing.domain_rules.iter_mut().find(|r| r.domain == norm) {
             existing.mode = mode;
         } else {
             pacing.domain_rules.push(DomainPacingRule { domain: norm, mode });
@@ -1045,6 +1096,82 @@ fn remove_path_any(path: &Path) -> Result<(), std::io::Error> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+fn proxy_error_from_check(result: &ProxyCheckResult) -> Option<String> {
+    if result.status == ProxyStatus::Failed {
+        let msg = result.diagnostic_message.trim();
+        if !msg.is_empty() {
+            Some(msg.to_owned())
+        } else {
+            Some(
+                result
+                    .failure_reason
+                    .map_or_else(|| "Ошибка проверки прокси".to_owned(), |r| r.user_message_ru().to_owned()),
+            )
+        }
+    } else {
+        None
+    }
+}
+
+fn cleanup_orphaned_deleting_dirs(profiles_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(profiles_root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.ends_with(".deleting") || s.contains(".deleting-") {
+            if let Err(err) = remove_path_any(&entry.path()) {
+                tracing::warn!(path = %entry.path().display(), error = %err, "failed to clean orphaned .deleting dir");
+            }
+        }
+    }
+}
+
+fn enforce_dir_mode_0700(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir();
+        if dir == Path::new("/tmp") || dir == Path::new("/private/tmp") || dir == tmp.as_path() {
+            return;
+        }
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn precreate_file_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if std::fs::symlink_metadata(path).is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn enforce_sqlite_permissions(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o600);
+        let _ = std::fs::set_permissions(db_path, mode.clone());
+        let raw = db_path.as_os_str();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = raw.to_os_string();
+            sidecar.push(suffix);
+            let p = Path::new(&sidecar);
+            if std::fs::symlink_metadata(p).is_ok() {
+                let _ = std::fs::set_permissions(p, mode.clone());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
 }
 
 fn serialize_webrtc_policy(policy: WebRtcPolicy) -> Result<String, StoreError> {
@@ -1394,5 +1521,98 @@ mod tests {
         assert!(store.upsert_domain_pacing_rule("/tmp", "https://x.com/home", PacingMode::Normal, false).unwrap().domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Normal));
         assert!(store.upsert_domain_pacing_rule("/tmp", "*.X.COM", PacingMode::Careful, false).unwrap().domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Careful));
         assert!(store.upsert_domain_pacing_rule("/tmp", "x.com", PacingMode::Fast, true).unwrap().domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Fast));
+    }
+
+    #[test]
+    fn audit2_pacing_no_weaken_proxy_error_consistency_purge_and_permissions() {
+        let tmp = TempDirGuard::new("audit2-store");
+        let data_dir = tmp.path().join("secure_data");
+        let db_path = data_dir.join("antidebrowser.sqlite");
+        let store = Store::open(&db_path).unwrap();
+
+        // Item 14: permissions 0700 on data_dir and 0600 on sqlite file
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Item 9: cannot weaken global Careful or parent Careful rule via new domain rule
+        let mut s = store.get_settings("/tmp").unwrap();
+        s.pacing = PacingConfig {
+            default_mode: PacingMode::Careful,
+            domain_rules: vec![DomainPacingRule { domain: "suno.com".into(), mode: PacingMode::Careful }],
+        };
+        store.update_settings(&s).unwrap();
+        assert!(matches!(
+            store.upsert_domain_pacing_rule("/tmp", "example.com", PacingMode::Fast, false),
+            Err(StoreError::CannotWeakenPacingRule { existing: PacingMode::Careful, requested: PacingMode::Fast, .. })
+        ));
+        assert!(matches!(
+            store.upsert_domain_pacing_rule("/tmp", "example.com", PacingMode::Normal, false),
+            Err(StoreError::CannotWeakenPacingRule { existing: PacingMode::Careful, requested: PacingMode::Normal, .. })
+        ));
+        s.pacing.default_mode = PacingMode::Fast;
+        store.update_settings(&s).unwrap();
+        assert!(matches!(
+            store.upsert_domain_pacing_rule("/tmp", "app.suno.com", PacingMode::Normal, false),
+            Err(StoreError::CannotWeakenPacingRule { existing: PacingMode::Careful, requested: PacingMode::Normal, .. })
+        ));
+
+        // Item 12: create_profile with failed check sets proxy_error; save_proxy_check clears/sets proxy_error
+        let failed_check = ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
+            diagnostic_message: "Auth failed 407".into(),
+            exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None, attempts: vec![], checked_at: 100,
+        };
+        let created = store.create_profile(ProfileCreateInput {
+            name: "BadProxy".into(), proxy: Some(sample_proxy()), last_proxy_check: Some(failed_check.clone()), ..Default::default()
+        }, 136, 8).unwrap();
+        assert_eq!(created.proxy_error.as_deref(), Some("Auth failed 407"));
+        let fixed = store.save_proxy_check(&created.id, &sample_check("1.2.3.4")).unwrap();
+        assert_eq!(fixed.proxy_error, None);
+        let broken_again = store.save_proxy_check(&created.id, &failed_check).unwrap();
+        assert_eq!(broken_again.proxy_error.as_deref(), Some("Auth failed 407"));
+
+        // save_proxy_check_if_matching: rejects stale proxy, applies matching proxy & clears proxy_error
+        let other_proxy = ProxySpec { host: "other.example.com".into(), ..sample_proxy() };
+        assert!(!store.save_proxy_check_if_matching(&created.id, &other_proxy, &sample_check("9.9.9.9")).unwrap());
+        assert_eq!(store.get_profile(&created.id).unwrap().unwrap().proxy_error.as_deref(), Some("Auth failed 407"));
+        let same_ci = ProxySpec { host: "DE-PROXY.EXAMPLE.COM".into(), ..sample_proxy() };
+        assert!(store.save_proxy_check_if_matching(&created.id, &same_ci, &sample_check("5.6.7.8")).unwrap());
+        let after_match = store.get_profile(&created.id).unwrap().unwrap();
+        assert_eq!(after_match.proxy_error, None);
+        assert_eq!(after_match.last_proxy_check.unwrap().exit_ip.as_deref(), Some("5.6.7.8"));
+
+        // Item 11: purge_profile succeeds after DB commit even if .deleting dir removal fails, and Store::open cleans orphans
+        let root = data_dir.join("profiles");
+        let orphan = root.join("p_orphan000001.deleting-old");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("stale"), b"x").unwrap();
+        drop(Store::open(&db_path).unwrap());
+        assert!(!orphan.exists(), "Store::open should clean orphaned .deleting-* dirs");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_p = mk_profile(&store, "LockedDir");
+            let pdir = resolve_profile_dir(&root, &locked_p.id).unwrap();
+            let sub = pdir.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("file"), b"data").unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let purge_res = store.purge_profile(&locked_p.id, &root, false);
+            // Restore perms immediately so TempDirGuard can clean up
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for e in entries.flatten() {
+                    let s = e.path().join("sub");
+                    if s.exists() { let _ = std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)); }
+                }
+            }
+            assert!(purge_res.is_ok(), "purge_profile must succeed after DB commit even if remove_dir_all fails: {purge_res:?}");
+            assert!(store.get_profile(&locked_p.id).unwrap().is_none());
+        }
     }
 }

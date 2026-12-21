@@ -39,7 +39,8 @@ use crate::prefs::{
     prepare_profile_preferences,
 };
 use crate::process_macos::{
-    canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner, ProcessInfo,
+    canonicalize_or_abs, extract_arg_value, find_profile_dir_holders, send_sigkill,
+    verify_launch_owner, ProcessInfo,
 };
 use crate::profile_id::{resolve_profile_dir, ProfileIdError};
 use crate::proxy::{
@@ -313,7 +314,8 @@ struct LauncherState {
     cache_clears: Arc<StdMutex<HashMap<String, CacheClearBarrier>>>,
     cache_clear_generation: AtomicU64,
     starting_profiles: Arc<StdMutex<HashMap<String, usize>>>,
-    shutting_down: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_cancel: CancellationToken,
     status_tx: broadcast::Sender<ProfileRuntimeView>,
 }
 
@@ -335,7 +337,8 @@ impl Launcher {
                 cache_clears: Arc::new(StdMutex::new(HashMap::new())),
                 cache_clear_generation: AtomicU64::new(0),
                 starting_profiles: Arc::new(StdMutex::new(HashMap::new())),
-                shutting_down: AtomicBool::new(false),
+                shutting_down: Arc::new(AtomicBool::new(false)),
+                shutdown_cancel: CancellationToken::new(),
                 status_tx,
             }),
         }
@@ -369,13 +372,20 @@ impl Launcher {
         let user_data_dir = resolve_profile_dir(&profiles_root, profile_id)?;
         std::fs::create_dir_all(&user_data_dir)?;
         let user_data_dir = canonicalize_or_abs(&user_data_dir);
-        reap_orphan_holders(&user_data_dir).await;
+        reap_orphan_holders(&user_data_dir).await?;
 
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+        }
         let settings = self.inner.store.get_settings(&self.inner.data_dir.to_string_lossy())?;
         let runtime = resolve_active_runtime(&self.inner.data_dir, &settings)?;
         let effective_headless = !profile.keep_open && options.headless;
 
         let (relay, exit_ip, warning) = self.start_relay_and_sync_geoip(profile_id, &mut profile, &options).await?;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            if let Some(r) = relay { r.close(); }
+            return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+        }
         let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
 
         let effective_webrtc = effective_webrtc_policy(&profile);
@@ -416,6 +426,11 @@ impl Launcher {
         (sv.debug_port, sv.relay_port, sv.started_at) = (Some(debug_port), relay_port, Some(started_at));
         self.broadcast_status(sv);
 
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            self.rollback_failed_launch(profile_id, debug_port, relay, profile.keep_open, SHUTTING_DOWN_MESSAGE.into());
+            return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+        }
+
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         for key in &spec.env_remove { cmd.env_remove(key); }
@@ -429,13 +444,26 @@ impl Launcher {
             }
         };
         let pid = child.id().unwrap_or(0);
-        let cdp_info = match wait_for_cdp_ready(debug_port, CDP_READY_TIMEOUT, || matches!(child.try_wait(), Ok(None))).await {
+        let shutting_down = self.inner.shutting_down.clone();
+        let wait_res = tokio::select! {
+            biased;
+            _ = self.inner.shutdown_cancel.cancelled() => Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())),
+            res = wait_for_cdp_ready(debug_port, CDP_READY_TIMEOUT, || {
+                !shutting_down.load(Ordering::SeqCst) && matches!(child.try_wait(), Ok(None))
+            }) => match res {
+                Ok(_) if shutting_down.load(Ordering::SeqCst) => Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())),
+                Ok(info) => Ok(info),
+                Err(_) if shutting_down.load(Ordering::SeqCst) => Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())),
+                Err(err) => Err(LauncherError::Cdp(err)),
+            }
+        };
+        let cdp_info = match wait_res {
             Ok(info) => info,
             Err(err) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 self.rollback_failed_launch(profile_id, debug_port, relay, profile.keep_open, err.to_string());
-                return Err(LauncherError::Cdp(err));
+                return Err(err);
             }
         };
 
@@ -475,7 +503,11 @@ impl Launcher {
         let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
 
         if let Some(exp) = expected_started_at {
-            if self.inner.running.read().await.get(profile_id).map(|h| h.started_at) != Some(exp) {
+            let current_started_at = match self.inner.running.read().await.get(profile_id).map(|h| h.started_at) {
+                Some(sa) => Some(sa),
+                None => self.inner.store.get_launch(profile_id)?.map(|l| l.started_at),
+            };
+            if current_started_at != Some(exp) {
                 return Ok((CloseOutcome { closed: false, kept_open: false, keep_open }, true));
             }
         }
@@ -499,25 +531,51 @@ impl Launcher {
         stopping.started_at = handle_opt.as_ref().map(|h| h.started_at);
         self.broadcast_status(stopping);
 
-        let _ = graceful_browser_close(debug_port, Duration::from_secs(3)).await;
+        let owner_before_close = {
+            let (b, d) = (binary_path.clone(), user_data_dir.clone());
+            tokio::task::spawn_blocking(move || {
+                let owner = verify_launch_owner(&b, debug_port, &d);
+                let holders = if matches!(owner, Ok(None)) { Some(find_profile_dir_holders(&d)) } else { None };
+                (owner, holders)
+            })
+            .await
+            .unwrap_or_else(|e| (Err(io::Error::other(e.to_string())), None))
+        };
 
-        let graceful_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
         let mut exited_cleanly = false;
-        while Instant::now() < graceful_deadline {
-            let child_done = handle_opt.as_mut().and_then(|h| h.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
-            if child_done && !has_live_owner(&binary_path, debug_port, &user_data_dir) {
+        let mut skip_kill_due_to_scan_err = false;
+        match owner_before_close {
+            (Ok(Some(_)), _) => {
+                let _ = graceful_browser_close(debug_port, Duration::from_secs(3)).await;
+
+                let graceful_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+                while Instant::now() < graceful_deadline {
+                    let child_done = handle_opt.as_mut().and_then(|h| h.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+                    if child_done && !has_live_owner(&binary_path, debug_port, &user_data_dir) {
+                        exited_cleanly = true;
+                        break;
+                    }
+                    match fetch_cdp_version(debug_port, Duration::from_millis(400)).await {
+                        Ok(_) | Err(CdpError::Timeout(_)) => {}
+                        Err(_) if !has_live_owner(&binary_path, debug_port, &user_data_dir) => { exited_cleanly = true; break; }
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+            (Ok(None), Some(Ok(holders))) if holders.is_empty() => {
                 exited_cleanly = true;
-                break;
             }
-            match fetch_cdp_version(debug_port, Duration::from_millis(400)).await {
-                Ok(_) | Err(CdpError::Timeout(_)) => {}
-                Err(_) if !has_live_owner(&binary_path, debug_port, &user_data_dir) => { exited_cleanly = true; break; }
-                Err(_) => {}
+            (Ok(None), Some(Ok(_))) => {
+                // Port is not owned by our browser; skip Browser.close and fall through to SIGKILL on holders.
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            _ => {
+                // Process scan failed; never send Browser.close to an unverified debug_port.
+                skip_kill_due_to_scan_err = true;
+            }
         }
 
-        if !exited_cleanly {
+        if !exited_cleanly && !skip_kill_due_to_scan_err {
             if let Ok(Some(owner)) = verify_launch_owner(&binary_path, debug_port, &user_data_dir) { let _ = send_sigkill(owner.pid); }
             for p in find_profile_dir_holders(&user_data_dir).unwrap_or_default() { let _ = send_sigkill(p.pid); }
             let kill_deadline = Instant::now() + TEARDOWN_KILL_TIMEOUT;
@@ -528,7 +586,13 @@ impl Launcher {
             }
         }
 
-        let final_check = if exited_cleanly { OwnerCheck::Dead } else { check_live_owner(&binary_path, debug_port, &user_data_dir) };
+        let final_check = if exited_cleanly {
+            OwnerCheck::Dead
+        } else if skip_kill_due_to_scan_err {
+            OwnerCheck::Unknown
+        } else {
+            check_live_owner(&binary_path, debug_port, &user_data_dir)
+        };
         if final_check != OwnerCheck::Dead {
             let why = if final_check == OwnerCheck::Alive { "браузер не завершился даже после принудительной остановки" } else { "не удалось проверить, завершился ли браузер" };
             let message = format!("{why}; профиль '{profile_id}' остаётся запущенным");
@@ -590,9 +654,12 @@ impl Launcher {
         let port = self.resolve_running_debug_port(profile_id).await.ok_or_else(|| LauncherError::NotRunning(profile_id.into()))?;
         let observed = capture_fingerprint_via_cdp(port, Duration::from_secs(20)).await?;
         let profile = self.inner.store.get_profile(profile_id)?.ok_or_else(|| LauncherError::ProfileNotFound(profile_id.into()))?;
+        let had_baseline = profile.fp_expected.is_some();
         let expected = profile.fp_expected.unwrap_or_else(|| observed.clone());
         let verdict = evaluate_attestation(&expected, &observed);
-        self.inner.store.save_fingerprint_attestation(profile_id, Some(&expected), Some(&observed), Some(&verdict))?;
+        // Never freeze an incomplete baseline snapshot (missing fields) as fp_expected.
+        let expected_to_save = (had_baseline || verdict.matched).then_some(&expected);
+        self.inner.store.save_fingerprint_attestation(profile_id, expected_to_save, Some(&observed), Some(&verdict))?;
         Ok((observed, verdict))
     }
 
@@ -609,9 +676,7 @@ impl Launcher {
                     recovered.push(self.adopt_survivor(launch, pi, prof).await);
                 }
                 Ok(None) => {
-                    let _ = self.inner.store.delete_launch(&launch.profile_id);
-                    self.release_debug_port(launch.debug_port);
-                    self.spawn_post_stop_cache_clear(launch.profile_id, PathBuf::from(launch.user_data_dir));
+                    self.cleanup_dead_launch(&launch.profile_id, launch.debug_port, PathBuf::from(launch.user_data_dir));
                 }
                 Err(err) => {
                     tracing::warn!(profile_id = %launch.profile_id, debug_port = launch.debug_port, error = %err, "OS scan failed; quarantining port");
@@ -638,6 +703,7 @@ impl Launcher {
     /// Gracefully stops ALL active profiles (including `keep_open`) in parallel on app exit.
     pub async fn stop_all_graceful(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.shutdown_cancel.cancel();
         let starting: Vec<String> = self.inner.starting_profiles.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         for id in starting {
             let lock = self.get_profile_lock(&id);
@@ -748,8 +814,7 @@ impl Launcher {
             if let Some(sa) = started_at {
                 self.handle_external_exit(profile_id, sa, debug_port).await;
             } else {
-                let _ = self.inner.store.delete_launch(profile_id);
-                self.release_debug_port(debug_port);
+                self.cleanup_dead_launch(profile_id, debug_port, dir.to_path_buf());
             }
         }
         alive
@@ -789,9 +854,9 @@ impl Launcher {
             OwnerCheck::Dead => {
                 if let Some(mut dead) = map.remove(&profile.id) {
                     drop(map);
+                    if let Some(ref mut c) = dead.child { let _ = c.try_wait(); }
                     dead.shutdown_aux_tasks(true);
-                    let _ = self.inner.store.delete_launch(&profile.id);
-                    self.release_debug_port(dead.debug_port);
+                    self.cleanup_dead_launch(&profile.id, dead.debug_port, dead.user_data_dir);
                 }
                 Ok(None)
             }
@@ -807,8 +872,7 @@ impl Launcher {
                 attach_outcome(profile, view, hl, options).map(Some)
             }
             Ok(None) => {
-                let _ = self.inner.store.delete_launch(&profile.id);
-                self.release_debug_port(launch.debug_port);
+                self.cleanup_dead_launch(&profile.id, launch.debug_port, PathBuf::from(launch.user_data_dir));
                 Ok(None)
             }
             Err(err) => {
@@ -860,6 +924,17 @@ impl Launcher {
         profile: &mut Profile,
         options: &LaunchOptions,
     ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
+        self.start_relay_and_sync_geoip_with(profile_id, profile, options, GEOIP_LAUNCH_TIMEOUT, &GeoIpEndpoints::default()).await
+    }
+
+    async fn start_relay_and_sync_geoip_with(
+        &self,
+        profile_id: &str,
+        profile: &mut Profile,
+        options: &LaunchOptions,
+        geoip_timeout: Duration,
+        endpoints: &GeoIpEndpoints,
+    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
         for attempt in 0..2 {
             let relay = match profile.proxy {
                 Some(ref spec) => Some(ProxyRelayHandle::start(spec.clone(), 0).await?),
@@ -874,18 +949,20 @@ impl Launcher {
             };
 
             let (key, url) = (proxy_identity_key(&launch_proxy), rh.local_proxy_url());
-            let geo_opt = tokio::time::timeout(
-                GEOIP_LAUNCH_TIMEOUT,
-                lookup_exit_geoip(Some(&url), Some(&key), Some(&self.inner.geo_cache), &GeoIpEndpoints::default()),
-            ).await.ok().flatten();
-
-            let Some(geo) = geo_opt else {
-                tracing::warn!(profile_id, "Auto-GeoIP lookup failed or timed out during launch");
-                return Ok((relay, saved_ip, geoip_fallback_warning(true, false)));
+            let geo_opt = tokio::select! {
+                biased;
+                _ = self.inner.shutdown_cancel.cancelled() => {
+                    if let Some(r) = relay { r.close(); }
+                    return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+                }
+                res = tokio::time::timeout(
+                    geoip_timeout,
+                    lookup_exit_geoip(Some(&url), Some(&key), Some(&self.inner.geo_cache), endpoints),
+                ) => res.ok().flatten(),
             };
 
             let fresh = self.inner.store.get_profile(profile_id)?.ok_or_else(|| LauncherError::ProfileNotFound(profile_id.into()))?;
-            if fresh.proxy.as_ref() != Some(&launch_proxy) {
+            if fresh.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(key.as_str()) {
                 if let Some(r) = relay { r.close(); }
                 if attempt > 0 { return Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into())); }
                 validate_launchable(&fresh)?;
@@ -893,14 +970,20 @@ impl Launcher {
                 continue;
             }
             *profile = fresh;
+
+            let Some(geo) = geo_opt else {
+                tracing::warn!(profile_id, "Auto-GeoIP lookup failed or timed out during launch");
+                let fresh_saved_ip = profile.last_proxy_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
+                return Ok((relay, fresh_saved_ip, geoip_fallback_warning(true, false)));
+            };
             let exit_ip = geo.ip.clone();
-            self.apply_launch_geoip(profile_id, profile, geo, options.sync_geoip);
+            self.apply_launch_geoip(profile_id, profile, &launch_proxy, geo, options.sync_geoip);
             return Ok((relay, Some(exit_ip), geoip_fallback_warning(true, true)));
         }
         Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into()))
     }
 
-    fn apply_launch_geoip(&self, profile_id: &str, profile: &mut Profile, mut geo: GeoIpInfo, explicit_sync: bool) {
+    fn apply_launch_geoip(&self, profile_id: &str, profile: &mut Profile, launch_proxy: &ProxySpec, mut geo: GeoIpInfo, explicit_sync: bool) {
         geo.locale = Some(
             geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(locale::normalize_chromium_locale)
                 .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
@@ -933,7 +1016,9 @@ impl Launcher {
             rotating, latency_ms: prev.and_then(|c| c.latency_ms), geo: Some(geo),
             attempts: Vec::new(), checked_at: Utc::now().timestamp_millis(),
         };
-        if let Ok(u) = self.inner.store.save_proxy_check(profile_id, &check) { *profile = u; }
+        if let Ok(true) = self.inner.store.save_proxy_check_if_matching(profile_id, launch_proxy, &check) {
+            if let Ok(Some(u)) = self.inner.store.get_profile(profile_id) { *profile = u; }
+        }
     }
 
     fn view_with_current_profile(&self, profile_id: &str, handle: &RunningProfileHandle) -> ProfileRuntimeView {
@@ -965,6 +1050,14 @@ impl Launcher {
     }
     fn release_debug_port(&self, port: u16) {
         if let Ok(mut r) = self.inner.reserved_ports.lock() { r.remove(&port); }
+    }
+
+    fn cleanup_dead_launch(&self, profile_id: &str, debug_port: u16, user_data_dir: PathBuf) {
+        let _ = self.inner.store.delete_launch(profile_id);
+        self.release_debug_port(debug_port);
+        if !user_data_dir.as_os_str().is_empty() {
+            self.spawn_post_stop_cache_clear(profile_id.into(), user_data_dir);
+        }
     }
 
     fn spawn_post_stop_cache_clear(&self, profile_id: String, user_data_dir: PathBuf) {
@@ -1026,9 +1119,7 @@ impl Launcher {
         };
         if let Some(ref mut c) = handle.child { let _ = c.try_wait(); }
         handle.shutdown_aux_tasks(false);
-        let _ = self.inner.store.delete_launch(profile_id);
-        self.release_debug_port(handle.debug_port);
-        self.spawn_post_stop_cache_clear(profile_id.into(), handle.user_data_dir);
+        self.cleanup_dead_launch(profile_id, handle.debug_port, handle.user_data_dir);
 
         let keep_open = self.inner.store.get_profile(profile_id).ok().flatten().map_or(handle.keep_open, |p| p.keep_open);
         self.broadcast_status(state_view(profile_id, ProfileLifecycleState::Stopped, keep_open, None));
@@ -1107,17 +1198,88 @@ async fn verify_launch_owner_blocking(launch: &LaunchRecord) -> io::Result<Optio
         .await.unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
 }
 
-async fn reap_orphan_holders(user_data_dir: &Path) {
-    let Ok(holders) = find_profile_dir_holders(user_data_dir) else { return };
-    if holders.is_empty() { return; }
-    for p in &holders {
-        tracing::warn!(pid = p.pid, dir = %user_data_dir.display(), "reaping orphan profile holder");
-        let _ = send_sigkill(p.pid);
+async fn reap_orphan_holders(user_data_dir: &Path) -> Result<(), LauncherError> {
+    let dir = user_data_dir.to_path_buf();
+    let scan = move || {
+        let d = dir.clone();
+        async move {
+            tokio::task::spawn_blocking(move || find_profile_dir_holders(&d))
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+        }
+    };
+    reap_orphan_holders_with(user_data_dir, scan, send_sigkill, Duration::from_secs(2)).await
+}
+
+async fn reap_orphan_holders_with<F, Fut>(
+    user_data_dir: &Path,
+    mut scan_holders: F,
+    mut kill_pid: impl FnMut(u32) -> io::Result<()>,
+    wait_timeout: Duration,
+) -> Result<(), LauncherError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<Vec<ProcessInfo>>>,
+{
+    let holders = match scan_holders().await {
+        Ok(list) => list,
+        Err(err) if cfg!(not(target_os = "macos")) && err.kind() == io::ErrorKind::Unsupported => return Ok(()),
+        Err(err) => {
+            tracing::warn!(dir = %user_data_dir.display(), error = %err, "failed to scan orphan profile holders");
+            return Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into()));
+        }
+    };
+    if holders.is_empty() {
+        return Ok(());
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // Try graceful CDP Browser.close first if an orphan main browser exposes a debug port.
+    let cdp_port = holders.iter().find_map(|p| {
+        extract_arg_value(&p.argv, "--type")
+            .is_none()
+            .then(|| extract_arg_value(&p.argv, "--remote-debugging-port")?.parse::<u16>().ok())
+            .flatten()
+    });
+    if let Some(port) = cdp_port {
+        if graceful_browser_close(port, Duration::from_secs(2)).await.is_ok() {
+            let g_deadline = Instant::now() + Duration::from_millis(1500).min(wait_timeout);
+            while Instant::now() < g_deadline {
+                if scan_holders().await.is_ok_and(|rem| rem.is_empty()) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+    }
+
+    let remaining = match scan_holders().await {
+        Ok(list) if list.is_empty() => return Ok(()),
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(dir = %user_data_dir.display(), error = %err, "failed to re-scan orphan holders");
+            return Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into()));
+        }
+    };
+    for p in &remaining {
+        tracing::warn!(pid = p.pid, dir = %user_data_dir.display(), "reaping orphan profile holder");
+        let _ = kill_pid(p.pid);
+    }
+    let deadline = Instant::now() + wait_timeout;
     while Instant::now() < deadline {
-        if find_profile_dir_holders(user_data_dir).is_ok_and(|rem| rem.is_empty()) { break; }
+        if scan_holders().await.is_ok_and(|rem| rem.is_empty()) {
+            return Ok(());
+        }
         tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    match scan_holders().await {
+        Ok(rem) if rem.is_empty() => Ok(()),
+        Ok(rem) => {
+            let pids = rem.iter().map(|p| p.pid.to_string()).collect::<Vec<_>>().join(", ");
+            Err(LauncherError::LaunchFailed(format!(
+                "Профиль всё ещё занят живыми процессами ({pids}); запуск отменён, чтобы не повредить данные"
+            )))
+        }
+        Err(_) => Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into())),
     }
 }
 
@@ -1528,5 +1690,156 @@ mod tests {
         assert!(matches!(start_task.await.unwrap(), Err(LauncherError::LaunchFailed(m)) if m == SHUTTING_DOWN_MESSAGE));
         tokio::time::timeout(Duration::from_secs(10), stop_task).await.unwrap().unwrap();
         assert!(!launcher.is_profile_busy(&ps.id).await);
+    }
+
+    #[tokio::test]
+    async fn audit2_dead_launch_cleanup_and_persistent_stop_guard() {
+        let tmp = TempDirGuard::new("audit2-launcher");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let launcher = Arc::new(Launcher::new(store.clone(), tmp.path().to_path_buf()));
+
+        // Item 3: dead recorded launch with CloseCleanupPolicy must clear cookies before restart
+        let p_clean = store.create_profile(ProfileCreateInput {
+            id: Some("p_clean_dead01".into()), name: "CleanDead".into(),
+            close_cleanup: Some(crate::models::CloseCleanupPolicy { clear_cookies: true, ..Default::default() }),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let pdir = tmp.path().join("profiles").join(&p_clean.id);
+        let cookies = pdir.join("Default/Network/Cookies");
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, b"secret-cookie").unwrap();
+        store.upsert_launch(&fake_launch(&p_clean, 999_999, 9411, None, &pdir, "{}".into())).unwrap();
+
+        let adopted = launcher.adopt_recorded_survivor(&p_clean, LaunchOptions::default()).await.unwrap();
+        assert!(adopted.is_none());
+        launcher.wait_for_cache_clear(&p_clean.id).await;
+        assert!(!cookies.exists(), "cookies must be cleaned when dead recorded launch is cleared before restart");
+
+        // Item 6: stop_profile_if_started_at respects persistent launch started_at and checks owner before Browser.close
+        let p_pers = test_profile(&store, "p_persist_stp1");
+        let dir_pers = tmp.path().join("profiles").join(&p_pers.id);
+        std::fs::create_dir_all(&dir_pers).unwrap();
+        let mock_cdp = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_cdp.local_addr().unwrap().port();
+        let hit_cdp = Arc::new(AtomicBool::new(false));
+        let hit_clone = hit_cdp.clone();
+        let mock_task = tokio::spawn(async move {
+            if let Ok((_s, _)) = mock_cdp.accept().await {
+                hit_clone.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let mut rec = fake_launch(&p_pers, 999_998, mock_port, None, &dir_pers, "{}".into());
+        rec.started_at = 777_000;
+        store.upsert_launch(&rec).unwrap();
+
+        let (o_mismatch, changed) = launcher.stop_profile_if_started_at(&p_pers.id, true, Some(111_000)).await.unwrap();
+        assert!(!o_mismatch.closed && changed, "mismatched expected_started_at must report instance_changed");
+        assert!(store.get_launch(&p_pers.id).unwrap().is_some(), "launch record must remain untouched on mismatch");
+
+        let (o_match, changed2) = launcher.stop_profile_if_started_at(&p_pers.id, true, Some(777_000)).await.unwrap();
+        assert!(o_match.closed && !changed2, "matching expected_started_at on persistent launch must clean up stale launch");
+        assert!(!hit_cdp.load(Ordering::SeqCst), "must NOT send Browser.close to an unverified process occupying debug_port");
+        mock_task.abort();
+
+        // Item 3 (OwnerCheck::Dead on running handle): dead running handle triggers CloseCleanupPolicy
+        let p_dead_run = store.create_profile(ProfileCreateInput {
+            id: Some("p_dead_run0001".into()), name: "DeadRun".into(),
+            close_cleanup: Some(crate::models::CloseCleanupPolicy { clear_cookies: true, ..Default::default() }),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let d_run = tmp.path().join("profiles").join(&p_dead_run.id);
+        let cookies_run = d_run.join("Default/Network/Cookies");
+        std::fs::create_dir_all(cookies_run.parent().unwrap()).unwrap();
+        std::fs::write(&cookies_run, b"cookie-2").unwrap();
+        let mut dead_h = fake_handle(&p_dead_run, 999_997, 9412, &d_run, true);
+        dead_h.child = Some(Command::new("/usr/bin/true").spawn().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        launcher.inner.running.write().await.insert(p_dead_run.id.clone(), dead_h);
+        assert!(launcher.check_existing_running(&p_dead_run, LaunchOptions::default()).await.unwrap().is_none());
+        launcher.wait_for_cache_clear(&p_dead_run.id).await;
+        assert!(!cookies_run.exists(), "OwnerCheck::Dead must clear cookies via CloseCleanupPolicy");
+
+        // Item 5: reap_orphan_holders_with fails safely on scan error or stubborn live holder
+        let err_scan = reap_orphan_holders_with(
+            tmp.path(),
+            || async { Err(io::Error::other("proc scan failed")) },
+            |_| Ok(()),
+            Duration::from_millis(100),
+        ).await;
+        assert!(matches!(err_scan, Err(LauncherError::LaunchFailed(_))));
+        let stubborn = reap_orphan_holders_with(
+            tmp.path(),
+            || async { Ok(vec![ProcessInfo { pid: 999_996, exe_path: PathBuf::from("/opt/chromium"), argv: vec![] }]) },
+            |_| Ok(()),
+            Duration::from_millis(120),
+        ).await;
+        assert!(matches!(stubborn, Err(LauncherError::LaunchFailed(_))));
+
+        // Item 4: start_relay_and_sync_geoip re-checks proxy on GeoIP timeout/error
+        let stall_proxy = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_proxy.local_addr().unwrap().port();
+        let p_geo_mut = store.create_profile(ProfileCreateInput {
+            id: Some("p_geo_mut00001".into()), name: "GeoMut".into(),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: stall_port, username: String::new(), password: RedactedString::default() }),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let store_mut = store.clone();
+        let pid_mut = p_geo_mut.id.clone();
+        let geo_srv = tokio::spawn(async move {
+            let _acc = stall_proxy.accept().await;
+            let _ = store_mut.update_profile(&pid_mut, ProfileUpdateInput { clear_proxy: true, ..Default::default() });
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let ep = GeoIpEndpoints {
+            primary_url: "http://geo.invalid/p".into(), primary_timeout: Duration::from_millis(200),
+            secondary_url: "http://geo.invalid/s".into(), secondary_timeout: Duration::from_millis(200),
+            ipv6_fallback_url: "http://geo.invalid/6".into(), ipv6_fallback_timeout: Duration::from_millis(200),
+        };
+        let mut p_mut_copy = p_geo_mut.clone();
+        let (relay_after, _ip, warn_after) = launcher
+            .start_relay_and_sync_geoip_with(
+                &p_geo_mut.id,
+                &mut p_mut_copy,
+                &LaunchOptions { sync_geoip: true, ..Default::default() },
+                Duration::from_millis(250),
+                &ep,
+            )
+            .await
+            .unwrap();
+        assert!(relay_after.is_none() && p_mut_copy.proxy.is_none() && warn_after.is_none(), "proxy removal during GeoIP timeout must drop relay instead of keeping stale proxy");
+        geo_srv.abort();
+
+        // Item 7: stop_all_graceful immediately cancels start_profile waiting inside wait_for_cdp_ready
+        let tmp_sd = TempDirGuard::new("audit2-fast-sd");
+        let fake_chrome = tmp_sd.path().join("fake-chromium");
+        std::fs::write(&fake_chrome, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nsleep 60\n").unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let store_sd = Arc::new(Store::open_in_memory().unwrap());
+        store_sd.save_settings(&AppSettings {
+            active_runtime_id: Some("custom".into()),
+            custom_chromium_path: Some(fake_chrome.to_string_lossy().into_owned()),
+            data_dir: tmp_sd.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        }).unwrap();
+        let launcher_sd = Arc::new(Launcher::new(store_sd.clone(), tmp_sd.path().to_path_buf()));
+        let p_sd = test_profile(&store_sd, "p_fast_sd00001");
+        let mut status_rx = launcher_sd.subscribe_status();
+        let l_start = launcher_sd.clone();
+        let pid_sd = p_sd.id.clone();
+        let start_fut = tokio::spawn(async move { l_start.start_profile(&pid_sd, LaunchOptions::default()).await });
+        // Wait until launch reaches Starting state (inside wait_for_cdp_ready)
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_dl {
+            if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_millis(200), status_rx.recv()).await {
+                if v.profile_id == p_sd.id && v.state == ProfileLifecycleState::Starting { break; }
+            }
+        }
+        let t0 = Instant::now();
+        launcher_sd.stop_all_graceful().await;
+        let start_res = tokio::time::timeout(Duration::from_secs(3), start_fut).await.unwrap().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5), "shutdown must cancel wait_for_cdp_ready immediately, took {:?}", t0.elapsed());
+        assert!(matches!(start_res, Err(LauncherError::LaunchFailed(ref m)) if m == SHUTTING_DOWN_MESSAGE), "expected shutdown error, got {start_res:?}");
     }
 }

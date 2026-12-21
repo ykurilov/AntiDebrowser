@@ -72,15 +72,36 @@ const PREFS_HISTORY_EXCEPTION_KEYS: &[&str] = &[
 const PREFS_HISTORY_ROOT_KEYS: &[&str] = &["zerosuggest", "https_upgrade_navigations", "domain_diversity"];
 const PREFS_COOKIES_EXCEPTION_KEYS: &[&str] = &["fedcm_idp_signin", "storage_access", "top_level_storage_access"];
 
-/// Atomically writes `bytes` to `path` via a sibling temp file, `sync_all()`, and `rename()`.
+/// Atomically writes `bytes` to `path` via a sibling temp file, `sync_all()`, and `rename()`
+/// using mode `0o600` on Unix (without a `0644` window).
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_with_mode(path, bytes, 0o600)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file created with `mode` on Unix
+/// (avoiding any `0644` umask window before `rename`), `sync_all()`, and `rename()`.
+pub fn write_file_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), Uuid::new_v4().simple()));
 
     let res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     })()
@@ -564,5 +585,21 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("Local State")).unwrap(), local_state);
         assert_eq!(fs::read_to_string(root.join("Default/Secure Preferences")).unwrap(), secure_prefs);
         assert_eq!(fs::read_to_string(root.join("_antidebrowser_stealth/manifest.json")).unwrap(), stealth);
+    }
+
+    #[test]
+    fn audit2_write_file_atomic_with_mode_sets_exact_permissions() {
+        let tmp = TempDirGuard::new("atomic-mode");
+        let secret = tmp.path().join("secret.json");
+        write_file_atomic_with_mode(&secret, br#"{"token":"x"}"#, 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&secret).unwrap(), r#"{"token":"x"}"#);
+        let group = tmp.path().join("group.json");
+        write_file_atomic_with_mode(&group, b"ok", 0o640).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&group).unwrap().permissions().mode() & 0o777, 0o640);
+        }
     }
 }

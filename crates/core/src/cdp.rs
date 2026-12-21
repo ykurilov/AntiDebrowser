@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::credentials::origin_matches_pattern;
+use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
 use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
@@ -374,9 +374,19 @@ async fn fill_credential_in_session(
     }
     let val = fill_eval.pointer("/result/value").and_then(Value::as_object)
         .ok_or_else(|| CdpError::InvalidResponse("credential fill did not return a JSON object".into()))?;
+    if val.get("status").and_then(Value::as_str) == Some("origin_mismatch") {
+        let actual_url = val.get("actualUrl").and_then(Value::as_str).unwrap_or("").to_owned();
+        return Err(CdpError::OriginMismatch { actual_url, origin_pattern: credential.origin_pattern.clone() });
+    }
     if let Some(err_msg) = val.get("error").and_then(Value::as_str) {
         return Err(CdpError::Protocol { method: "Runtime.evaluate".into(), message: err_msg.into() });
     }
+    let origin = val
+        .get("actualOrigin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "null")
+        .map(str::to_owned)
+        .unwrap_or(origin);
 
     let flag = |k: &str| val.get(k).and_then(Value::as_bool).unwrap_or(false);
     let (username_filled, password_filled, mut submitted) = (flag("usernameFilled"), flag("passwordFilled"), flag("submitted"));
@@ -410,11 +420,29 @@ fn js_lit<T: Serialize + ?Sized>(v: &T) -> Result<String, CdpError> {
 }
 
 fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel: Option<&str>, submit: bool) -> Result<String, CdpError> {
+    let origin_spec = parse_origin_pattern_spec(&cred.origin_pattern).map_err(|_| CdpError::OriginMismatch {
+        actual_url: String::new(),
+        origin_pattern: cred.origin_pattern.clone(),
+    })?;
+    let spec_js = js_lit(&origin_spec)?;
     let (u, p) = (js_lit(&cred.username)?, js_lit(cred.password.expose())?);
     let (us, ps) = (js_lit(&u_sel.map(str::trim).filter(|s| !s.is_empty()))?, js_lit(&p_sel.map(str::trim).filter(|s| !s.is_empty()))?);
     Ok(format!(
-        r#"((u, p, uSel, pSel, doSubmit) => {{
+        r#"((originSpec, u, p, uSel, pSel, doSubmit) => {{
   try {{
+    const href = String(window.location.href || '');
+    let parsedUrl;
+    try {{ parsedUrl = new URL(href); }} catch (_) {{ return {{ status: 'origin_mismatch', actualUrl: href }}; }}
+    const scheme = String(parsedUrl.protocol || '').replace(/:$/, '').toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return {{ status: 'origin_mismatch', actualUrl: href }};
+    if (originSpec.requiredScheme && scheme !== originSpec.requiredScheme) return {{ status: 'origin_mismatch', actualUrl: href }};
+    const port = parsedUrl.port ? Number(parsedUrl.port) : (scheme === 'https' ? 443 : 80);
+    if (originSpec.requiredPort != null && port !== originSpec.requiredPort) return {{ status: 'origin_mismatch', actualUrl: href }};
+    const host = String(parsedUrl.hostname || '').replace(/\.+$/, '').toLowerCase();
+    if (!host) return {{ status: 'origin_mismatch', actualUrl: href }};
+    const hostOk = originSpec.isIp ? (host === originSpec.host) : (host === originSpec.host || host.endsWith('.' + originSpec.host));
+    if (!hostOk) return {{ status: 'origin_mismatch', actualUrl: href }};
+
     const roots = [document], seen = new Set([document]);
     const walk = (r) => {{ try {{ for (const e of r.querySelectorAll('*')) if (e.shadowRoot && !seen.has(e.shadowRoot)) {{ seen.add(e.shadowRoot); roots.push(e.shadowRoot); walk(e.shadowRoot); }} }} catch (_) {{}} }};
     walk(document);
@@ -427,7 +455,11 @@ fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel:
     const qDeep = (rs, sel) => rs.flatMap((r) => {{ try {{ return Array.from(r.querySelectorAll(sel)); }} catch (_) {{ return []; }} }});
     const pickSel = (rs, sel) => {{ const m = qDeep(rs, sel); return m.find(isVis) || m[0] || null; }};
     const formOf = (el) => el && (el.form || (typeof el.closest === 'function' ? el.closest('form') : null));
-    const pwEl = pSel ? pickSel(roots, pSel) : (qDeep(roots, 'input[type="password"]').find(isVis) || null);
+    const isPwInput = (el) => Boolean(el && el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password');
+    const rawPwEl = pSel ? pickSel(roots, pSel) : (qDeep(roots, 'input[type="password"]').find(isVis) || null);
+    if (pSel && !rawPwEl) return {{ status: 'password_not_found', error: 'password_not_found: password selector did not match any element' }};
+    if (rawPwEl && !isPwInput(rawPwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
+    const pwEl = rawPwEl;
     const skip = new Set(['password','hidden','checkbox','radio','submit','button','file','reset','image']);
     const isUser = (el) => el && el !== pwEl && isVis(el) && !skip.has(String(el.type || 'text').toLowerCase());
     const sels = [
@@ -459,16 +491,21 @@ fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel:
     }};
     let usernameFilled = false, passwordFilled = false, submitted = false, needsEnterKey = false;
     if (userEl) {{ setVal(userEl, u); usernameFilled = true; }}
-    if (pwEl) {{ setVal(pwEl, p); passwordFilled = true; }}
+    if (pwEl) {{
+      if (!isPwInput(pwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
+      pwEl.setAttribute('data-adb-secret-filled', '1');
+      setVal(pwEl, p);
+      passwordFilled = true;
+    }}
     if (doSubmit && (usernameFilled || passwordFilled)) {{
       const form = formOf(pwEl) || formOf(userEl);
       const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).find((b) => !b.disabled && isVis(b)) || null : null;
       if (btn) {{ btn.click(); submitted = true; }}
       else {{ try {{ (pwEl || userEl)?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
     }}
-    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey }};
+    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, actualOrigin: parsedUrl.origin }};
   }} catch (e) {{ return {{ error: String(e && e.message ? e.message : e) }}; }}
-}})({u}, {p}, {us}, {ps}, {submit})"#
+}})({spec_js}, {u}, {p}, {us}, {ps}, {submit})"#
     ))
 }
 
@@ -733,7 +770,7 @@ mod tests {
                             "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
                             "Runtime.evaluate" => {
                                 let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
-                                json!({ "result": { "value": if expr.contains("window.location.href") { json!(live_href) } else { fill_resp.clone() } } })
+                                json!({ "result": { "value": if expr == "String(window.location.href || '')" { json!(live_href) } else { fill_resp.clone() } } })
                             }
                             _ => json!({}),
                         };
@@ -768,5 +805,44 @@ mod tests {
         assert!(!serde_json::to_string(&res).unwrap().contains("ULTRA_SECRET_PW_9876"));
         let sent2 = rx2.await.unwrap();
         assert!(sent2.iter().any(|m| m.contains("\"Input.dispatchKeyEvent\"")) && sent2.iter().any(|m| m.contains("\"Target.detachFromTarget\"")) && !sent2.iter().any(|m| m.contains("\"Runtime.enable\"")));
+    }
+
+    #[tokio::test]
+    async fn audit2_atomic_origin_check_strict_password_input_and_secret_marker() {
+        let cred = CredentialRecord {
+            id: "c_0123456789ab".into(), profile_id: "p_0123456789ab".into(), label: "Suno".into(),
+            origin_pattern: "https://*.suno.com:8443".into(), username: "artist@example.com".into(),
+            password: crate::models::RedactedString::new("SECRET_PW"), notes: String::new(), created_at: 1, updated_at: 1,
+        };
+        let js = build_credential_fill_js(&cred, None, Some("#pw"), false).unwrap();
+        assert!(js.contains("origin_mismatch"), "JS must include atomic origin check");
+        assert!(js.contains("data-adb-secret-filled"), "JS must mark filled password field");
+        assert!(js.contains("password_not_found"), "JS must reject non-password elements");
+        assert!(js.contains("\"host\":\"suno.com\"") && js.contains("\"requiredScheme\":\"https\"") && js.contains("\"requiredPort\":8443"));
+        assert!(js.find("origin_mismatch").unwrap() < js.find("setVal").unwrap(), "origin check must run before filling");
+
+        let cred2 = CredentialRecord { origin_pattern: "suno.com".into(), ..cred.clone() };
+        let (p_redir, _rx) = spawn_mock_cdp(
+            "https://suno.com/login",
+            "https://suno.com/login",
+            json!({ "status": "origin_mismatch", "actualUrl": "https://evil.example/sso" }),
+        ).await;
+        match fill_credential_via_cdp(p_redir, Some("page-1"), &cred2, None, None, false, Duration::from_secs(5)).await {
+            Err(CdpError::OriginMismatch { actual_url, origin_pattern }) => {
+                assert_eq!(actual_url, "https://evil.example/sso");
+                assert_eq!(origin_pattern, "suno.com");
+            }
+            other => panic!("expected OriginMismatch on atomic redirect, got {other:?}"),
+        }
+
+        let (p_nonpw, _rx2) = spawn_mock_cdp(
+            "https://suno.com/login",
+            "https://suno.com/login",
+            json!({ "status": "password_not_found", "error": "password_not_found: target element is not an <input type=\"password\">" }),
+        ).await;
+        match fill_credential_via_cdp(p_nonpw, Some("page-1"), &cred2, None, Some("#text-input"), false, Duration::from_secs(5)).await {
+            Err(CdpError::Protocol { message, .. }) => assert!(message.contains("password_not_found")),
+            other => panic!("expected Protocol(password_not_found), got {other:?}"),
+        }
     }
 }
