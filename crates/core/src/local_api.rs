@@ -755,7 +755,23 @@ async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState)
             patch.proxy = Some(parse_proxy(trimmed, None).map_err(|e| json_err(400, "invalid_proxy", e.to_string()))?);
         }
     }
+    let ext_lock = if patch.extensions.is_some() {
+        let lock = state.launcher.get_profile_lock(&resolved.id);
+        let guard = lock.lock_owned().await;
+        if state
+            .store
+            .get_profile(&resolved.id)
+            .map_err(map_store_error)?
+            .is_some_and(|p| p.block_agent_access)
+        {
+            return Err(agent_access_blocked());
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let profile = state.store.update_profile(&resolved.id, patch).map_err(map_store_error)?;
+    drop(ext_lock);
     state.notify_profiles_changed();
     let view = state.launcher.runtime_view(&profile.id).await;
     let launch = state.store.get_launch(&profile.id).ok().flatten();
@@ -1211,6 +1227,59 @@ mod tests {
         assert!(health["default_agent_profile_id"].is_null(), "handle_health must not return blocked default profile id: {health}");
         let (_, list) = t.json(Method::GET, "/v1/profiles", None).await;
         assert!(list["default_agent_profile_id"].is_null(), "handle_list_profiles must not return blocked default profile id: {list}");
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit4_patch_profile_extensions_acquires_profile_lock_and_validates() {
+        let t = TestApi::start("audit4-ext-lock").await;
+        let p = mk_profile(&t.store, "ExtLockProfile", false);
+        t.store
+            .upsert_extension(&crate::models::ExtensionRecord {
+                id: "ext_valid_api".into(),
+                name: "Valid Ext".into(),
+                extension_id: "c".repeat(32),
+                load_dir: "/tmp/ext_valid_api".into(),
+                source: "local".into(),
+                created_at: 100,
+            })
+            .unwrap();
+
+        // Hold per-profile lock; PATCH with extensions must wait until lock is released
+        let lock = t.launcher.get_profile_lock(&p.id);
+        let held = lock.lock_owned().await;
+        let base = t.base.clone();
+        let auth = t.auth.clone();
+        let pid = p.id.clone();
+        let client = t.client.clone();
+        let patch_task = tokio::spawn(async move {
+            client
+                .request(Method::PATCH, format!("{base}/v1/profiles/{pid}"))
+                .header("Authorization", auth)
+                .json(&json!({ "extensions": ["ext_valid_api"] }))
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !patch_task.is_finished(),
+            "PATCH /v1/profiles/{{id}} with extensions must wait for profile_lock"
+        );
+        drop(held);
+        let resp = tokio::time::timeout(Duration::from_secs(3), patch_task).await.unwrap().unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Unknown extension ID must be rejected with 400 invalid_input
+        let (st, err_body) = t
+            .json(
+                Method::PATCH,
+                &format!("/v1/profiles/{}", p.id),
+                Some(&json!({ "extensions": ["ext_does_not_exist"] })),
+            )
+            .await;
+        assert_eq!((st, &err_body["code"]), (400, &json!("invalid_input")));
 
         t.shutdown().await;
     }
