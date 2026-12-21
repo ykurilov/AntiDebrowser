@@ -562,12 +562,19 @@ mod tests {
         assert!(state.store.get_profile(&profile.id).unwrap().is_some());
 
         // update_profile_impl acquires profile lock cleanly when updating extensions
+        let src_ext = tmp.0.join("purge_guard_ext");
+        std::fs::create_dir_all(&src_ext).unwrap();
+        std::fs::write(
+            src_ext.join("manifest.json"),
+            br#"{"manifest_version": 3, "name": "Purge Guard Ext", "version": "1.0.0"}"#,
+        ).unwrap();
+        let ext_rec = commands::install_extension_impl(&state, &src_ext.to_string_lossy()).await.unwrap();
         let updated = commands::update_profile_impl(
             &state,
             &profile.id,
-            ProfileUpdateInput { extensions: Some(vec!["ext-test".into()]), ..Default::default() },
+            ProfileUpdateInput { extensions: Some(vec![ext_rec.id.clone()]), ..Default::default() },
         ).await.unwrap();
-        assert_eq!(updated.extensions, vec!["ext-test".to_string()]);
+        assert_eq!(updated.extensions, vec![ext_rec.id]);
 
         // Only a currently trashed profile can be purged
         commands::trash_profile_impl(&state, &profile.id).await.unwrap();

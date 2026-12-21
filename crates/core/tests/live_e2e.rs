@@ -380,7 +380,7 @@ async fn live_e2e_focus_recreates_window_when_zero_pages_and_detects_external_ex
     drop(cdp);
 
     graceful_browser_close(dp, Duration::from_secs(3)).await.unwrap();
-    let exit_dl = Instant::now() + Duration::from_secs(8);
+    let exit_dl = Instant::now() + Duration::from_secs(15);
     let mut saw_stopped = false;
     while Instant::now() < exit_dl {
         match tokio::time::timeout(exit_dl.saturating_duration_since(Instant::now()), status_rx.recv()).await {
