@@ -326,6 +326,46 @@ export interface AppSettings {
   auto_start_keep_open: boolean;
   default_webrtc_policy: WebRtcPolicy;
   data_dir: string;
+  default_agent_profile_id: string | null;
+}
+
+export interface CredentialSummary {
+  id: string;
+  profile_id: string;
+  label: string;
+  origin_pattern: string;
+  username: string;
+  notes: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CredentialCreateInput {
+  label: string;
+  origin_pattern: string;
+  username: string;
+  password: string;
+  notes?: string;
+}
+
+export interface CredentialUpdateInput {
+  label?: string;
+  origin_pattern?: string;
+  username?: string;
+  password?: string;
+  notes?: string;
+}
+
+export type McpClientId = "claude" | "codex" | "antigravity";
+
+export interface McpClientInstallStatus {
+  id: McpClientId;
+  name: string;
+  config_path: string;
+  config_exists: boolean;
+  installed: boolean;
+  command_matches: boolean;
+  current_command: string | null;
 }
 
 export interface CoreHealth {
@@ -372,7 +412,12 @@ export type NavSection =
   | "extensions"
   | "trash";
 export type ViewMode = "cards" | "table";
-export type ProfileModalTab = "general" | "proxy" | "fingerprint" | "session";
+export type ProfileModalTab =
+  | "general"
+  | "proxy"
+  | "fingerprint"
+  | "credentials"
+  | "session";
 export type SettingsTab = "runtime" | "mcp" | "general";
 
 export interface ToastMessage {

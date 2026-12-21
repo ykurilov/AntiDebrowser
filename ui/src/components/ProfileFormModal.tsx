@@ -13,16 +13,20 @@ import {
   Globe,
   HardDrive,
   Info,
+  KeyRound,
   Laptop,
   Loader2,
+  Pencil,
   Pin,
   Plus,
   Puzzle,
   RefreshCw,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   ShieldOff,
   Sparkles,
+  Star,
   Trash2,
   Wifi,
   X,
@@ -30,6 +34,7 @@ import {
 import { api, formatError } from "../api/client";
 import type {
   CloseCleanupPolicy,
+  CredentialSummary,
   ExtensionRecord,
   FingerprintConfig,
   FingerprintVerdict,
@@ -74,8 +79,10 @@ export interface ProfileFormModalProps {
   extensions: ExtensionRecord[];
   defaultGroupName?: string;
   defaultWebRtcPolicy: WebRtcPolicy;
+  defaultAgentProfileId?: string | null;
+  onSetDefaultAgentProfile?: (profileId: string | null) => Promise<void>;
   onClose: () => void;
-  onCreate?: (input: ProfileCreateInput) => Promise<void>;
+  onCreate?: (input: ProfileCreateInput) => Promise<Profile | void>;
   onUpdate?: (
     profileId: string,
     patch: ProfileUpdateInput,
@@ -104,6 +111,7 @@ const MODAL_TABS: Array<{ id: ProfileModalTab; label: string }> = [
   { id: "general", label: "Основное" },
   { id: "proxy", label: "Прокси" },
   { id: "fingerprint", label: "Отпечаток" },
+  { id: "credentials", label: "Пароли" },
   { id: "session", label: "Сессия" },
 ];
 
@@ -129,6 +137,8 @@ export function ProfileFormModal({
   extensions,
   defaultGroupName = "",
   defaultWebRtcPolicy,
+  defaultAgentProfileId = null,
+  onSetDefaultAgentProfile,
   onClose,
   onCreate,
   onUpdate,
@@ -199,10 +209,36 @@ export function ProfileFormModal({
   const [blockAgentAccess, setBlockAgentAccess] = useState(
     () => editingProfile?.block_agent_access ?? false,
   );
+  const [isDefaultAgentProfile, setIsDefaultAgentProfile] = useState(() =>
+    Boolean(
+      editingProfile &&
+        defaultAgentProfileId === editingProfile.id &&
+        !editingProfile.block_agent_access,
+    ),
+  );
   const [closeCleanup, setCloseCleanup] = useState<CloseCleanupPolicy>(() => ({
     ...DEFAULT_CLOSE_CLEANUP,
     ...(editingProfile?.close_cleanup ?? {}),
   }));
+
+  // Credentials vault state (edit mode)
+  const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
+  const [credentialsLoading, setCredentialsLoading] = useState(false);
+  const [credentialsError, setCredentialsError] = useState<string | null>(null);
+  const [credFormOpen, setCredFormOpen] = useState(false);
+  const [editingCredId, setEditingCredId] = useState<string | null>(null);
+  const [credLabel, setCredLabel] = useState("");
+  const [credOrigin, setCredOrigin] = useState("");
+  const [credUsername, setCredUsername] = useState("");
+  const [credPassword, setCredPassword] = useState("");
+  const [credNotes, setCredNotes] = useState("");
+  const [showCredPassword, setShowCredPassword] = useState(false);
+  const [credSaving, setCredSaving] = useState(false);
+  const [credFormError, setCredFormError] = useState<string | null>(null);
+  const [armedDeleteCredId, setArmedDeleteCredId] = useState<string | null>(
+    null,
+  );
+  const [deletingCredId, setDeletingCredId] = useState<string | null>(null);
 
   // Form submission state
   const [submitting, setSubmitting] = useState(false);
@@ -233,6 +269,36 @@ export function ProfileFormModal({
     setFpObserved(editingProfile.fp_observed);
     setFpVerdict(editingProfile.fp_verdict);
   }, [editingProfile?.fp_observed, editingProfile?.fp_verdict, editingProfile]);
+
+  // Load saved credentials for the profile in edit mode.
+  useEffect(() => {
+    const profileId = editingProfile?.id;
+    if (!profileId) return;
+    let cancelled = false;
+    setCredentialsLoading(true);
+    setCredentialsError(null);
+    void api
+      .listProfileCredentials(profileId)
+      .then((list) => {
+        if (!cancelled) setCredentials(list);
+      })
+      .catch((err) => {
+        if (!cancelled) setCredentialsError(formatError(err));
+      })
+      .finally(() => {
+        if (!cancelled) setCredentialsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingProfile?.id]);
+
+  // Auto-disarm two-step delete button for credentials after 4 seconds.
+  useEffect(() => {
+    if (!armedDeleteCredId) return;
+    const timer = window.setTimeout(() => setArmedDeleteCredId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [armedDeleteCredId]);
 
   const loadFingerprint = async (
     os: PlatformOs,
@@ -516,6 +582,128 @@ export function ProfileFormModal({
     setCloseCleanup((prev) => ({ ...prev, [key]: val }));
   };
 
+  const resetCredForm = () => {
+    setCredFormOpen(false);
+    setEditingCredId(null);
+    setCredLabel("");
+    setCredOrigin("");
+    setCredUsername("");
+    setCredPassword("");
+    setCredNotes("");
+    setShowCredPassword(false);
+    setCredFormError(null);
+  };
+
+  const handleOpenAddCredential = () => {
+    setEditingCredId(null);
+    setCredLabel("");
+    setCredOrigin("");
+    setCredUsername("");
+    setCredPassword("");
+    setCredNotes("");
+    setShowCredPassword(false);
+    setCredFormError(null);
+    setCredFormOpen(true);
+  };
+
+  const handleOpenEditCredential = (cred: CredentialSummary) => {
+    setEditingCredId(cred.id);
+    setCredLabel(cred.label);
+    setCredOrigin(cred.origin_pattern);
+    setCredUsername(cred.username);
+    setCredPassword("");
+    setCredNotes(cred.notes);
+    setShowCredPassword(false);
+    setCredFormError(null);
+    setCredFormOpen(true);
+  };
+
+  const handleSaveCredential = async () => {
+    if (!editingProfile) return;
+    const label = credLabel.trim();
+    const origin_pattern = credOrigin.trim();
+    const username = credUsername.trim();
+    const notesValue = credNotes.trim();
+
+    if (!label) {
+      setCredFormError("Укажите название доступа (например: Suno)");
+      return;
+    }
+    if (!origin_pattern) {
+      setCredFormError("Укажите домен сайта (например: suno.com)");
+      return;
+    }
+    if (!username) {
+      setCredFormError("Укажите логин или email");
+      return;
+    }
+    if (!editingCredId && !credPassword) {
+      setCredFormError("Укажите пароль");
+      return;
+    }
+
+    setCredSaving(true);
+    setCredFormError(null);
+    try {
+      if (editingCredId) {
+        const updated = await api.updateProfileCredential(editingCredId, {
+          label,
+          origin_pattern,
+          username,
+          notes: notesValue,
+          ...(credPassword ? { password: credPassword } : {}),
+        });
+        if (!mountedRef.current) return;
+        setCredentials((prev) =>
+          prev.map((c) => (c.id === updated.id ? updated : c)),
+        );
+        onNotify?.("success", "Доступ обновлён", updated.label);
+      } else {
+        const created = await api.createProfileCredential(editingProfile.id, {
+          label,
+          origin_pattern,
+          username,
+          password: credPassword,
+          notes: notesValue,
+        });
+        if (!mountedRef.current) return;
+        setCredentials((prev) => [...prev, created]);
+        onNotify?.("success", "Доступ сохранён", created.label);
+      }
+      resetCredForm();
+    } catch (err) {
+      if (mountedRef.current) {
+        setCredFormError(formatError(err));
+      }
+    } finally {
+      if (mountedRef.current) setCredSaving(false);
+    }
+  };
+
+  const handleDeleteCredential = async (cred: CredentialSummary) => {
+    if (armedDeleteCredId !== cred.id) {
+      setArmedDeleteCredId(cred.id);
+      return;
+    }
+    setArmedDeleteCredId(null);
+    setDeletingCredId(cred.id);
+    try {
+      await api.deleteProfileCredential(cred.id);
+      if (!mountedRef.current) return;
+      setCredentials((prev) => prev.filter((c) => c.id !== cred.id));
+      if (editingCredId === cred.id) {
+        resetCredForm();
+      }
+      onNotify?.("info", "Доступ удалён", cred.label);
+    } catch (err) {
+      if (mountedRef.current) {
+        onNotify?.("error", "Не удалось удалить доступ", formatError(err));
+      }
+    } finally {
+      if (mountedRef.current) setDeletingCredId(null);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (loadingFp) return;
@@ -596,9 +784,18 @@ export function ProfileFormModal({
           personaChanged,
           checkedProxyResult: checkedResult ?? undefined,
         });
+
+        const wantDefault = isDefaultAgentProfile && !blockAgentAccess;
+        const wasDefault = defaultAgentProfileId === editingProfile.id;
+        if (wantDefault && !wasDefault) {
+          await onSetDefaultAgentProfile?.(editingProfile.id);
+        } else if (!wantDefault && wasDefault && !blockAgentAccess) {
+          await onSetDefaultAgentProfile?.(null);
+        }
+
         onClose();
       } else if (onCreate) {
-        await onCreate({
+        const created = await onCreate({
           name: cleanName,
           group_name: groupName,
           tags: finalTags,
@@ -613,6 +810,9 @@ export function ProfileFormModal({
           close_cleanup: closeCleanup,
           extensions: selectedExtensions,
         });
+        if (created && isDefaultAgentProfile && !blockAgentAccess) {
+          await onSetDefaultAgentProfile?.(created.id);
+        }
         onClose();
       }
     } catch (err) {
@@ -733,6 +933,7 @@ export function ProfileFormModal({
     webrtcPolicy,
     keepOpen,
     blockAgentAccess,
+    isDefaultAgentProfile,
     closeCleanup,
     fingerprint: isEdit ? fingerprint : null,
   });
@@ -820,9 +1021,9 @@ export function ProfileFormModal({
             </button>
           </div>
 
-          {/* 4 macOS Tahoe Liquid Glass Segmented Tabs */}
+          {/* 5 macOS Tahoe Liquid Glass Segmented Tabs */}
           <div
-            className="lg-segmented grid grid-cols-4 gap-0.5 h-[32px]"
+            className="lg-segmented grid grid-cols-5 gap-0.5 h-[32px]"
             role="tablist"
             aria-label="Разделы настроек профиля"
           >
@@ -1575,7 +1776,350 @@ export function ProfileFormModal({
             </>
           )}
 
-          {/* ======================== TAB 4: СЕССИЯ ======================== */}
+          {/* ======================== TAB 4: ПАРОЛИ ======================== */}
+          {activeTab === "credentials" && (
+            <>
+              {!isEdit || !editingProfile ? (
+                <div className="lg-section-group p-5 text-center space-y-2.5">
+                  <div
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent-text)",
+                    }}
+                    className="w-10 h-10 mx-auto rounded-[12px] flex items-center justify-center"
+                  >
+                    <KeyRound className="w-4.5 h-4.5" />
+                  </div>
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    Сейф паролей профиля
+                  </div>
+                  <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] max-w-sm mx-auto">
+                    Сохраните профиль, чтобы добавить доступы для безопасной автоподстановки.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Security Info Banner */}
+                  <div
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      border: "1px solid var(--accent-border)",
+                      color: "var(--text-secondary)",
+                    }}
+                    className="rounded-[12px] px-3.5 py-2.5 flex items-start gap-2.5 text-[11.5px] leading-relaxed"
+                  >
+                    <ShieldCheck
+                      className="w-4 h-4 shrink-0 mt-0.5"
+                      style={{ color: "var(--accent-text)" }}
+                    />
+                    <span>
+                      Агент видит только название, сайт и логин. Пароль подставляется браузером напрямую только на указанном домене и никогда не попадает в чат.
+                    </span>
+                  </div>
+
+                  {/* Header + Add Button */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Сохранённые доступы</span>
+                      <span className="text-[11px] font-medium tabular-nums text-[var(--text-tertiary)]">
+                        ({credentials.length})
+                      </span>
+                    </div>
+                    {!credFormOpen && (
+                      <button
+                        type="button"
+                        onClick={handleOpenAddCredential}
+                        className="lg-btn-tinted"
+                      >
+                        <Plus className="w-3 h-3 stroke-[2.4]" />
+                        Добавить доступ
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Inline Add / Edit Credential Form */}
+                  {credFormOpen && (
+                    <div
+                      className="lg-section-group p-3.5 space-y-3"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!credSaving) void handleSaveCredential();
+                        }
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                          {editingCredId ? "Редактировать доступ" : "Новый доступ"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={resetCredForm}
+                          aria-label="Закрыть форму доступа"
+                          className="lg-btn-icon"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      {credFormError && (
+                        <div
+                          style={{
+                            backgroundColor: "var(--danger-soft)",
+                            border: "1px solid var(--danger-border)",
+                            color: "var(--danger-text)",
+                          }}
+                          className="rounded-[9px] px-3 py-2 text-[11.5px] font-medium flex items-center gap-2"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{credFormError}</span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                            Название *
+                          </label>
+                          <input
+                            type="text"
+                            value={credLabel}
+                            onChange={(e) => {
+                              setCredLabel(e.target.value);
+                              if (credFormError) setCredFormError(null);
+                            }}
+                            placeholder="Например: Suno"
+                            className="hig-input w-full rounded-[9px] px-2.5 py-1.5 text-[12.5px]"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                            Домен сайта *
+                          </label>
+                          <input
+                            type="text"
+                            value={credOrigin}
+                            onChange={(e) => {
+                              setCredOrigin(e.target.value);
+                              if (credFormError) setCredFormError(null);
+                            }}
+                            placeholder="suno.com"
+                            className="hig-input w-full rounded-[9px] px-2.5 py-1.5 text-[12.5px] font-mono-tabular"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                            Логин *
+                          </label>
+                          <input
+                            type="text"
+                            value={credUsername}
+                            onChange={(e) => {
+                              setCredUsername(e.target.value);
+                              if (credFormError) setCredFormError(null);
+                            }}
+                            placeholder="name@example.com"
+                            className="hig-input w-full rounded-[9px] px-2.5 py-1.5 text-[12.5px]"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                            {editingCredId ? "Новый пароль" : "Пароль *"}
+                          </label>
+                          <div className="relative">
+                            <input
+                              type={showCredPassword ? "text" : "password"}
+                              value={credPassword}
+                              onChange={(e) => {
+                                setCredPassword(e.target.value);
+                                if (credFormError) setCredFormError(null);
+                              }}
+                              placeholder={
+                                editingCredId
+                                  ? "Оставьте пустым, чтобы не менять"
+                                  : "Введите пароль"
+                              }
+                              className="hig-input w-full rounded-[9px] pl-2.5 pr-8 py-1.5 text-[12.5px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowCredPassword((v) => !v)}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                              title={
+                                showCredPassword
+                                  ? "Скрыть пароль"
+                                  : "Показать пароль"
+                              }
+                              aria-label={
+                                showCredPassword
+                                  ? "Скрыть пароль"
+                                  : "Показать пароль"
+                              }
+                            >
+                              {showCredPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                          Заметка (опционально)
+                        </label>
+                        <input
+                          type="text"
+                          value={credNotes}
+                          onChange={(e) => setCredNotes(e.target.value)}
+                          placeholder="Подсказка для себя или агента (например: основной рабочий аккаунт)"
+                          className="hig-input w-full rounded-[9px] px-2.5 py-1.5 text-[12.5px]"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={resetCredForm}
+                          disabled={credSaving}
+                          className="lg-btn"
+                        >
+                          Отмена
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveCredential()}
+                          disabled={credSaving}
+                          className="lg-btn-primary"
+                        >
+                          {credSaving ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3 stroke-[2.4]" />
+                          )}
+                          {editingCredId ? "Сохранить доступ" : "Добавить"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Saved Credentials List */}
+                  {credentialsError && (
+                    <div
+                      style={{
+                        backgroundColor: "var(--danger-soft)",
+                        border: "1px solid var(--danger-border)",
+                        color: "var(--danger-text)",
+                      }}
+                      className="rounded-[10px] px-3 py-2 text-[12px] flex items-center gap-2"
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{credentialsError}</span>
+                    </div>
+                  )}
+
+                  {credentialsLoading ? (
+                    <div className="lg-section-group px-4 py-6 flex items-center justify-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-tertiary)]" />
+                      Загрузка доступов…
+                    </div>
+                  ) : credentials.length === 0 ? (
+                    !credFormOpen && (
+                      <div className="lg-section-group px-4 py-5 text-center text-[12px] text-[var(--text-tertiary)]">
+                        Пока нет сохранённых доступов. Нажмите «Добавить доступ», чтобы сохранить логин и пароль для безопасной подстановки.
+                      </div>
+                    )
+                  ) : (
+                    <div className="lg-section-group divide-y divide-[var(--border-hairline)] overflow-hidden">
+                      {credentials.map((cred) => {
+                        const isArmed = armedDeleteCredId === cred.id;
+                        const isDeleting = deletingCredId === cred.id;
+                        return (
+                          <div
+                            key={cred.id}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[var(--bg-card-hover)] hig-transition"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                                  {cred.label}
+                                </span>
+                                <span className="text-[11px] font-mono-tabular text-[var(--text-tertiary)] truncate">
+                                  {cred.origin_pattern}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] min-w-0">
+                                <span className="font-mono-tabular truncate">
+                                  {cred.username}
+                                </span>
+                                {cred.notes && (
+                                  <>
+                                    <span className="text-[var(--text-tertiary)] opacity-60 shrink-0">
+                                      ·
+                                    </span>
+                                    <span className="text-[var(--text-tertiary)] truncate">
+                                      {cred.notes}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditCredential(cred)}
+                                disabled={isDeleting}
+                                title="Редактировать доступ"
+                                aria-label={`Редактировать доступ ${cred.label}`}
+                                className="lg-btn-icon"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDeleteCredential(cred)
+                                }
+                                onBlur={() => {
+                                  if (isArmed) setArmedDeleteCredId(null);
+                                }}
+                                disabled={isDeleting}
+                                title={
+                                  isArmed
+                                    ? "Нажмите ещё раз для удаления"
+                                    : "Удалить доступ"
+                                }
+                                aria-label={`Удалить доступ ${cred.label}`}
+                                className={
+                                  isArmed
+                                    ? "lg-btn-danger-solid"
+                                    : "lg-btn-icon lg-btn-icon-danger"
+                                }
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                {isArmed && <span>Удалить?</span>}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {/* ======================== TAB 5: СЕССИЯ ======================== */}
           {activeTab === "session" && (
             <>
               {/* Grouped Behavior Toggles */}
@@ -1600,6 +2144,34 @@ export function ProfileFormModal({
                 <div className="p-3.5 flex items-start justify-between gap-3">
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      <Star
+                        className="w-3.5 h-3.5 shrink-0"
+                        style={{
+                          color:
+                            isDefaultAgentProfile && !blockAgentAccess
+                              ? "var(--accent-text)"
+                              : "var(--text-secondary)",
+                        }}
+                      />
+                      Профиль по умолчанию для агентов
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                      {blockAgentAccess
+                        ? "Недоступно, пока запрещён доступ агентам"
+                        : "Агент сможет открывать этот профиль без указания ID."}
+                    </p>
+                  </div>
+                  <AppleSwitch
+                    checked={isDefaultAgentProfile && !blockAgentAccess}
+                    disabled={blockAgentAccess}
+                    onChange={setIsDefaultAgentProfile}
+                    ariaLabel="Профиль по умолчанию для агентов"
+                  />
+                </div>
+
+                <div className="p-3.5 flex items-start justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
                       <ShieldOff
                         className="w-3.5 h-3.5 shrink-0"
                         style={{
@@ -1616,7 +2188,10 @@ export function ProfileFormModal({
                   </div>
                   <AppleSwitch
                     checked={blockAgentAccess}
-                    onChange={setBlockAgentAccess}
+                    onChange={(next) => {
+                      setBlockAgentAccess(next);
+                      if (next) setIsDefaultAgentProfile(false);
+                    }}
                     ariaLabel="Запретить доступ агентам (MCP)"
                   />
                 </div>

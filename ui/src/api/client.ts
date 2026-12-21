@@ -6,11 +6,16 @@ import type {
   BootstrapPayload,
   CaptureFingerprintResult,
   CloneMode,
+  CredentialCreateInput,
+  CredentialSummary,
+  CredentialUpdateInput,
   ExtensionRecord,
   FingerprintConfig,
   FingerprintVerdict,
   GroupRecord,
   LaunchOutcome,
+  McpClientId,
+  McpClientInstallStatus,
   McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
@@ -348,6 +353,63 @@ export const api = {
   async getMcpStatus(): Promise<McpStatusPayload> {
     if (!isTauriRuntime()) return mockApi.getMcpStatus();
     return invoke<McpStatusPayload>("get_mcp_status");
+  },
+
+  async listProfileCredentials(profileId: string): Promise<CredentialSummary[]> {
+    if (!isTauriRuntime()) return mockApi.listProfileCredentials(profileId);
+    return invoke<CredentialSummary[]>("list_profile_credentials", { profileId });
+  },
+
+  async createProfileCredential(
+    profileId: string,
+    input: CredentialCreateInput,
+  ): Promise<CredentialSummary> {
+    if (!isTauriRuntime()) return mockApi.createProfileCredential(profileId, input);
+    return invoke<CredentialSummary>("create_profile_credential", {
+      profileId,
+      input,
+    });
+  },
+
+  async updateProfileCredential(
+    credentialId: string,
+    input: CredentialUpdateInput,
+  ): Promise<CredentialSummary> {
+    if (!isTauriRuntime()) {
+      return mockApi.updateProfileCredential(credentialId, input);
+    }
+    return invoke<CredentialSummary>("update_profile_credential", {
+      credentialId,
+      input,
+    });
+  },
+
+  async deleteProfileCredential(credentialId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return mockApi.deleteProfileCredential(credentialId);
+    return invoke<boolean>("delete_profile_credential", { credentialId });
+  },
+
+  async getMcpClientsStatus(): Promise<McpClientInstallStatus[]> {
+    if (!isTauriRuntime()) return mockApi.getMcpClientsStatus();
+    return invoke<McpClientInstallStatus[]>("get_mcp_clients_status");
+  },
+
+  async installMcpForClient(
+    clientId: McpClientId,
+  ): Promise<McpClientInstallStatus> {
+    if (!isTauriRuntime()) return mockApi.installMcpForClient(clientId);
+    return invoke<McpClientInstallStatus>("install_mcp_for_client", {
+      clientId,
+    });
+  },
+
+  async uninstallMcpForClient(
+    clientId: McpClientId,
+  ): Promise<McpClientInstallStatus> {
+    if (!isTauriRuntime()) return mockApi.uninstallMcpForClient(clientId);
+    return invoke<McpClientInstallStatus>("uninstall_mcp_for_client", {
+      clientId,
+    });
   },
 
   async pickFile(options: {

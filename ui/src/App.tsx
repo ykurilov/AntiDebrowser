@@ -34,6 +34,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_start_keep_open: true,
   default_webrtc_policy: "disable_non_proxied_udp",
   data_dir: "",
+  default_agent_profile_id: null,
 };
 
 const FOCUS_SYNC_THROTTLE_MS = 2000;
@@ -172,13 +173,16 @@ export function App() {
     lastBackendSyncAtRef.current = Date.now();
     const requestedAt = ++runtimeClockRef.current;
     try {
-      const [freshProfiles, freshGroups, views] = await Promise.all([
-        api.listProfiles({ include_trashed: true }),
-        api.listGroups(),
-        api.getRuntimeViews(),
-      ]);
+      const [freshProfiles, freshGroups, views, freshSettings] =
+        await Promise.all([
+          api.listProfiles({ include_trashed: true }),
+          api.listGroups(),
+          api.getRuntimeViews(),
+          api.getSettings(),
+        ]);
       setProfiles(freshProfiles);
       setGroups(freshGroups);
+      setSettings(freshSettings);
       applyRuntimeSnapshot(views, requestedAt);
     } catch {
       // A failed background refresh is harmless: the next focus or event retries.
@@ -418,8 +422,20 @@ export function App() {
     [notify],
   );
 
+  const handleSetDefaultAgentProfile = useCallback(
+    async (profileId: string | null) => {
+      const latest = await api.getSettings();
+      const saved = await api.saveSettings({
+        ...latest,
+        default_agent_profile_id: profileId,
+      });
+      setSettings(saved);
+    },
+    [],
+  );
+
   const handleCreateProfile = useCallback(
-    async (input: ProfileCreateInput) => {
+    async (input: ProfileCreateInput): Promise<Profile> => {
       const createdByBackend = await api.createProfile(input);
       // Show the proxy check made in the form even if the backend did not echo it back.
       const created: Profile =
@@ -431,6 +447,7 @@ export function App() {
         setActiveSection("all");
       }
       notify("success", "Профиль создан", created.name);
+      return created;
     },
     [activeSection, notify],
   );
@@ -452,6 +469,13 @@ export function App() {
       setProfiles((prev) =>
         prev.map((p) => (p.id === profileId ? merged : p)),
       );
+      if (merged.block_agent_access) {
+        setSettings((prev) =>
+          prev.default_agent_profile_id === profileId
+            ? { ...prev, default_agent_profile_id: null }
+            : prev,
+        );
+      }
       const isProfileRunning = runtimeById[profileId]?.state === "running";
       notify(
         "success",
@@ -635,6 +659,11 @@ export function App() {
         const trashed = await api.trashProfile(profile.id);
         setProfiles((prev) =>
           prev.map((p) => (p.id === profile.id ? trashed : p)),
+        );
+        setSettings((prev) =>
+          prev.default_agent_profile_id === profile.id
+            ? { ...prev, default_agent_profile_id: null }
+            : prev,
         );
         if (editingProfileId === profile.id) {
           setEditingProfileId(null);
@@ -917,6 +946,7 @@ export function App() {
           <ProfileList
             profiles={filteredProfiles}
             runtimeById={runtimeById}
+            defaultAgentProfileId={settings.default_agent_profile_id}
             viewMode={viewMode}
             isTrashView={activeSection === "trash"}
             hasActiveFilters={hasActiveFilters}
@@ -957,6 +987,8 @@ export function App() {
           extensions={extensions}
           defaultGroupName={selectedGroup ?? ""}
           defaultWebRtcPolicy={settings.default_webrtc_policy}
+          defaultAgentProfileId={settings.default_agent_profile_id}
+          onSetDefaultAgentProfile={handleSetDefaultAgentProfile}
           onClose={() => {
             setCreateOpen(false);
             setEditingProfileId(null);

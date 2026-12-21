@@ -18,6 +18,8 @@ import {
 import { api, formatError } from "../api/client";
 import type {
   AppSettings,
+  McpClientId,
+  McpClientInstallStatus,
   McpStatusPayload,
   RuntimeDownloadProgress,
   RuntimeInfo,
@@ -64,6 +66,11 @@ export function SettingsModal({
   const [copiedPath, setCopiedPath] = useState(false);
   const [mcpStatus, setMcpStatus] = useState<McpStatusPayload | null>(null);
   const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpClients, setMcpClients] = useState<McpClientInstallStatus[]>([]);
+  const [mcpClientsLoading, setMcpClientsLoading] = useState(false);
+  const [busyMcpClientId, setBusyMcpClientId] = useState<McpClientId | null>(
+    null,
+  );
   const [copiedMcpBinary, setCopiedMcpBinary] = useState(false);
   const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
 
@@ -94,7 +101,26 @@ export function SettingsModal({
       }
     };
 
+    const loadClients = async () => {
+      setMcpClientsLoading(true);
+      try {
+        const list = await api.getMcpClientsStatus();
+        if (!cancelled) setMcpClients(list);
+      } catch (err) {
+        if (!cancelled) {
+          onNotify(
+            "error",
+            "Не удалось проверить конфиги MCP-клиентов",
+            formatError(err),
+          );
+        }
+      } finally {
+        if (!cancelled) setMcpClientsLoading(false);
+      }
+    };
+
     void loadStatus(true);
+    void loadClients();
 
     return () => {
       cancelled = true;
@@ -235,6 +261,52 @@ export function SettingsModal({
       );
     } catch {
       onNotify("info", "Конфиг MCP", mcpStatus.binary_path);
+    }
+  };
+
+  const handleInstallMcpClient = async (client: McpClientInstallStatus) => {
+    setBusyMcpClientId(client.id);
+    try {
+      const updated = await api.installMcpForClient(client.id);
+      setMcpClients((prev) =>
+        prev.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      onNotify(
+        "success",
+        `${updated.name} подключён`,
+        "Перезапустите агент, чтобы он подхватил MCP",
+      );
+    } catch (err) {
+      onNotify(
+        "error",
+        `Не удалось подключить ${client.name}`,
+        formatError(err),
+      );
+    } finally {
+      setBusyMcpClientId(null);
+    }
+  };
+
+  const handleUninstallMcpClient = async (client: McpClientInstallStatus) => {
+    setBusyMcpClientId(client.id);
+    try {
+      const updated = await api.uninstallMcpForClient(client.id);
+      setMcpClients((prev) =>
+        prev.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      onNotify(
+        "info",
+        `${updated.name} отключён`,
+        "Перезапустите агент, чтобы он подхватил MCP",
+      );
+    } catch (err) {
+      onNotify(
+        "error",
+        `Не удалось отключить ${client.name}`,
+        formatError(err),
+      );
+    } finally {
+      setBusyMcpClientId(null);
     }
   };
 
@@ -560,6 +632,137 @@ export function SettingsModal({
           {/* ======================== MCP TAB ======================== */}
           {tab === "mcp" && (
             <div className="space-y-4">
+              {/* One-Click MCP Client Installer */}
+              <div className="lg-section-group overflow-hidden">
+                <div
+                  style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                  className="px-4 py-3 flex items-center justify-between gap-2 flex-wrap"
+                >
+                  <div>
+                    <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      Подключение в один клик
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                      Перезапустите агент, чтобы он подхватил MCP. Другие серверы в конфиге не затрагиваются.
+                    </p>
+                  </div>
+                </div>
+
+                {mcpClientsLoading && mcpClients.length === 0 ? (
+                  <div className="px-4 py-5 flex items-center justify-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-tertiary)]" />
+                    Проверка конфигов агентов…
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[var(--border-hairline)]">
+                    {mcpClients.map((client) => {
+                      const isBusy = busyMcpClientId === client.id;
+                      const isConnected =
+                        client.installed && client.command_matches;
+                      const isOutdatedPath =
+                        client.installed && !client.command_matches;
+
+                      return (
+                        <div
+                          key={client.id}
+                          className="px-4 py-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                                {client.name}
+                              </span>
+                              {isConnected ? (
+                                <span
+                                  style={{ color: "var(--success-text)" }}
+                                  className="inline-flex items-center gap-1 text-[11.5px] font-medium"
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: "var(--success)" }}
+                                  />
+                                  Подключён
+                                </span>
+                              ) : isOutdatedPath ? (
+                                <span
+                                  style={{ color: "var(--warning-text)" }}
+                                  className="inline-flex items-center gap-1 text-[11.5px] font-medium"
+                                  title={
+                                    client.current_command
+                                      ? `Текущий путь: ${client.current_command}`
+                                      : undefined
+                                  }
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: "var(--warning)" }}
+                                  />
+                                  Другой путь
+                                </span>
+                              ) : (
+                                <span className="text-[11.5px] text-[var(--text-tertiary)]">
+                                  Не подключён
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono-tabular text-[var(--text-tertiary)] truncate">
+                              {client.config_path}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isOutdatedPath && (
+                              <button
+                                type="button"
+                                disabled={isBusy || busyMcpClientId !== null}
+                                onClick={() =>
+                                  void handleInstallMcpClient(client)
+                                }
+                                className="lg-btn-tinted"
+                              >
+                                {isBusy && (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                )}
+                                Обновить
+                              </button>
+                            )}
+                            {client.installed ? (
+                              <button
+                                type="button"
+                                disabled={isBusy || busyMcpClientId !== null}
+                                onClick={() =>
+                                  void handleUninstallMcpClient(client)
+                                }
+                                className="lg-btn"
+                              >
+                                {isBusy && (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                )}
+                                Отключить
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy || busyMcpClientId !== null}
+                                onClick={() =>
+                                  void handleInstallMcpClient(client)
+                                }
+                                className="lg-btn-tinted"
+                              >
+                                {isBusy && (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                )}
+                                Подключить
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* Local MCP Bridge Status Card */}
               <div
                 style={{
@@ -623,12 +826,12 @@ export function SettingsModal({
                     }}
                     className="px-2.5 py-1 rounded-full text-[11px] font-semibold font-mono-tabular shrink-0"
                   >
-                    {mcpStatus?.tools_count ?? 19} инструментов
+                    {mcpStatus?.tools_count ?? 28} инструментов
                   </span>
                 </div>
 
                 <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                  19 инструментов для Claude Code, Codex, Antigravity и Paseo — управление профилями, вкладками, кликами, снапшотами и скриншотами без перехвата фокуса окна и с поддержкой Keep Open.
+                  {mcpStatus?.tools_count ?? 28} инструментов для Claude Code, Codex, Antigravity и Paseo — управление профилями, вкладками, кликами, снапшотами, скриншотами и безопасной подстановкой паролей без перехвата фокуса окна и с поддержкой Keep Open.
                 </p>
               </div>
 

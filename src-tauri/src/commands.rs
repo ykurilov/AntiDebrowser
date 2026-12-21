@@ -10,9 +10,9 @@ use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, L
 use antidebrowser_core::local_api::runtime_descriptor_path;
 use antidebrowser_core::locale;
 use antidebrowser_core::models::{
-    AppSettings, CloneMode, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
-    ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
-    ProfileRuntimeView,
+    AppSettings, CloneMode, CredentialCreateInput, CredentialSummary, CredentialUpdateInput,
+    ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord, ObservedFingerprint,
+    PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState, ProfileRuntimeView,
     ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
@@ -25,6 +25,7 @@ use antidebrowser_core::{health_check, CoreHealth};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::mcp_installer::{self, McpClientInstallStatus};
 use crate::state::{host_cores, AppState};
 
 // ============================================================================
@@ -187,7 +188,7 @@ pub struct FingerprintAttestationPayload {
 }
 
 /// Number of MCP tools exposed by the bundled `antidebrowser-mcp` binary.
-pub const MCP_TOOLS_COUNT: usize = 19;
+pub const MCP_TOOLS_COUNT: usize = 28;
 
 /// Default fallback path to `antidebrowser-mcp` when not running from an `.app` bundle.
 pub const FALLBACK_MCP_BINARY_PATH: &str =
@@ -602,6 +603,68 @@ pub(crate) fn get_mcp_status_impl(state: &AppState) -> McpStatusPayload {
     }
 }
 
+pub(crate) fn list_profile_credentials_impl(
+    state: &AppState,
+    profile_id: &str,
+) -> Result<Vec<CredentialSummary>, CommandError> {
+    Ok(state.store.list_credentials(profile_id)?)
+}
+
+pub(crate) fn create_profile_credential_impl(
+    state: &AppState,
+    profile_id: &str,
+    input: CredentialCreateInput,
+) -> Result<CredentialSummary, CommandError> {
+    Ok(state.store.create_credential(profile_id, input)?)
+}
+
+pub(crate) fn update_profile_credential_impl(
+    state: &AppState,
+    credential_id: &str,
+    input: CredentialUpdateInput,
+) -> Result<CredentialSummary, CommandError> {
+    Ok(state.store.update_credential(credential_id, input)?)
+}
+
+pub(crate) fn delete_profile_credential_impl(
+    state: &AppState,
+    credential_id: &str,
+) -> Result<bool, CommandError> {
+    Ok(state.store.delete_credential(credential_id)?)
+}
+
+fn current_mcp_binary_path() -> String {
+    let current_exe = std::env::current_exe().ok();
+    resolve_mcp_binary_path_from(current_exe.as_deref())
+}
+
+fn user_home_dir() -> Result<PathBuf, CommandError> {
+    dirs::home_dir()
+        .ok_or_else(|| CommandError::msg("Не удалось определить домашнюю папку пользователя"))
+}
+
+pub(crate) fn get_mcp_clients_status_impl() -> Result<Vec<McpClientInstallStatus>, CommandError> {
+    let home = user_home_dir()?;
+    let binary_path = current_mcp_binary_path();
+    Ok(mcp_installer::get_clients_status(&home, &binary_path))
+}
+
+pub(crate) fn install_mcp_for_client_impl(
+    client_id: &str,
+) -> Result<McpClientInstallStatus, CommandError> {
+    let home = user_home_dir()?;
+    let binary_path = current_mcp_binary_path();
+    mcp_installer::install_for_client(client_id, &home, &binary_path)
+}
+
+pub(crate) fn uninstall_mcp_for_client_impl(
+    client_id: &str,
+) -> Result<McpClientInstallStatus, CommandError> {
+    let home = user_home_dir()?;
+    let binary_path = current_mcp_binary_path();
+    mcp_installer::uninstall_for_client(client_id, &home, &binary_path)
+}
+
 // ============================================================================
 // Tauri v2 IPC Commands (exact contract matching UI)
 // ============================================================================
@@ -969,4 +1032,53 @@ pub fn save_settings(
 #[tauri::command]
 pub fn get_mcp_status(state: State<'_, AppState>) -> Result<McpStatusPayload, String> {
     Ok(get_mcp_status_impl(&state))
+}
+
+#[tauri::command]
+pub fn list_profile_credentials(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<CredentialSummary>, String> {
+    list_profile_credentials_impl(&state, &profile_id).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn create_profile_credential(
+    state: State<'_, AppState>,
+    profile_id: String,
+    input: CredentialCreateInput,
+) -> Result<CredentialSummary, String> {
+    create_profile_credential_impl(&state, &profile_id, input).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn update_profile_credential(
+    state: State<'_, AppState>,
+    credential_id: String,
+    input: CredentialUpdateInput,
+) -> Result<CredentialSummary, String> {
+    update_profile_credential_impl(&state, &credential_id, input).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn delete_profile_credential(
+    state: State<'_, AppState>,
+    credential_id: String,
+) -> Result<bool, String> {
+    delete_profile_credential_impl(&state, &credential_id).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn get_mcp_clients_status() -> Result<Vec<McpClientInstallStatus>, String> {
+    get_mcp_clients_status_impl().map_err(String::from)
+}
+
+#[tauri::command]
+pub fn install_mcp_for_client(client_id: String) -> Result<McpClientInstallStatus, String> {
+    install_mcp_for_client_impl(&client_id).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn uninstall_mcp_for_client(client_id: String) -> Result<McpClientInstallStatus, String> {
+    uninstall_mcp_for_client_impl(&client_id).map_err(String::from)
 }

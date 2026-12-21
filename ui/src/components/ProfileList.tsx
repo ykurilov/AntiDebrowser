@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Square,
+  Star,
   Trash2,
 } from "lucide-react";
 import type {
@@ -53,6 +54,7 @@ function getCloseCleanupBadge(policy?: CloseCleanupPolicy | null): {
 interface ProfileListProps {
   profiles: Profile[];
   runtimeById: Record<string, ProfileRuntimeView>;
+  defaultAgentProfileId?: string | null;
   viewMode: ViewMode;
   isTrashView: boolean;
   hasActiveFilters: boolean;
@@ -71,6 +73,7 @@ interface ProfileListProps {
 export function ProfileList({
   profiles,
   runtimeById,
+  defaultAgentProfileId = null,
   viewMode,
   isTrashView,
   hasActiveFilters,
@@ -220,6 +223,19 @@ export function ProfileList({
                                 aria-label="Постоянный профиль"
                               />
                             )}
+                            {!isTrashView &&
+                              defaultAgentProfileId === profile.id &&
+                              !profile.block_agent_access && (
+                                <span
+                                  title="По умолчанию для ИИ"
+                                  className="inline-flex shrink-0"
+                                >
+                                  <Star
+                                    className="w-3 h-3 text-[var(--text-tertiary)]"
+                                    aria-label="По умолчанию для ИИ"
+                                  />
+                                </span>
+                              )}
                             {profile.block_agent_access && (
                               <ShieldOff
                                 className="w-3 h-3 shrink-0 text-[var(--text-tertiary)]"
@@ -398,6 +414,20 @@ export function ProfileList({
                           <span className="hidden sm:inline">Постоянный</span>
                         </span>
                       )}
+
+                      {!isTrashView &&
+                        defaultAgentProfileId === profile.id &&
+                        !profile.block_agent_access && (
+                          <span
+                            title="Профиль по умолчанию для ИИ-агентов (MCP)"
+                            className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-tertiary)] shrink-0"
+                          >
+                            <Star className="w-3 h-3" />
+                            <span className="hidden sm:inline">
+                              По умолчанию для ИИ
+                            </span>
+                          </span>
+                        )}
 
                       {profile.block_agent_access && (
                         <span

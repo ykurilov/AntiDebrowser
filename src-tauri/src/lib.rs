@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod mcp_installer;
 pub mod shutdown;
 pub mod state;
 
@@ -11,6 +12,7 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 pub use commands::{BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse};
+pub use mcp_installer::McpClientInstallStatus;
 use state::{default_data_dir, AppState};
 
 /// Tracks whether the user explicitly asked to show the window before initial setup finishes.
@@ -155,6 +157,13 @@ pub fn run() -> i32 {
             commands::get_settings,
             commands::save_settings,
             commands::get_mcp_status,
+            commands::list_profile_credentials,
+            commands::create_profile_credential,
+            commands::update_profile_credential,
+            commands::delete_profile_credential,
+            commands::get_mcp_clients_status,
+            commands::install_mcp_for_client,
+            commands::uninstall_mcp_for_client,
         ])
         .setup(move |app| {
             let data_dir = default_data_dir();
@@ -881,7 +890,7 @@ mod tests {
         let initial = commands::get_mcp_status_impl(&state);
         assert!(!initial.ready);
         assert_eq!(initial.port, None);
-        assert_eq!(initial.tools_count, 19);
+        assert_eq!(initial.tools_count, 28);
         assert_eq!(
             initial.runtime_file,
             runtime_descriptor_path(&state.data_dir).to_string_lossy()
@@ -926,7 +935,7 @@ mod tests {
         let running = commands::get_mcp_status_impl(&state);
         assert!(running.ready);
         assert_eq!(running.port, Some(port));
-        assert_eq!(running.tools_count, 19);
+        assert_eq!(running.tools_count, 28);
         let parsed_cfg: serde_json::Value =
             serde_json::from_str(&running.config_json).expect("valid config_json");
         assert_eq!(
@@ -947,5 +956,78 @@ mod tests {
         let after = commands::get_mcp_status_impl(&state);
         assert!(!after.ready);
         assert_eq!(after.port, None);
+    }
+
+    #[test]
+    fn profile_credentials_ipc_crud_never_exposes_password() {
+        use antidebrowser_core::models::{
+            CredentialCreateInput, CredentialUpdateInput, RedactedString,
+        };
+
+        let tmp = TempDataDir::new("creds-ipc");
+        let state = tmp.open_state();
+
+        let profile = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "Vault Profile".to_owned(),
+                ..ProfileCreateInput::default()
+            },
+        )
+        .expect("create profile");
+
+        assert!(commands::list_profile_credentials_impl(&state, &profile.id)
+            .expect("empty list")
+            .is_empty());
+
+        let created = commands::create_profile_credential_impl(
+            &state,
+            &profile.id,
+            CredentialCreateInput {
+                label: "Suno".to_owned(),
+                origin_pattern: "suno.com".to_owned(),
+                username: "artist@example.com".to_owned(),
+                password: RedactedString::new("super-secret-pw"),
+                notes: "Music account".to_owned(),
+            },
+        )
+        .expect("create credential");
+
+        let serialized = serde_json::to_value(&created).expect("serialize CredentialSummary");
+        assert!(serialized.get("password").is_none(), "summary must never contain password");
+        assert_eq!(created.label, "Suno");
+        assert_eq!(created.origin_pattern, "suno.com");
+        assert_eq!(created.username, "artist@example.com");
+
+        let listed = commands::list_profile_credentials_impl(&state, &profile.id).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], created);
+
+        // Partial update with empty password preserves existing secret
+        let updated = commands::update_profile_credential_impl(
+            &state,
+            &created.id,
+            CredentialUpdateInput {
+                label: Some("Suno Studio".to_owned()),
+                notes: Some("Updated note".to_owned()),
+                password: None,
+                ..CredentialUpdateInput::default()
+            },
+        )
+        .expect("update credential");
+        assert_eq!(updated.label, "Suno Studio");
+        assert_eq!(updated.notes, "Updated note");
+        let secret = state
+            .store
+            .get_credential_secret(&created.id)
+            .expect("get secret")
+            .expect("secret exists");
+        assert_eq!(secret.password.expose(), "super-secret-pw");
+
+        assert!(commands::delete_profile_credential_impl(&state, &created.id).expect("delete"));
+        assert!(!commands::delete_profile_credential_impl(&state, &created.id).expect("delete twice"));
+        assert!(commands::list_profile_credentials_impl(&state, &profile.id)
+            .expect("list after delete")
+            .is_empty());
     }
 }

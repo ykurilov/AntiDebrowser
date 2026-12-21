@@ -4,10 +4,15 @@ import type {
   CaptureFingerprintResult,
   CloneMode,
   CloseCleanupPolicy,
+  CredentialCreateInput,
+  CredentialSummary,
+  CredentialUpdateInput,
   ExtensionRecord,
   FingerprintConfig,
   GroupRecord,
   LaunchOutcome,
+  McpClientId,
+  McpClientInstallStatus,
   McpStatusPayload,
   ObservedFingerprint,
   PingResponse,
@@ -248,7 +253,64 @@ let mockSettings: AppSettings = {
   auto_start_keep_open: true,
   default_webrtc_policy: "disable_non_proxied_udp",
   data_dir: "~/Library/Application Support/com.antidebrowser.desktop",
+  default_agent_profile_id: "prof-agents-sg",
 };
+
+const MOCK_MCP_BINARY =
+  "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+
+let mockCredentials: CredentialSummary[] = [
+  {
+    id: "c_a1b2c3d4e5f6",
+    profile_id: "prof-agents-sg",
+    label: "Suno",
+    origin_pattern: "suno.com",
+    username: "studio@kurilov.cloud",
+    notes: "Рабочий аккаунт для генерации треков",
+    created_at: (NOW - 86400 * 5) * 1000,
+    updated_at: (NOW - 86400 * 2) * 1000,
+  },
+  {
+    id: "c_112233445566",
+    profile_id: "prof-agents-sg",
+    label: "GitHub",
+    origin_pattern: "github.com",
+    username: "ykurilov",
+    notes: "",
+    created_at: (NOW - 86400 * 3) * 1000,
+    updated_at: (NOW - 86400 * 3) * 1000,
+  },
+];
+
+let mockMcpClients: McpClientInstallStatus[] = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    config_path: "~/.claude.json",
+    config_exists: true,
+    installed: true,
+    command_matches: true,
+    current_command: MOCK_MCP_BINARY,
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    config_path: "~/.codex/config.toml",
+    config_exists: true,
+    installed: false,
+    command_matches: false,
+    current_command: null,
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    config_path: "~/.gemini/config/mcp_config.json",
+    config_exists: true,
+    installed: false,
+    command_matches: false,
+    current_command: null,
+  },
+];
 
 const DEFAULT_CLOSE_CLEANUP: CloseCleanupPolicy = {
   clear_history: false,
@@ -753,6 +815,12 @@ export const mockApi = {
       updated_at: Math.floor(Date.now() / 1000),
     };
     mockProfiles[idx] = updated;
+    if (
+      updated.block_agent_access &&
+      mockSettings.default_agent_profile_id === profileId
+    ) {
+      mockSettings.default_agent_profile_id = null;
+    }
 
     const rt = mockRuntimeViews[profileId];
     if (
@@ -784,6 +852,9 @@ export const mockApi = {
       trashed_at: Math.floor(Date.now() / 1000),
     };
     mockProfiles[idx] = updated;
+    if (mockSettings.default_agent_profile_id === profileId) {
+      mockSettings.default_agent_profile_id = null;
+    }
     return structuredClone(updated);
   },
 
@@ -1543,8 +1614,7 @@ export const mockApi = {
   },
 
   async getMcpStatus(): Promise<McpStatusPayload> {
-    const binaryPath =
-      "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+    const binaryPath = MOCK_MCP_BINARY;
     const configJson = JSON.stringify(
       {
         mcpServers: {
@@ -1563,9 +1633,113 @@ export const mockApi = {
       binary_path: binaryPath,
       runtime_file:
         "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json",
-      tools_count: 19,
+      tools_count: 28,
       config_json: configJson,
     };
+  },
+
+  async listProfileCredentials(profileId: string): Promise<CredentialSummary[]> {
+    return mockCredentials
+      .filter((c) => c.profile_id === profileId)
+      .map((c) => structuredClone(c));
+  },
+
+  async createProfileCredential(
+    profileId: string,
+    input: CredentialCreateInput,
+  ): Promise<CredentialSummary> {
+    await delay(80);
+    const label = input.label.trim();
+    const origin_pattern = input.origin_pattern.trim();
+    const username = input.username.trim();
+    if (!label) throw new Error("Укажите название доступа");
+    if (!origin_pattern) throw new Error("Укажите домен сайта");
+    if (!username) throw new Error("Укажите логин");
+    if (!input.password) throw new Error("Укажите пароль");
+    const nowMs = Date.now();
+    const created: CredentialSummary = {
+      id: `c_${Math.random().toString(16).slice(2, 14)}`,
+      profile_id: profileId,
+      label,
+      origin_pattern,
+      username,
+      notes: input.notes ?? "",
+      created_at: nowMs,
+      updated_at: nowMs,
+    };
+    mockCredentials = [...mockCredentials, created];
+    return structuredClone(created);
+  },
+
+  async updateProfileCredential(
+    credentialId: string,
+    input: CredentialUpdateInput,
+  ): Promise<CredentialSummary> {
+    await delay(80);
+    const idx = mockCredentials.findIndex((c) => c.id === credentialId);
+    if (idx === -1) throw new Error("Доступ не найден");
+    const current = mockCredentials[idx]!;
+    const updated: CredentialSummary = {
+      ...current,
+      label: input.label !== undefined ? input.label.trim() : current.label,
+      origin_pattern:
+        input.origin_pattern !== undefined
+          ? input.origin_pattern.trim()
+          : current.origin_pattern,
+      username:
+        input.username !== undefined ? input.username.trim() : current.username,
+      notes: input.notes !== undefined ? input.notes : current.notes,
+      updated_at: Date.now(),
+    };
+    if (!updated.label) throw new Error("Укажите название доступа");
+    if (!updated.origin_pattern) throw new Error("Укажите домен сайта");
+    if (!updated.username) throw new Error("Укажите логин");
+    mockCredentials[idx] = updated;
+    return structuredClone(updated);
+  },
+
+  async deleteProfileCredential(credentialId: string): Promise<boolean> {
+    await delay(60);
+    const before = mockCredentials.length;
+    mockCredentials = mockCredentials.filter((c) => c.id !== credentialId);
+    return mockCredentials.length < before;
+  },
+
+  async getMcpClientsStatus(): Promise<McpClientInstallStatus[]> {
+    return structuredClone(mockMcpClients);
+  },
+
+  async installMcpForClient(
+    clientId: McpClientId,
+  ): Promise<McpClientInstallStatus> {
+    await delay(140);
+    const idx = mockMcpClients.findIndex((c) => c.id === clientId);
+    if (idx === -1) throw new Error(`Неизвестный MCP-клиент: ${clientId}`);
+    const updated: McpClientInstallStatus = {
+      ...mockMcpClients[idx]!,
+      config_exists: true,
+      installed: true,
+      command_matches: true,
+      current_command: MOCK_MCP_BINARY,
+    };
+    mockMcpClients[idx] = updated;
+    return structuredClone(updated);
+  },
+
+  async uninstallMcpForClient(
+    clientId: McpClientId,
+  ): Promise<McpClientInstallStatus> {
+    await delay(120);
+    const idx = mockMcpClients.findIndex((c) => c.id === clientId);
+    if (idx === -1) throw new Error(`Неизвестный MCP-клиент: ${clientId}`);
+    const updated: McpClientInstallStatus = {
+      ...mockMcpClients[idx]!,
+      installed: false,
+      command_matches: false,
+      current_command: null,
+    };
+    mockMcpClients[idx] = updated;
+    return structuredClone(updated);
   },
 };
 
