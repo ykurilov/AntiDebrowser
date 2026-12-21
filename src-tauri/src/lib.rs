@@ -336,7 +336,7 @@ mod tests {
 
     use antidebrowser_core::launcher::{CloseOutcome, LaunchOutcome};
     use antidebrowser_core::models::{
-        AppSettings, CloneMode, FingerprintVerdict, ObservedFingerprint, PlatformOs,
+        AppSettings, CloneMode, FingerprintVerdict, ObservedFingerprint, PacingConfig, PlatformOs,
         ProfileCreateInput, ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput,
         ProxyScheme, ThemePreference, WebRtcPolicy,
     };
@@ -717,6 +717,7 @@ mod tests {
                 default_webrtc_policy: WebRtcPolicy::DefaultPublicInterfaceOnly,
                 data_dir: String::new(),
                 default_agent_profile_id: None,
+                pacing: PacingConfig::default(),
             },
         )
         .expect("save settings");
@@ -890,7 +891,7 @@ mod tests {
         let initial = commands::get_mcp_status_impl(&state);
         assert!(!initial.ready);
         assert_eq!(initial.port, None);
-        assert_eq!(initial.tools_count, 28);
+        assert_eq!(initial.tools_count, 29);
         assert_eq!(
             initial.runtime_file,
             runtime_descriptor_path(&state.data_dir).to_string_lossy()
@@ -935,7 +936,7 @@ mod tests {
         let running = commands::get_mcp_status_impl(&state);
         assert!(running.ready);
         assert_eq!(running.port, Some(port));
-        assert_eq!(running.tools_count, 28);
+        assert_eq!(running.tools_count, 29);
         let parsed_cfg: serde_json::Value =
             serde_json::from_str(&running.config_json).expect("valid config_json");
         assert_eq!(

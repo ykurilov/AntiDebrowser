@@ -59,6 +59,8 @@ name = "antidebrowser"
 version = "0.1.0"
 dependencies = [
  "antidebrowser-core",
+ "dirs 6.0.0",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tauri",
@@ -66,8 +68,12 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -79,6 +85,7 @@ dependencies = [
  "der",
  "dirs 6.0.0",
  "futures-util",
+ "iana-time-zone",
  "libc",
  "p256",
  "prost",
@@ -104,6 +111,28 @@ dependencies = [
  "uuid",
  "webpki-roots 0.26.11",
  "zip",
+]
+
+[[package]]
+name = "antidebrowser-mcp"
+version = "0.1.0"
+dependencies = [
+ "antidebrowser-core",
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "futures-util",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

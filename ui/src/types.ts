@@ -319,6 +319,18 @@ export interface RuntimeDownloadProgress {
 
 export type ThemePreference = "system" | "light" | "dark";
 
+export type PacingMode = "fast" | "normal" | "careful";
+
+export interface DomainPacingRule {
+  domain: string;
+  mode: PacingMode;
+}
+
+export interface PacingConfig {
+  default_mode: PacingMode;
+  domain_rules: DomainPacingRule[];
+}
+
 export interface AppSettings {
   theme: ThemePreference;
   active_runtime_id: string | null;
@@ -327,6 +339,7 @@ export interface AppSettings {
   default_webrtc_policy: WebRtcPolicy;
   data_dir: string;
   default_agent_profile_id: string | null;
+  pacing: PacingConfig;
 }
 
 export interface CredentialSummary {

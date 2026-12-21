@@ -671,6 +671,112 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Human-like action pacing mode for MCP browser automation.
+///
+/// Ordered from least strict to most strict (`Fast < Normal < Careful`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacingMode {
+    Fast,
+    Normal,
+    Careful,
+}
+
+impl Default for PacingMode {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl PacingMode {
+    /// Canonical lowercase snake_case string (`"fast"`, `"normal"`, `"careful"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Normal => "normal",
+            Self::Careful => "careful",
+        }
+    }
+}
+
+impl fmt::Display for PacingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-domain pacing rule applied to matching hosts and their subdomains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainPacingRule {
+    pub domain: String,
+    pub mode: PacingMode,
+}
+
+fn default_pacing_mode() -> PacingMode {
+    PacingMode::Normal
+}
+
+fn default_domain_pacing_rules() -> Vec<DomainPacingRule> {
+    vec![DomainPacingRule {
+        domain: "suno.com".to_owned(),
+        mode: PacingMode::Careful,
+    }]
+}
+
+/// Global and per-domain pacing configuration for agent browser actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacingConfig {
+    #[serde(default = "default_pacing_mode")]
+    pub default_mode: PacingMode,
+    #[serde(default = "default_domain_pacing_rules")]
+    pub domain_rules: Vec<DomainPacingRule>,
+}
+
+impl Default for PacingConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: default_pacing_mode(),
+            domain_rules: default_domain_pacing_rules(),
+        }
+    }
+}
+
+impl PacingConfig {
+    /// Computes the effective pacing mode for `page_url` given an optional `session_override`.
+    ///
+    /// Security rule:
+    /// - Domain rules are matched via [`crate::credentials::origin_matches_pattern`] (exact host or
+    ///   proper subdomain; lookalikes such as `evil-suno.com` never match `suno.com`).
+    /// - If multiple domain rules match, the strictest one (`max`) applies.
+    /// - If an explicit domain rule matches (`rule_mode`), `session_override` may ONLY slow down
+    ///   (`rule_mode.max(override_mode)`) and can NEVER speed up weaker than `rule_mode`.
+    /// - If no domain rule matches, `session_override.unwrap_or(self.default_mode)` is used.
+    pub fn effective_mode_for_url(
+        &self,
+        page_url: Option<&str>,
+        session_override: Option<PacingMode>,
+    ) -> PacingMode {
+        let matched_rule_mode = page_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .and_then(|url| {
+                self.domain_rules
+                    .iter()
+                    .filter(|rule| crate::credentials::origin_matches_pattern(url, &rule.domain))
+                    .map(|rule| rule.mode)
+                    .max()
+            });
+
+        match matched_rule_mode {
+            Some(rule_mode) => match session_override {
+                Some(override_mode) => rule_mode.max(override_mode),
+                None => rule_mode,
+            },
+            None => session_override.unwrap_or(self.default_mode),
+        }
+    }
+}
+
 /// Global AntiDebrowser application settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -682,6 +788,8 @@ pub struct AppSettings {
     pub data_dir: String,
     #[serde(default)]
     pub default_agent_profile_id: Option<String>,
+    #[serde(default)]
+    pub pacing: PacingConfig,
 }
 
 impl Default for AppSettings {
@@ -694,6 +802,7 @@ impl Default for AppSettings {
             default_webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
             data_dir: String::new(),
             default_agent_profile_id: None,
+            pacing: PacingConfig::default(),
         }
     }
 }
@@ -1039,6 +1148,7 @@ mod tests {
             data_dir: "/Users/test/Library/Application Support/com.antidebrowser.desktop"
                 .to_string(),
             default_agent_profile_id: Some("p_abc123def456".to_string()),
+            pacing: PacingConfig::default(),
         };
 
         let settings_json = serde_json::to_string(&settings).expect("serialize AppSettings");
@@ -1079,5 +1189,111 @@ mod tests {
         assert!(fill_json.contains("\"username_filled\":true"));
         assert!(fill_json.contains("\"password_filled\":true"));
         assert!(!fill_json.contains("password\""));
+    }
+
+    #[test]
+    fn pacing_config_ordering_defaults_and_security_precedence() {
+        assert!(PacingMode::Fast < PacingMode::Normal);
+        assert!(PacingMode::Normal < PacingMode::Careful);
+
+        let default_cfg = PacingConfig::default();
+        assert_eq!(default_cfg.default_mode, PacingMode::Normal);
+        assert_eq!(
+            default_cfg.domain_rules,
+            vec![DomainPacingRule {
+                domain: "suno.com".to_owned(),
+                mode: PacingMode::Careful,
+            }]
+        );
+
+        // Domain rule matches root & subdomains, never lookalikes.
+        assert_eq!(
+            default_cfg.effective_mode_for_url(Some("https://suno.com/create"), None),
+            PacingMode::Careful
+        );
+        assert_eq!(
+            default_cfg.effective_mode_for_url(Some("https://app.suno.com/me"), None),
+            PacingMode::Careful
+        );
+        assert_eq!(
+            default_cfg.effective_mode_for_url(Some("https://evil-suno.com/"), None),
+            PacingMode::Normal
+        );
+        assert_eq!(
+            default_cfg.effective_mode_for_url(Some("https://suno.com.evil.com/"), None),
+            PacingMode::Normal
+        );
+
+        // Security invariant: session override can NEVER speed up past a domain rule.
+        assert_eq!(
+            default_cfg
+                .effective_mode_for_url(Some("https://suno.com/create"), Some(PacingMode::Fast)),
+            PacingMode::Careful
+        );
+        assert_eq!(
+            default_cfg.effective_mode_for_url(
+                Some("https://app.suno.com/create"),
+                Some(PacingMode::Normal)
+            ),
+            PacingMode::Careful
+        );
+
+        // Session override CAN slow down a less strict domain rule and overrides default_mode when unmatched.
+        let custom_cfg = PacingConfig {
+            default_mode: PacingMode::Normal,
+            domain_rules: vec![
+                DomainPacingRule {
+                    domain: "example.com".to_owned(),
+                    mode: PacingMode::Normal,
+                },
+                DomainPacingRule {
+                    domain: "strict.example.com".to_owned(),
+                    mode: PacingMode::Careful,
+                },
+            ],
+        };
+        assert_eq!(
+            custom_cfg.effective_mode_for_url(
+                Some("https://example.com/"),
+                Some(PacingMode::Careful)
+            ),
+            PacingMode::Careful
+        );
+        assert_eq!(
+            custom_cfg
+                .effective_mode_for_url(Some("https://example.com/"), Some(PacingMode::Fast)),
+            PacingMode::Normal
+        );
+        // Multiple matched rules -> strictest (max).
+        assert_eq!(
+            custom_cfg.effective_mode_for_url(Some("https://strict.example.com/"), None),
+            PacingMode::Careful
+        );
+        // Unmatched URL -> session_override wins over default_mode.
+        assert_eq!(
+            custom_cfg
+                .effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Fast)),
+            PacingMode::Fast
+        );
+        assert_eq!(
+            custom_cfg.effective_mode_for_url(None, Some(PacingMode::Careful)),
+            PacingMode::Careful
+        );
+        assert_eq!(
+            custom_cfg.effective_mode_for_url(Some("about:blank"), None),
+            PacingMode::Normal
+        );
+
+        // Legacy AppSettings JSON without `pacing` deserializes with PacingConfig::default().
+        let legacy_json = r#"{
+            "theme": "system",
+            "active_runtime_id": null,
+            "custom_chromium_path": null,
+            "auto_start_keep_open": true,
+            "default_webrtc_policy": "disable_non_proxied_udp",
+            "data_dir": "/tmp/test"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy AppSettings");
+        assert_eq!(parsed.pacing, PacingConfig::default());
     }
 }

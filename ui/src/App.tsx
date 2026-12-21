@@ -35,6 +35,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   default_webrtc_policy: "disable_non_proxied_udp",
   data_dir: "",
   default_agent_profile_id: null,
+  pacing: {
+    default_mode: "normal",
+    domain_rules: [{ domain: "suno.com", mode: "careful" }],
+  },
 };
 
 const FOCUS_SYNC_THROTTLE_MS = 2000;
@@ -410,16 +414,20 @@ export function App() {
 
   // Actions
   const handleSaveSettings = useCallback(
-    async (next: AppSettings) => {
+    async (next: AppSettings): Promise<boolean> => {
+      const prev = settings;
       setSettings(next);
       try {
         const saved = await api.saveSettings(next);
         setSettings(saved);
+        return true;
       } catch (err) {
+        setSettings(prev);
         notify("error", "Не удалось сохранить настройки", formatError(err));
+        return false;
       }
     },
-    [notify],
+    [notify, settings],
   );
 
   const handleSetDefaultAgentProfile = useCallback(

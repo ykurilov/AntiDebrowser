@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use antidebrowser_core::local_api::{
     default_data_dir, read_runtime_descriptor, ProfileWithRuntime, RuntimeDescriptor,
 };
-use antidebrowser_core::models::{CredentialFillResult, CredentialSummary};
+use antidebrowser_core::models::{
+    CredentialFillResult, CredentialSummary, PacingConfig, PacingMode,
+};
 use antidebrowser_core::profile_id::generate_profile_id;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -79,6 +81,8 @@ pub struct HealthResponse {
     pub active_profiles: usize,
     #[serde(default)]
     pub default_agent_profile_id: Option<String>,
+    #[serde(default)]
+    pub pacing: Option<PacingConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -589,6 +593,31 @@ impl LocalApiBridge {
             .await?;
         serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
     }
+
+    /// Reads the current global and per-domain pacing configuration from `GET /v1/pacing`.
+    pub async fn get_pacing(&mut self) -> Result<PacingConfig, BridgeError> {
+        let v = self
+            .request_json(Method::GET, "/v1/pacing", None, self.api_timeout)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+
+    /// Persists a per-domain pacing rule via `POST /v1/pacing/domain`.
+    /// Never retries `403 cannot_weaken_pacing_rule`.
+    pub async fn set_domain_pacing(
+        &mut self,
+        domain: &str,
+        mode: PacingMode,
+    ) -> Result<PacingConfig, BridgeError> {
+        let body = json!({
+            "domain": domain.trim(),
+            "mode": mode,
+        });
+        let v = self
+            .request_json(Method::POST, "/v1/pacing/domain", Some(body), self.api_timeout)
+            .await?;
+        serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
 }
 
 /// Retry only when the server certainly did not process the request (`401`, connect failure),
@@ -743,10 +772,16 @@ mod tests {
             code: "origin_mismatch".to_owned(),
             message: "page URL does not match credential pattern".to_owned(),
         };
+        let cannot_weaken = BridgeError::Api {
+            status: 403,
+            code: "cannot_weaken_pacing_rule".to_owned(),
+            message: "cannot weaken pacing rule".to_owned(),
+        };
         assert!(forbidden.is_agent_access_blocked());
         assert!(!forbidden.is_origin_mismatch());
         assert!(!origin_mismatch.is_agent_access_blocked());
         assert!(origin_mismatch.is_origin_mismatch());
+        assert!(!cannot_weaken.is_agent_access_blocked());
         assert!(is_safe_to_retry(&Method::POST, &connect));
         assert!(is_safe_to_retry(&Method::POST, &unauthorized));
         assert!(!is_safe_to_retry(&Method::GET, &forbidden));
@@ -754,6 +789,7 @@ mod tests {
         assert!(!is_safe_to_retry(&Method::PATCH, &forbidden));
         assert!(!is_safe_to_retry(&Method::DELETE, &forbidden));
         assert!(!is_safe_to_retry(&Method::POST, &origin_mismatch));
+        assert!(!is_safe_to_retry(&Method::POST, &cannot_weaken));
         assert!(!is_safe_to_retry(&Method::POST, &after_send));
         assert!(!is_safe_to_retry(&Method::PATCH, &after_send));
         assert!(!is_safe_to_retry(&Method::DELETE, &after_send));

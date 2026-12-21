@@ -30,8 +30,8 @@ use url::form_urlencoded;
 use crate::cdp::{fill_credential_via_cdp, CdpError};
 use crate::launcher::{LaunchOptions, Launcher, LauncherError};
 use crate::models::{
-    PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState, ProfileRuntimeView,
-    ProfileUpdateInput, ProxySummary, WebRtcPolicy,
+    PacingConfig, PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
+    ProfileRuntimeView, ProfileUpdateInput, ProxySummary, WebRtcPolicy,
 };
 use crate::proxy::parse_proxy;
 use crate::runtime::{extract_chromium_major, resolve_active_runtime};
@@ -355,6 +355,12 @@ struct ApiFillCredentialRequest {
     pub password_selector: Option<String>,
     #[serde(default)]
     pub submit: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ApiSetDomainPacingRequest {
+    pub domain: String,
+    pub mode: PacingMode,
 }
 
 // ============================================================================
@@ -859,6 +865,8 @@ async fn route_request(req: HttpRequest, state: &LocalApiState) -> HttpResponse 
 
     match (req.method.as_str(), segments.as_slice()) {
         ("GET", ["v1", "health"]) => handle_health(state).await,
+        ("GET", ["v1", "pacing"]) => handle_get_pacing(state).await,
+        ("POST", ["v1", "pacing", "domain"]) => handle_set_domain_pacing(&req.body, state).await,
         ("GET", ["v1", "profiles"]) => handle_list_profiles(raw_query, state).await,
         ("POST", ["v1", "profiles"]) => handle_create_profile(&req.body, state).await,
         ("PATCH", ["v1", "profiles", raw_id]) => {
@@ -1016,7 +1024,14 @@ async fn handle_health(state: &LocalApiState) -> HttpResponse {
                 .is_some_and(|p| p.block_agent_access)
         })
         .count();
-    let default_agent_profile_id = load_default_agent_profile_id(state);
+    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
+    let settings = state.store.get_settings(&data_dir_str).ok();
+    let default_agent_profile_id = settings
+        .as_ref()
+        .and_then(|s| s.default_agent_profile_id.clone());
+    let pacing = settings
+        .map(|s| s.pacing)
+        .unwrap_or_else(PacingConfig::default);
     HttpResponse::json(
         200,
         &json!({
@@ -1026,8 +1041,43 @@ async fn handle_health(state: &LocalApiState) -> HttpResponse {
             "generation": state.generation,
             "active_profiles": active_profiles,
             "default_agent_profile_id": default_agent_profile_id,
+            "pacing": pacing,
         }),
     )
+}
+
+async fn handle_get_pacing(state: &LocalApiState) -> HttpResponse {
+    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
+    match state.store.get_settings(&data_dir_str) {
+        Ok(settings) => {
+            let val = serde_json::to_value(&settings.pacing).unwrap_or_else(|_| json!({}));
+            HttpResponse::json(200, &val)
+        }
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn handle_set_domain_pacing(body: &[u8], state: &LocalApiState) -> HttpResponse {
+    let req: ApiSetDomainPacingRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(err) => return HttpResponse::error(400, "invalid_json", err.to_string()),
+    };
+
+    let data_dir_str = state.data_dir.to_string_lossy().into_owned();
+    match state
+        .store
+        .upsert_domain_pacing_rule(&data_dir_str, &req.domain, req.mode, false)
+    {
+        Ok(pacing) => {
+            state.notify_profiles_changed();
+            let val = serde_json::to_value(&pacing).unwrap_or_else(|_| json!({}));
+            HttpResponse::json(200, &val)
+        }
+        Err(err @ StoreError::CannotWeakenPacingRule { .. }) => {
+            HttpResponse::error(403, "cannot_weaken_pacing_rule", err.to_string())
+        }
+        Err(err) => map_store_error(err),
+    }
 }
 
 async fn handle_list_profiles(raw_query: Option<&str>, state: &LocalApiState) -> HttpResponse {
@@ -1513,6 +1563,9 @@ fn map_store_error(err: StoreError) -> HttpResponse {
         StoreError::ProfileTrashed(msg) => HttpResponse::error(409, "profile_trashed", msg),
         StoreError::ProfileBusy(msg) => HttpResponse::error(409, "profile_busy", msg),
         StoreError::InvalidInput(msg) => HttpResponse::error(400, "invalid_input", msg),
+        StoreError::CannotWeakenPacingRule { .. } => {
+            HttpResponse::error(403, "cannot_weaken_pacing_rule", err.to_string())
+        }
         StoreError::ProfileId(e) => HttpResponse::error(400, "invalid_profile_id", e.to_string()),
         other => HttpResponse::error(500, "store_error", other.to_string()),
     }
@@ -2419,6 +2472,81 @@ mod tests {
         assert_eq!(fill_stopped.status(), 409);
         let fill_stopped_json: Value = fill_stopped.json().await.unwrap();
         assert_eq!(fill_stopped_json["code"], "profile_not_running");
+
+        api.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_api_pacing_endpoints_enforce_no_weaken_and_notify_ui() {
+        let dir = temp_data_dir("pacing-endpoints");
+        let store = Arc::new(Store::open(&dir.join("db.sqlite")).unwrap());
+        let launcher = Arc::new(Launcher::new(store.clone(), dir.clone()));
+        let api = LocalApiHandle::start(store, launcher, dir.clone(), "0.1.0-test".to_owned())
+            .await
+            .unwrap();
+        let mut changed_rx = api.subscribe_profiles_changed();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", api.port());
+        let auth = format!("Bearer {}", api.nonce());
+
+        // GET /v1/health includes pacing with Normal + suno.com -> Careful
+        let health: Value = client
+            .get(format!("{base}/v1/health"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["pacing"]["default_mode"], "normal");
+        assert_eq!(health["pacing"]["domain_rules"][0]["domain"], "suno.com");
+        assert_eq!(health["pacing"]["domain_rules"][0]["mode"], "careful");
+
+        // GET /v1/pacing returns PacingConfig
+        let pacing: PacingConfig = client
+            .get(format!("{base}/v1/pacing"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pacing, PacingConfig::default());
+
+        // POST /v1/pacing/domain attempting to weaken suno.com -> 403 cannot_weaken_pacing_rule
+        let weaken_resp = client
+            .post(format!("{base}/v1/pacing/domain"))
+            .header("Authorization", &auth)
+            .json(&json!({ "domain": "https://SUNO.com/create", "mode": "fast" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(weaken_resp.status(), 403);
+        let weaken_json: Value = weaken_resp.json().await.unwrap();
+        assert_eq!(weaken_json["code"], "cannot_weaken_pacing_rule");
+
+        // POST /v1/pacing/domain adding a new domain -> 200 OK + notify_profiles_changed
+        let add_resp = client
+            .post(format!("{base}/v1/pacing/domain"))
+            .header("Authorization", &auth)
+            .json(&json!({ "domain": "*.Instagram.com", "mode": "careful" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status(), 200);
+        let updated: PacingConfig = add_resp.json().await.unwrap();
+        assert!(updated
+            .domain_rules
+            .iter()
+            .any(|r| r.domain == "instagram.com" && r.mode == PacingMode::Careful));
+        tokio::time::timeout(Duration::from_secs(1), changed_rx.recv())
+            .await
+            .expect("profiles_changed notification")
+            .expect("recv ok");
 
         api.shutdown().await;
         let _ = fs::remove_dir_all(&dir);

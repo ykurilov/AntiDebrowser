@@ -5,14 +5,17 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Gauge,
   HardDrive,
   Loader2,
   Monitor,
   Moon,
   Plug,
+  Plus,
   Settings2,
   Sun,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, formatError } from "../api/client";
@@ -21,6 +24,8 @@ import type {
   McpClientId,
   McpClientInstallStatus,
   McpStatusPayload,
+  PacingConfig,
+  PacingMode,
   RuntimeDownloadProgress,
   RuntimeInfo,
   SettingsTab,
@@ -40,7 +45,7 @@ interface SettingsModalProps {
   runtimes: RuntimeInfo[];
   downloadProgress: RuntimeDownloadProgress | null;
   onClose: () => void;
-  onSaveSettings: (next: AppSettings) => Promise<void>;
+  onSaveSettings: (next: AppSettings) => Promise<boolean>;
   onRefreshRuntimes: () => Promise<void>;
   onNotify: (
     kind: "success" | "error" | "warning" | "info",
@@ -73,6 +78,9 @@ export function SettingsModal({
   );
   const [copiedMcpBinary, setCopiedMcpBinary] = useState(false);
   const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
+  const [newRuleDomain, setNewRuleDomain] = useState("");
+  const [newRuleMode, setNewRuleMode] = useState<PacingMode>("careful");
+  const [savingPacing, setSavingPacing] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
@@ -307,6 +315,91 @@ export function SettingsModal({
       );
     } finally {
       setBusyMcpClientId(null);
+    }
+  };
+
+  const pacing: PacingConfig = settings.pacing ?? {
+    default_mode: "normal",
+    domain_rules: [{ domain: "suno.com", mode: "careful" }],
+  };
+
+  const pacingChoices: Array<{
+    id: PacingMode;
+    label: string;
+    description: string;
+  }> = [
+    {
+      id: "fast",
+      label: "Быстрый",
+      description:
+        "Без пауз — агент нажимает кнопки и заполняет поля мгновенно.",
+    },
+    {
+      id: "normal",
+      label: "Обычный",
+      description:
+        "Спокойный человеческий ритм — короткие живые паузы около полсекунды между действиями.",
+    },
+    {
+      id: "careful",
+      label: "Осторожный",
+      description:
+        "Бережный ритм — паузы 2–3 секунды между действиями для сайтов со строгой проверкой.",
+    },
+  ];
+
+  const activePacingMeta =
+    pacingChoices.find((c) => c.id === pacing.default_mode) ?? pacingChoices[1]!;
+
+  const savePacing = async (nextPacing: PacingConfig): Promise<boolean> => {
+    setSavingPacing(true);
+    try {
+      return await onSaveSettings({
+        ...settings,
+        pacing: nextPacing,
+      });
+    } finally {
+      setSavingPacing(false);
+    }
+  };
+
+  const handleDefaultPacingChange = async (mode: PacingMode) => {
+    if (mode === pacing.default_mode) return;
+    await savePacing({ ...pacing, default_mode: mode });
+  };
+
+  const handleDomainRuleModeChange = async (
+    domain: string,
+    mode: PacingMode,
+  ) => {
+    const nextRules = pacing.domain_rules.map((r) =>
+      r.domain === domain ? { ...r, mode } : r,
+    );
+    await savePacing({ ...pacing, domain_rules: nextRules });
+  };
+
+  const handleRemoveDomainRule = async (domain: string) => {
+    const nextRules = pacing.domain_rules.filter((r) => r.domain !== domain);
+    await savePacing({ ...pacing, domain_rules: nextRules });
+  };
+
+  const handleAddDomainRule = async () => {
+    const trimmed = newRuleDomain.trim();
+    if (!trimmed) {
+      onNotify(
+        "warning",
+        "Укажите домен сайта",
+        "Например: instagram.com или suno.com",
+      );
+      return;
+    }
+    const nextRules = [
+      ...pacing.domain_rules,
+      { domain: trimmed, mode: newRuleMode },
+    ];
+    const ok = await savePacing({ ...pacing, domain_rules: nextRules });
+    if (ok) {
+      setNewRuleDomain("");
     }
   };
 
@@ -763,6 +856,165 @@ export function SettingsModal({
                 )}
               </div>
 
+              {/* Agent Action Pacing */}
+              <div className="lg-section-group overflow-hidden">
+                <div
+                  style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                  className="px-4 py-3 flex items-start justify-between gap-2"
+                >
+                  <div>
+                    <div className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)]">
+                      <Gauge className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      Темп действий агентов
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                      Живые паузы перед кликами, вводом и переходами. Чтение страниц и скриншоты работают сразу.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  {/* Default mode */}
+                  <div className="px-4 py-3 space-y-2">
+                    <div className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                      Режим по умолчанию
+                    </div>
+                    <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[32px]">
+                      {pacingChoices.map((ch) => {
+                        const active = pacing.default_mode === ch.id;
+                        return (
+                          <button
+                            key={ch.id}
+                            type="button"
+                            disabled={savingPacing}
+                            onClick={() => void handleDefaultPacingChange(ch.id)}
+                            data-active={active ? "true" : "false"}
+                            className="lg-segmented-item h-full inline-flex items-center justify-center px-2 text-[12px] whitespace-nowrap"
+                          >
+                            {ch.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-secondary)]">
+                      {activePacingMeta.description}
+                    </p>
+                  </div>
+
+                  {/* Per-site rules */}
+                  <div className="px-4 py-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                        Правила для сайтов
+                      </span>
+                      <span className="text-[11px] text-[var(--text-tertiary)]">
+                        Агент не сможет ускорить сайт из списка
+                      </span>
+                    </div>
+
+                    {pacing.domain_rules.length === 0 ? (
+                      <div
+                        style={{
+                          backgroundColor: "var(--bg-elevated)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                        className="rounded-[10px] px-3 py-2.5 text-[11.5px] text-[var(--text-tertiary)]"
+                      >
+                        Правил пока нет — для всех сайтов действует режим по умолчанию.
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          backgroundColor: "var(--bg-elevated)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                        className="rounded-[10px] divide-y divide-[var(--border-hairline)] overflow-hidden"
+                      >
+                        {pacing.domain_rules.map((rule) => (
+                          <div
+                            key={rule.domain}
+                            className="px-3 py-2 flex items-center justify-between gap-2.5"
+                          >
+                            <span className="text-[12.5px] font-mono-tabular font-medium text-[var(--text-primary)] truncate">
+                              {rule.domain}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <select
+                                aria-label={`Темп для ${rule.domain}`}
+                                disabled={savingPacing}
+                                value={rule.mode}
+                                onChange={(e) =>
+                                  void handleDomainRuleModeChange(
+                                    rule.domain,
+                                    e.target.value as PacingMode,
+                                  )
+                                }
+                                className="hig-input rounded-full px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                              >
+                                <option value="careful">Осторожный</option>
+                                <option value="normal">Обычный</option>
+                                <option value="fast">Быстрый</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={savingPacing}
+                                onClick={() =>
+                                  void handleRemoveDomainRule(rule.domain)
+                                }
+                                aria-label={`Удалить правило для ${rule.domain}`}
+                                title="Удалить правило"
+                                className="lg-btn-icon lg-btn-icon-danger"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Add new domain rule */}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleAddDomainRule();
+                      }}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={newRuleDomain}
+                        disabled={savingPacing}
+                        onChange={(e) => setNewRuleDomain(e.target.value)}
+                        placeholder="Домен, например instagram.com"
+                        className="hig-input flex-1 min-w-0 rounded-[9px] px-3 py-1.5 text-[12px]"
+                      />
+                      <select
+                        aria-label="Режим для нового домена"
+                        disabled={savingPacing}
+                        value={newRuleMode}
+                        onChange={(e) =>
+                          setNewRuleMode(e.target.value as PacingMode)
+                        }
+                        className="hig-input rounded-full px-2.5 py-1.5 text-[11.5px] font-medium shrink-0 cursor-pointer"
+                      >
+                        <option value="careful">Осторожный</option>
+                        <option value="normal">Обычный</option>
+                        <option value="fast">Быстрый</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={savingPacing || !newRuleDomain.trim()}
+                        className="lg-btn-tinted shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Добавить
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              </div>
+
               {/* Local MCP Bridge Status Card */}
               <div
                 style={{
@@ -826,12 +1078,12 @@ export function SettingsModal({
                     }}
                     className="px-2.5 py-1 rounded-full text-[11px] font-semibold font-mono-tabular shrink-0"
                   >
-                    {mcpStatus?.tools_count ?? 28} инструментов
+                    {mcpStatus?.tools_count ?? 29} инструментов
                   </span>
                 </div>
 
                 <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                  {mcpStatus?.tools_count ?? 28} инструментов для Claude Code, Codex, Antigravity и Paseo — управление профилями, вкладками, кликами, снапшотами, скриншотами и безопасной подстановкой паролей без перехвата фокуса окна и с поддержкой Keep Open.
+                  {mcpStatus?.tools_count ?? 29} инструментов для Claude Code, Codex, Antigravity и Paseo — управление профилями, вкладками, кликами, снапшотами, скриншотами, живым темпом действий и безопасной подстановкой паролей без перехвата фокуса окна и с поддержкой Keep Open.
                 </p>
               </div>
 

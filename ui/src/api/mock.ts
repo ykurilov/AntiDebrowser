@@ -254,6 +254,10 @@ let mockSettings: AppSettings = {
   default_webrtc_policy: "disable_non_proxied_udp",
   data_dir: "~/Library/Application Support/com.antidebrowser.desktop",
   default_agent_profile_id: "prof-agents-sg",
+  pacing: {
+    default_mode: "normal",
+    domain_rules: [{ domain: "suno.com", mode: "careful" }],
+  },
 };
 
 const MOCK_MCP_BINARY =
@@ -1609,7 +1613,23 @@ export const mockApi = {
   },
 
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
-    mockSettings = structuredClone(settings);
+    const normalizedRules: AppSettings["pacing"]["domain_rules"] = [];
+    for (const rule of settings.pacing?.domain_rules ?? []) {
+      const cleaned = normalizeMockDomain(rule.domain);
+      const existing = normalizedRules.find((r) => r.domain === cleaned);
+      if (existing) {
+        existing.mode = rule.mode;
+      } else {
+        normalizedRules.push({ domain: cleaned, mode: rule.mode });
+      }
+    }
+    mockSettings = structuredClone({
+      ...settings,
+      pacing: {
+        default_mode: settings.pacing?.default_mode ?? "normal",
+        domain_rules: normalizedRules,
+      },
+    });
     return structuredClone(mockSettings);
   },
 
@@ -1633,7 +1653,7 @@ export const mockApi = {
       binary_path: binaryPath,
       runtime_file:
         "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json",
-      tools_count: 28,
+      tools_count: 29,
       config_json: configJson,
     };
   },
@@ -1766,4 +1786,33 @@ function splitHostPort(hp: string): { host: string; port: number } {
   const port = parsePort(hp.slice(idx + 1));
   if (!host) throw new Error("Не указан хост прокси");
   return { host, port };
+}
+
+function normalizeMockDomain(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error("Укажите корректный домен, например instagram.com");
+  }
+  const hasScheme = trimmed.includes("://");
+  let candidate = trimmed;
+  if (hasScheme) {
+    const [scheme, rest] = trimmed.split("://", 2);
+    if (scheme?.toLowerCase() !== "http" && scheme?.toLowerCase() !== "https") {
+      throw new Error("Домен должен быть http/https адресом или именем сайта");
+    }
+    candidate = `${scheme.toLowerCase()}://${(rest ?? "").replace(/^\*\./, "")}`;
+  } else {
+    candidate = `https://${trimmed.replace(/^\*\./, "")}`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Некорректный домен: ${trimmed}`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || host.includes("*") || (host !== "localhost" && !host.includes("."))) {
+    throw new Error(`Укажите полный домен сайта (например suno.com), а не «${trimmed}»`);
+  }
+  return host;
 }

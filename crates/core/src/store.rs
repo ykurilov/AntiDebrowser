@@ -10,15 +10,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::credentials::validate_origin_pattern;
+use crate::credentials::{normalize_domain_pattern, validate_origin_pattern};
 use crate::fingerprint::{
     fnv1a_32, generate_fingerprint, geolocation_for_timezone, regenerate_fingerprint_with_seed,
 };
 use crate::models::{
     AppSettings, CloneMode, CloseCleanupPolicy, CredentialCreateInput, CredentialRecord,
-    CredentialSummary, CredentialUpdateInput, ExtensionRecord, FingerprintConfig,
-    FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, Profile,
-    ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, RedactedString,
+    CredentialSummary, CredentialUpdateInput, DomainPacingRule, ExtensionRecord, FingerprintConfig,
+    FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode,
+    Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, RedactedString,
     WebRtcPolicy,
 };
 use crate::profile_id::{
@@ -28,6 +28,7 @@ use crate::proxy::proxy_identity_key;
 
 const SETTINGS_KEY_APP: &str = "app_settings";
 const SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID: &str = "default_agent_profile_id";
+const SETTINGS_KEY_PACING: &str = "pacing_json";
 
 /// Lock and rebuildable cache files/directories excluded when cloning a profile with session data.
 pub const CLONE_EXCLUDED_NAMES: &[&str] = &[
@@ -69,6 +70,12 @@ pub enum StoreError {
     GroupHasChildren(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("cannot weaken pacing rule for domain '{domain}': existing mode is '{existing}', requested '{requested}'")]
+    CannotWeakenPacingRule {
+        domain: String,
+        existing: PacingMode,
+        requested: PacingMode,
+    },
     #[error("store mutex was poisoned")]
     LockPoisoned,
 }
@@ -1557,29 +1564,7 @@ impl Store {
     /// Reads global [`AppSettings`], returning defaults populated with `default_data_dir` if absent.
     pub fn get_settings(&self, default_data_dir: &str) -> Result<AppSettings, StoreError> {
         let conn = self.lock()?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = ?1",
-                params![SETTINGS_KEY_APP],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        let mut settings = match raw {
-            Some(json) => serde_json::from_str::<AppSettings>(&json)?,
-            None => AppSettings::default(),
-        };
-
-        if let Some(explicit_default) = read_default_agent_profile_key(&conn)? {
-            settings.default_agent_profile_id = explicit_default;
-        } else {
-            settings.default_agent_profile_id = clean_opt_string(settings.default_agent_profile_id);
-        }
-
-        if settings.data_dir.trim().is_empty() {
-            settings.data_dir = default_data_dir.to_owned();
-        }
-        Ok(settings)
+        read_settings_with_conn(&conn, default_data_dir)
     }
 
     /// Persists global [`AppSettings`], validating `default_agent_profile_id` when set.
@@ -1587,9 +1572,11 @@ impl Store {
         self.update_settings(settings)
     }
 
-    /// Validates and persists global [`AppSettings`], syncing `"default_agent_profile_id"` in `settings`.
+    /// Validates and persists global [`AppSettings`], syncing `"default_agent_profile_id"`
+    /// and `"pacing_json"` in `settings`.
     pub fn update_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
         let normalized_default = clean_opt_string(settings.default_agent_profile_id.clone());
+        let normalized_pacing = normalize_pacing_config(&settings.pacing)?;
         let mut conn = self.lock()?;
 
         if let Some(ref profile_id) = normalized_default {
@@ -1598,6 +1585,7 @@ impl Store {
 
         let mut normalized = settings.clone();
         normalized.default_agent_profile_id = normalized_default.clone();
+        normalized.pacing = normalized_pacing;
         let json = serde_json::to_string(&normalized)?;
 
         let tx = conn.transaction()?;
@@ -1607,8 +1595,53 @@ impl Store {
             params![SETTINGS_KEY_APP, &json],
         )?;
         write_default_agent_profile_key(&tx, normalized_default.as_deref())?;
+        write_pacing_key(&tx, &normalized.pacing)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Inserts or updates a per-domain pacing rule, normalizing and validating `domain`.
+    ///
+    /// When `allow_weaken` is `false` and an existing rule for the normalized domain already has a
+    /// stricter mode (`existing.mode > mode`), returns [`StoreError::CannotWeakenPacingRule`].
+    pub fn upsert_domain_pacing_rule(
+        &self,
+        data_dir: &str,
+        domain: &str,
+        mode: PacingMode,
+        allow_weaken: bool,
+    ) -> Result<PacingConfig, StoreError> {
+        let normalized_domain = normalize_domain_pattern(domain).map_err(StoreError::InvalidInput)?;
+        let mut conn = self.lock()?;
+        let mut settings = read_settings_with_conn(&conn, data_dir)?;
+        let mut pacing = normalize_pacing_config(&settings.pacing)?;
+
+        if let Some(existing) = pacing
+            .domain_rules
+            .iter_mut()
+            .find(|r| r.domain == normalized_domain)
+        {
+            if !allow_weaken && existing.mode > mode {
+                return Err(StoreError::CannotWeakenPacingRule {
+                    domain: normalized_domain,
+                    existing: existing.mode,
+                    requested: mode,
+                });
+            }
+            existing.mode = mode;
+        } else {
+            pacing.domain_rules.push(DomainPacingRule {
+                domain: normalized_domain,
+                mode,
+            });
+        }
+
+        settings.pacing = pacing.clone();
+        let tx = conn.transaction()?;
+        write_pacing_key(&tx, &pacing)?;
+        sync_app_settings_pacing(&tx, &settings)?;
+        tx.commit()?;
+        Ok(pacing)
     }
 
     /// Sets or clears `default_agent_profile_id` directly, validating the target profile when set.
@@ -1772,6 +1805,113 @@ fn fetch_credential_secret(
 fn generate_credential_id() -> String {
     let hex = Uuid::new_v4().simple().to_string();
     format!("c_{}", &hex[..12])
+}
+
+fn read_settings_with_conn(
+    conn: &Connection,
+    default_data_dir: &str,
+) -> Result<AppSettings, StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_APP],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let mut settings = match raw {
+        Some(json) => serde_json::from_str::<AppSettings>(&json)?,
+        None => AppSettings::default(),
+    };
+
+    if let Some(explicit_default) = read_default_agent_profile_key(conn)? {
+        settings.default_agent_profile_id = explicit_default;
+    } else {
+        settings.default_agent_profile_id = clean_opt_string(settings.default_agent_profile_id);
+    }
+
+    if let Some(explicit_pacing) = read_pacing_key(conn)? {
+        settings.pacing = explicit_pacing;
+    }
+
+    if settings.data_dir.trim().is_empty() {
+        settings.data_dir = default_data_dir.to_owned();
+    }
+    Ok(settings)
+}
+
+fn normalize_pacing_config(config: &PacingConfig) -> Result<PacingConfig, StoreError> {
+    let mut normalized_rules: Vec<DomainPacingRule> = Vec::with_capacity(config.domain_rules.len());
+    for rule in &config.domain_rules {
+        let domain = normalize_domain_pattern(&rule.domain).map_err(StoreError::InvalidInput)?;
+        if let Some(existing) = normalized_rules.iter_mut().find(|r| r.domain == domain) {
+            existing.mode = rule.mode;
+        } else {
+            normalized_rules.push(DomainPacingRule {
+                domain,
+                mode: rule.mode,
+            });
+        }
+    }
+    Ok(PacingConfig {
+        default_mode: config.default_mode,
+        domain_rules: normalized_rules,
+    })
+}
+
+fn read_pacing_key(conn: &Connection) -> Result<Option<PacingConfig>, StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_PACING],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match raw {
+        Some(json) => Ok(Some(serde_json::from_str::<PacingConfig>(&json)?)),
+        None => Ok(None),
+    }
+}
+
+fn write_pacing_key(conn: &Connection, pacing: &PacingConfig) -> Result<(), StoreError> {
+    let json = serde_json::to_string(pacing)?;
+    conn.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![SETTINGS_KEY_PACING, &json],
+    )?;
+    Ok(())
+}
+
+fn sync_app_settings_pacing(conn: &Connection, settings: &AppSettings) -> Result<(), StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY_APP],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(json) = raw {
+        let mut stored: AppSettings = serde_json::from_str(&json)?;
+        if stored.pacing != settings.pacing {
+            stored.pacing = settings.pacing.clone();
+            let updated_json = serde_json::to_string(&stored)?;
+            conn.execute(
+                "UPDATE settings SET value_json = ?2 WHERE key = ?1",
+                params![SETTINGS_KEY_APP, &updated_json],
+            )?;
+        }
+    } else {
+        let updated_json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![SETTINGS_KEY_APP, &updated_json],
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_default_agent_profile(conn: &Connection, profile_id: &str) -> Result<(), StoreError> {
@@ -2564,6 +2704,7 @@ mod tests {
             default_webrtc_policy: WebRtcPolicy::DefaultPublicInterfaceOnly,
             data_dir: "/Users/test/CustomData".to_owned(),
             default_agent_profile_id: None,
+            pacing: PacingConfig::default(),
         };
         store.save_settings(&updated_settings).unwrap();
         assert_eq!(
@@ -3639,5 +3780,91 @@ mod tests {
         store.purge_profile(&p1.id, &profiles_root, false).unwrap();
         assert!(store.get_credential_secret(&second.id).unwrap().is_none());
         assert!(store.list_credentials(&p1.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pacing_settings_normalization_defaults_and_upsert_guard() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Fresh/legacy DB without pacing_json returns default Normal + suno.com -> Careful.
+        let initial = store.get_settings("/tmp/data").unwrap();
+        assert_eq!(initial.pacing, PacingConfig::default());
+
+        // Saving settings normalizes domains (URL, wildcard, uppercase) and deduplicates.
+        let mut custom = initial.clone();
+        custom.pacing = PacingConfig {
+            default_mode: PacingMode::Fast,
+            domain_rules: vec![
+                DomainPacingRule {
+                    domain: "https://*.Suno.COM/create".to_owned(),
+                    mode: PacingMode::Normal,
+                },
+                DomainPacingRule {
+                    domain: "suno.com".to_owned(),
+                    mode: PacingMode::Careful,
+                },
+                DomainPacingRule {
+                    domain: "  *.Instagram.com  ".to_owned(),
+                    mode: PacingMode::Careful,
+                },
+            ],
+        };
+        store.update_settings(&custom).unwrap();
+        let reloaded = store.get_settings("/tmp/data").unwrap();
+        assert_eq!(reloaded.pacing.default_mode, PacingMode::Fast);
+        assert_eq!(
+            reloaded.pacing.domain_rules,
+            vec![
+                DomainPacingRule {
+                    domain: "suno.com".to_owned(),
+                    mode: PacingMode::Careful,
+                },
+                DomainPacingRule {
+                    domain: "instagram.com".to_owned(),
+                    mode: PacingMode::Careful,
+                },
+            ]
+        );
+
+        // Invalid domain is rejected cleanly.
+        let mut bad = reloaded.clone();
+        bad.pacing.domain_rules.push(DomainPacingRule {
+            domain: "com".to_owned(),
+            mode: PacingMode::Careful,
+        });
+        assert!(matches!(
+            store.update_settings(&bad),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // upsert_domain_pacing_rule(allow_weaken = false) rejects weakening suno.com from Careful -> Fast/Normal.
+        let weaken_err = store
+            .upsert_domain_pacing_rule("/tmp/data", "https://SUNO.com/home", PacingMode::Fast, false)
+            .expect_err("must reject weakening existing stricter rule");
+        assert!(matches!(
+            weaken_err,
+            StoreError::CannotWeakenPacingRule {
+                ref domain,
+                existing: PacingMode::Careful,
+                requested: PacingMode::Fast,
+            } if domain == "suno.com"
+        ));
+
+        // Adding a new domain or tightening an existing one succeeds with allow_weaken = false.
+        let added = store
+            .upsert_domain_pacing_rule("/tmp/data", "https://x.com/home", PacingMode::Normal, false)
+            .unwrap();
+        assert!(added.domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Normal));
+
+        let tightened = store
+            .upsert_domain_pacing_rule("/tmp/data", "*.X.COM", PacingMode::Careful, false)
+            .unwrap();
+        assert!(tightened.domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Careful));
+
+        // allow_weaken = true allows weakening (e.g. user edit).
+        let weakened = store
+            .upsert_domain_pacing_rule("/tmp/data", "x.com", PacingMode::Fast, true)
+            .unwrap();
+        assert!(weakened.domain_rules.iter().any(|r| r.domain == "x.com" && r.mode == PacingMode::Fast));
     }
 }

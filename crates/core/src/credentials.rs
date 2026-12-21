@@ -22,6 +22,15 @@ pub fn validate_origin_pattern(origin_pattern: &str) -> Result<(), String> {
     parse_origin_pattern(origin_pattern).map(|_| ())
 }
 
+/// Validates a domain/origin pattern using the exact same strict rules as
+/// [`validate_origin_pattern`] and returns its canonical lowercase host
+/// (extracting the host if a full URL was supplied and stripping any leading `*.`
+/// or trailing dot).
+pub fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
+    let parsed = parse_origin_pattern(raw)?;
+    Ok(parsed.host)
+}
+
 /// Checks whether a live page URL is permitted to receive credentials scoped to `origin_pattern`.
 ///
 /// Rules:

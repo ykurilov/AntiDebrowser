@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 dirs.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true

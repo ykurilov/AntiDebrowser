@@ -341,7 +341,16 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     let list = mcp.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 28, "expected all 28 MCP tools");
+    assert_eq!(tools.len(), 29, "expected all 29 MCP tools");
+
+    // Verify antidebrowser_set_pacing works live and speeds up localhost fixture test
+    let pacing_fast = tool_json(
+        &mcp.call_tool("antidebrowser_set_pacing", json!({ "mode": "fast" }))
+            .await,
+    );
+    assert_eq!(pacing_fast["session_mode"], "fast");
+    assert_eq!(pacing_fast["effective_mode"], "fast");
+    assert_eq!(pacing_fast["persisted"], false);
 
     // 2. Create normal profile (with proxy first to verify redaction, then clear proxy) + keep_open profile
     let created_normal = tool_json(

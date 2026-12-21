@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use antidebrowser_core::local_api::{write_runtime_descriptor, RuntimeDescriptor};
+use antidebrowser_core::models::{PacingConfig, PacingMode};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,10 +30,12 @@ pub enum FakeReply {
 type Handler = dyn Fn(&str, &Value) -> FakeReply + Send + Sync;
 
 /// Fake AntiDebrowser local API. The handler receives `"<METHOD> <path>"` and the JSON body.
-/// `GET /v1/health` is answered automatically and never recorded.
+/// `GET /v1/health` and `GET /v1/pacing` are answered automatically and never recorded.
 pub struct FakeLocalApi {
     pub data_dir: PathBuf,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    #[allow(dead_code)]
+    pacing: Arc<Mutex<PacingConfig>>,
 }
 
 impl FakeLocalApi {
@@ -40,11 +43,45 @@ impl FakeLocalApi {
     where
         F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
     {
-        Self::start_with_default(None, handler).await
+        Self::start_with_options(
+            None,
+            PacingConfig {
+                default_mode: PacingMode::Fast,
+                domain_rules: Vec::new(),
+            },
+            handler,
+        )
+        .await
     }
 
     pub async fn start_with_default<F>(
         default_agent_profile_id: Option<String>,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
+    {
+        Self::start_with_options(
+            default_agent_profile_id,
+            PacingConfig {
+                default_mode: PacingMode::Fast,
+                domain_rules: Vec::new(),
+            },
+            handler,
+        )
+        .await
+    }
+
+    pub async fn start_with_pacing<F>(pacing_config: PacingConfig, handler: F) -> Self
+    where
+        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
+    {
+        Self::start_with_options(None, pacing_config, handler).await
+    }
+
+    async fn start_with_options<F>(
+        default_agent_profile_id: Option<String>,
+        pacing_config: PacingConfig,
         handler: F,
     ) -> Self
     where
@@ -72,19 +109,31 @@ impl FakeLocalApi {
         .expect("write descriptor");
 
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let pacing = Arc::new(Mutex::new(pacing_config));
         let handler: Arc<Handler> = Arc::new(handler);
         let recorded = requests.clone();
+        let pacing_bg = pacing.clone();
         let default_id = Arc::new(default_agent_profile_id);
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
                 let handler = handler.clone();
                 let recorded = recorded.clone();
                 let default_id = default_id.clone();
-                tokio::spawn(serve_http(sock, handler, recorded, default_id));
+                let pacing_bg = pacing_bg.clone();
+                tokio::spawn(serve_http(sock, handler, recorded, default_id, pacing_bg));
             }
         });
 
-        Self { data_dir, requests }
+        Self {
+            data_dir,
+            requests,
+            pacing,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_pacing(&self, config: PacingConfig) {
+        *self.pacing.lock().unwrap() = config;
     }
 
     /// Recorded non-health requests as `("<METHOD> <path>", body)`.
@@ -108,11 +157,13 @@ async fn serve_http(
     handler: Arc<Handler>,
     recorded: Arc<Mutex<Vec<(String, Value)>>>,
     default_agent_profile_id: Arc<Option<String>>,
+    pacing: Arc<Mutex<PacingConfig>>,
 ) {
     let Some((route, body)) = read_http_request(&mut sock).await else {
         return;
     };
     if route == "GET /v1/health" {
+        let pacing_val = serde_json::to_value(pacing.lock().unwrap().clone()).unwrap_or(json!({}));
         let health = json!({
             "ok": true,
             "app_version": "test",
@@ -120,8 +171,14 @@ async fn serve_http(
             "generation": "g",
             "active_profiles": 0,
             "default_agent_profile_id": default_agent_profile_id.as_ref(),
+            "pacing": pacing_val,
         });
         write_http_json(&mut sock, 200, &health).await;
+        return;
+    }
+    if route == "GET /v1/pacing" {
+        let pacing_val = serde_json::to_value(pacing.lock().unwrap().clone()).unwrap_or(json!({}));
+        write_http_json(&mut sock, 200, &pacing_val).await;
         return;
     }
     recorded.lock().unwrap().push((route.clone(), body.clone()));
@@ -482,18 +539,33 @@ fn fake_cdp_replies(
             ]
         }
         "Page.navigate" => {
-            {
-                let mut st = page.lock().unwrap();
-                st.loaded = false;
-            }
-            let page = page.clone();
-            let out_tx = out_tx.clone();
-            let delay = options.navigation_delay_ms;
+            let nav_url = cmd
+                .pointer("/params/url")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let sid = cmd
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .unwrap_or("S1")
                 .to_owned();
+            let target_id = if sid == "S1" {
+                "T1".to_owned()
+            } else {
+                sid.strip_prefix("S_").unwrap_or("T1").to_owned()
+            };
+            {
+                let mut st = page.lock().unwrap();
+                st.loaded = false;
+                if let Some(ref u) = nav_url {
+                    if let Some(entry) = st.targets.iter_mut().find(|(tid, _, _)| tid == &target_id)
+                    {
+                        entry.2 = u.clone();
+                    }
+                }
+            }
+            let page = page.clone();
+            let out_tx = out_tx.clone();
+            let delay = options.navigation_delay_ms;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 {
@@ -507,14 +579,28 @@ fn fake_cdp_replies(
         }
         "Runtime.evaluate" => {
             let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+            let sid = cmd.get("sessionId").and_then(Value::as_str).unwrap_or("S1");
+            let target_id = if sid == "S1" {
+                "T1"
+            } else {
+                sid.strip_prefix("S_").unwrap_or("T1")
+            };
             let st = page.lock().unwrap();
             if expr.contains("querySelector(sel)") && options.hang_wait_checks {
                 return Vec::new();
             }
+            let cur_url = st
+                .targets
+                .iter()
+                .find(|(tid, _, _)| tid == target_id)
+                .map(|(_, _, u)| u.as_str())
+                .unwrap_or("https://fake.test/");
             let value = if expr == "document.readyState" {
                 json!(if st.loaded { "complete" } else { "loading" })
             } else if expr.contains("window.location.href") {
-                json!({ "url": "https://fake.test/", "title": st.title })
+                json!({ "url": cur_url, "title": st.title })
+            } else if expr.contains("getBoundingClientRect") {
+                json!({ "found": true, "visible": true, "x": 100.0, "y": 100.0, "tag": "button" })
             } else {
                 json!(true)
             };

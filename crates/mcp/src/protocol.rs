@@ -1,21 +1,27 @@
-//! MCP JSON-RPC 2.0 protocol router and 28-tool implementation for `antidebrowser-mcp`.
+//! MCP JSON-RPC 2.0 protocol router and 29-tool implementation for `antidebrowser-mcp`.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use antidebrowser_core::credentials::normalize_domain_pattern;
+use antidebrowser_core::models::{PacingConfig, PacingMode};
 use serde_json::{json, Value};
 
 use crate::bridge::{LocalApiBridge, OpenProfileResponse};
 use crate::cdp_session::{
-    validate_upload_paths, CdpBrowserSession, CdpSessionError, FormFieldInput,
+    inter_action_delay, validate_upload_paths, CdpBrowserSession, CdpSessionError, FormFieldInput,
 };
 
 /// Default MCP protocol version echoed when the client does not specify one.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Exact list of all 28 MCP tool names exposed by `antidebrowser-mcp`.
+/// Lightweight cache TTL for syncing `PacingConfig` from LocalApi without restarting MCP.
+const PACING_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Exact list of all 29 MCP tool names exposed by `antidebrowser-mcp`.
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "antidebrowser_profiles_list",
     "antidebrowser_profile_create",
@@ -26,6 +32,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "antidebrowser_browser_status",
     "antidebrowser_browser_close",
     "antidebrowser_credentials_list",
+    "antidebrowser_set_pacing",
     "browser_tabs",
     "browser_navigate",
     "browser_navigate_back",
@@ -101,6 +108,10 @@ pub struct McpServer {
     owned_profiles: HashMap<String, i64>,
     profile_meta: HashMap<String, OpenedProfileMeta>,
     sessions: HashMap<String, CdpBrowserSession>,
+    pacing_config: PacingConfig,
+    pacing_fetched_at: Option<Instant>,
+    session_pacing_override: Option<PacingMode>,
+    last_credential_action_at: Option<Instant>,
 }
 
 impl McpServer {
@@ -111,6 +122,10 @@ impl McpServer {
             owned_profiles: HashMap::new(),
             profile_meta: HashMap::new(),
             sessions: HashMap::new(),
+            pacing_config: PacingConfig::default(),
+            pacing_fetched_at: None,
+            session_pacing_override: None,
+            last_credential_action_at: None,
         }
     }
 
@@ -578,6 +593,72 @@ impl McpServer {
                 };
                 Ok(tool_json_result(&json!(listed)))
             }
+            "antidebrowser_set_pacing" => {
+                let raw_mode = req_str(&args, "mode")?;
+                let mode = parse_pacing_mode(raw_mode)?;
+                let persist = args
+                    .get("persist")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let explicit_domain = opt_str(&args, "domain").map(str::to_owned);
+
+                // Resolve current active tab URL if a CDP session is open.
+                let current_url = if let Some(pid) = self.selected_profile_id.clone() {
+                    if let Some(session) = self.sessions.get_mut(&pid) {
+                        session.current_active_url().await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let tab_host = current_url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+
+                let resolved_domain = match explicit_domain {
+                    Some(raw) => Some(normalize_domain_pattern(&raw)?),
+                    None => tab_host,
+                };
+
+                if persist {
+                    let target_domain = resolved_domain.as_deref().ok_or_else(|| {
+                        "persist=true requires 'domain' or an active tab with an http/https URL"
+                            .to_owned()
+                    })?;
+                    let updated = self
+                        .bridge
+                        .set_domain_pacing(target_domain, mode)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.pacing_config = updated;
+                    self.pacing_fetched_at = Some(Instant::now());
+                } else {
+                    self.sync_pacing_config(true).await;
+                }
+
+                self.session_pacing_override = Some(mode);
+                self.apply_pacing_to_sessions();
+
+                let probe_url = current_url.or_else(|| {
+                    resolved_domain
+                        .as_deref()
+                        .map(|d| format!("https://{d}/"))
+                });
+                let effective_mode = self
+                    .pacing_config
+                    .effective_mode_for_url(probe_url.as_deref(), self.session_pacing_override);
+
+                Ok(tool_json_result(&json!({
+                    "session_mode": mode,
+                    "effective_mode": effective_mode,
+                    "persisted": persist,
+                    "domain": resolved_domain,
+                    "pacing": self.pacing_config,
+                })))
+            }
             "browser_fill_credential" => {
                 let credential_id = req_str(&args, "credential_id")?;
                 let username_selector = opt_str(&args, "username_selector");
@@ -588,6 +669,35 @@ impl McpServer {
                     opt_str(&args, "profile_id").or_else(|| opt_str(&args, "profile_name"));
                 let profile_target =
                     resolve_profile_arg(&args, self.selected_profile_id.as_deref());
+
+                // Refresh pacing config and pace before filling credentials.
+                self.sync_pacing_config(false).await;
+                let session_key = if self.sessions.contains_key(&profile_target) {
+                    Some(profile_target.clone())
+                } else if explicit_profile.is_none() {
+                    self.selected_profile_id
+                        .clone()
+                        .filter(|pid| self.sessions.contains_key(pid))
+                } else {
+                    None
+                };
+
+                if let Some(ref skey) = session_key {
+                    if let Some(session) = self.sessions.get_mut(skey) {
+                        let _ = session.pace_before_action(None).await;
+                    }
+                } else if let Some(prev) = self.last_credential_action_at {
+                    let effective = self
+                        .pacing_config
+                        .effective_mode_for_url(None, self.session_pacing_override);
+                    let target_delay = inter_action_delay(effective);
+                    if !target_delay.is_zero() {
+                        let elapsed = prev.elapsed();
+                        if elapsed < target_delay {
+                            tokio::time::sleep(target_delay - elapsed).await;
+                        }
+                    }
+                }
 
                 // Pass this agent's isolated active_tab_id so LocalApi fills strictly the right tab.
                 let target_id = opt_str(&args, "tab_id")
@@ -631,6 +741,12 @@ impl McpServer {
                         return Err(err.to_string());
                     }
                 };
+                self.last_credential_action_at = Some(Instant::now());
+                if let Some(ref skey) = session_key {
+                    if let Some(session) = self.sessions.get_mut(skey) {
+                        session.mark_action_completed();
+                    }
+                }
                 Ok(tool_json_result(&json!(fill_res)))
             }
             other => Err(format!("Unknown tool: {other}")),
@@ -804,6 +920,27 @@ impl McpServer {
         }
     }
 
+    async fn sync_pacing_config(&mut self, force: bool) {
+        let stale = force
+            || self
+                .pacing_fetched_at
+                .is_none_or(|ts| ts.elapsed() >= PACING_CACHE_TTL);
+        if stale {
+            if let Ok(cfg) = self.bridge.get_pacing().await {
+                self.pacing_config = cfg;
+                self.pacing_fetched_at = Some(Instant::now());
+            }
+        }
+        self.apply_pacing_to_sessions();
+    }
+
+    fn apply_pacing_to_sessions(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.set_pacing_config(self.pacing_config.clone());
+            session.set_session_pacing_override(self.session_pacing_override);
+        }
+    }
+
     async fn active_cdp_session(&mut self) -> Result<&mut CdpBrowserSession, String> {
         let profile_id = self.selected_profile_id.clone().ok_or_else(|| {
             "no browser profile selected; call antidebrowser_browser_open or antidebrowser_browser_select first".to_owned()
@@ -820,6 +957,9 @@ impl McpServer {
             Err(err) => return Err(err.to_string()),
         };
 
+        // Refresh pacing config with a lightweight 5s cache so UI changes apply immediately without restarting MCP.
+        self.sync_pacing_config(false).await;
+
         if !self.sessions.contains_key(&profile_id) {
             let (ws_url, debug_port) = if let Some(meta) = self.profile_meta.get(&profile_id) {
                 (meta.ws_url.clone(), meta.debug_port)
@@ -833,7 +973,7 @@ impl McpServer {
                 )
             };
 
-            let session = match CdpBrowserSession::connect(&ws_url, debug_port).await {
+            let mut session = match CdpBrowserSession::connect(&ws_url, debug_port).await {
                 Ok(s) => s,
                 Err(CdpSessionError::Connection(_)) | Err(CdpSessionError::WebSocket(_)) => {
                     // Re-fetch fresh status from local API in case profile was restarted.
@@ -855,6 +995,8 @@ impl McpServer {
                 }
                 Err(err) => return Err(err.to_string()),
             };
+            session.set_pacing_config(self.pacing_config.clone());
+            session.set_session_pacing_override(self.session_pacing_override);
             self.sessions.insert(profile_id.clone(), session);
         }
 
@@ -1214,6 +1356,17 @@ fn write_screenshot_file(path: &Path, png: &[u8], overwrite: bool) -> Result<(),
         .map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))
 }
 
+fn parse_pacing_mode(raw: &str) -> Result<PacingMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" => Ok(PacingMode::Fast),
+        "normal" => Ok(PacingMode::Normal),
+        "careful" => Ok(PacingMode::Careful),
+        other => Err(format!(
+            "invalid pacing mode '{other}'; expected 'fast', 'normal', or 'careful'"
+        )),
+    }
+}
+
 fn copy_opt_field(src: &Value, dst: &mut Value, key: &str) {
     if let Some(val) = src.get(key) {
         if !val.is_null() {
@@ -1222,7 +1375,7 @@ fn copy_opt_field(src: &Value, dst: &mut Value, key: &str) {
     }
 }
 
-/// Returns the complete MCP tool catalog (all 28 tools with strict JSON Schemas).
+/// Returns the complete MCP tool catalog (all 29 tools with strict JSON Schemas).
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -1346,6 +1499,30 @@ pub fn tool_definitions() -> Vec<Value> {
                     "profile_id": { "type": "string", "description": "Optional profile ID; defaults to active profile or 'default'." },
                     "profile_name": { "type": "string", "description": "Optional profile name." }
                 },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "antidebrowser_set_pacing",
+            "description": "Set human-like action pacing for this MCP session ('fast', 'normal', or 'careful'). Session overrides can never speed up domains with a stricter configured rule (such as suno.com -> careful). Pass persist=true to save a domain rule (cannot weaken an existing stricter rule).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["fast", "normal", "careful"],
+                        "description": "Desired pacing mode: 'fast' (no pauses), 'normal' (400-900ms), or 'careful' (2.0-3.2s)."
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "Optional domain when persist=true (defaults to the host of the active tab)."
+                    },
+                    "persist": {
+                        "type": "boolean",
+                        "description": "Save this pacing rule for the domain in AntiDebrowser settings (cannot weaken an existing stricter rule; default false)."
+                    }
+                },
+                "required": ["mode"],
                 "additionalProperties": false
             }
         }),
@@ -1690,7 +1867,7 @@ mod tests {
         assert_eq!(ping_resp["id"], "p1");
         assert_eq!(ping_resp["result"], json!({}));
 
-        // 4. tools/list returns all 28 tools with valid schemas
+        // 4. tools/list returns all 29 tools with valid schemas
         let list_resp = srv
             .handle_message(json!({
                 "jsonrpc": "2.0",
@@ -1702,8 +1879,8 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(ALL_TOOL_NAMES.len(), 28, "ALL_TOOL_NAMES must have 28 entries");
-        assert_eq!(tools.len(), 28, "must expose exactly 28 MCP tools");
+        assert_eq!(ALL_TOOL_NAMES.len(), 29, "ALL_TOOL_NAMES must have 29 entries");
+        assert_eq!(tools.len(), 29, "must expose exactly 29 MCP tools");
 
         let returned_names: Vec<&str> = tools
             .iter()
@@ -1711,7 +1888,7 @@ mod tests {
             .collect();
         let unique_names: std::collections::HashSet<&str> =
             returned_names.iter().copied().collect();
-        assert_eq!(unique_names.len(), 28, "tool names must be unique");
+        assert_eq!(unique_names.len(), 29, "tool names must be unique");
         for expected in ALL_TOOL_NAMES {
             assert!(
                 returned_names.contains(expected),
@@ -2668,6 +2845,190 @@ mod tests {
 
         let status_after = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await);
         assert!(status_after["pending_dialog"].is_null(), "pending_dialog must clear after handling");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pacing_enforces_normal_and_careful_delays_but_reads_stay_instant() {
+        use antidebrowser_core::models::DomainPacingRule;
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let fake = FakeLocalApi::start_with_pacing(
+            PacingConfig {
+                default_mode: PacingMode::Normal,
+                domain_rules: vec![DomainPacingRule {
+                    domain: "suno.com".to_owned(),
+                    mode: PacingMode::Careful,
+                }],
+            },
+            move |route, _body| match route {
+                "POST /v1/profiles/p1/open" => {
+                    FakeReply::Json(200, open_response(P1, &ws, true, false, 10))
+                }
+                "GET /v1/profiles/p1/status" => {
+                    FakeReply::Json(200, status_response(P1, Some(&ws)))
+                }
+                "POST /v1/profiles/p1/close" => {
+                    FakeReply::Json(200, close_response(P1, true, false))
+                }
+                _ => FakeReply::Json(404, json!({ "error": "nope", "code": "not_found" })),
+            },
+        )
+        .await;
+
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+
+        // First active action sets last_action_at.
+        result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
+
+        // Read tools (evaluate, snapshot, screenshot, tabs list) must NOT wait for pacing.
+        let read_start = Instant::now();
+        result_json(&call_tool(&mut srv, "browser_evaluate", json!({ "expression": "1+1" })).await);
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        let read_elapsed = read_start.elapsed();
+        assert!(
+            read_elapsed < Duration::from_millis(350),
+            "read operations must stay instant without pacing delays, took {read_elapsed:?}"
+        );
+
+        // Second active action in Normal mode must wait 400..=900ms (plus click micro-pauses).
+        let normal_start = Instant::now();
+        result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
+        let normal_elapsed = normal_start.elapsed();
+        assert!(
+            normal_elapsed >= Duration::from_millis(380),
+            "Normal pacing must wait >=400ms between actions (plus click pauses), took {normal_elapsed:?}"
+        );
+
+        // Even if the agent sets session pacing to 'fast', navigating to suno.com MUST enforce Careful (2000..=3200ms).
+        let fast_set = result_json(
+            &call_tool(&mut srv, "antidebrowser_set_pacing", json!({ "mode": "fast" })).await,
+        );
+        assert_eq!(fast_set["session_mode"], "fast");
+        assert_eq!(fast_set["effective_mode"], "fast");
+
+        let careful_start = Instant::now();
+        result_json(
+            &call_tool(
+                &mut srv,
+                "browser_navigate",
+                json!({ "url": "https://suno.com/create" }),
+            )
+            .await,
+        );
+        let careful_elapsed = careful_start.elapsed();
+        assert!(
+            careful_elapsed >= Duration::from_millis(1900),
+            "Careful domain rule for suno.com must wait >=2000ms even with fast session override, took {careful_elapsed:?}"
+        );
+
+        // Calling antidebrowser_set_pacing(fast) while on suno.com must report effective_mode == careful!
+        let on_suno = result_json(
+            &call_tool(&mut srv, "antidebrowser_set_pacing", json!({ "mode": "fast" })).await,
+        );
+        assert_eq!(on_suno["session_mode"], "fast");
+        assert_eq!(on_suno["effective_mode"], "careful");
+        assert_eq!(on_suno["domain"], "suno.com");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_pacing_persist_saves_domain_and_rejects_weakening_403() {
+        use antidebrowser_core::models::DomainPacingRule;
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let fake = FakeLocalApi::start_with_pacing(
+            PacingConfig::default(),
+            move |route, body| match route {
+                "POST /v1/profiles/p1/open" => {
+                    FakeReply::Json(200, open_response(P1, &ws, true, false, 10))
+                }
+                "GET /v1/profiles/p1/status" => {
+                    FakeReply::Json(200, status_response(P1, Some(&ws)))
+                }
+                "POST /v1/profiles/p1/close" => {
+                    FakeReply::Json(200, close_response(P1, true, false))
+                }
+                "POST /v1/pacing/domain" => {
+                    let domain = body["domain"].as_str().unwrap_or("");
+                    let mode = body["mode"].as_str().unwrap_or("");
+                    if domain == "suno.com" && mode != "careful" {
+                        FakeReply::Json(
+                            403,
+                            json!({
+                                "code": "cannot_weaken_pacing_rule",
+                                "error": "cannot weaken pacing rule for domain 'suno.com'"
+                            }),
+                        )
+                    } else {
+                        FakeReply::Json(
+                            200,
+                            serde_json::to_value(PacingConfig {
+                                default_mode: PacingMode::Normal,
+                                domain_rules: vec![
+                                    DomainPacingRule {
+                                        domain: "suno.com".to_owned(),
+                                        mode: PacingMode::Careful,
+                                    },
+                                    DomainPacingRule {
+                                        domain: domain.to_owned(),
+                                        mode: PacingMode::Careful,
+                                    },
+                                ],
+                            })
+                            .unwrap(),
+                        )
+                    }
+                }
+                _ => FakeReply::Json(404, json!({ "error": "nope", "code": "not_found" })),
+            },
+        )
+        .await;
+
+        let mut srv = server_for(&fake);
+
+        // Attempting to weaken suno.com -> error 403 cannot_weaken_pacing_rule, never retried.
+        let denied = call_tool(
+            &mut srv,
+            "antidebrowser_set_pacing",
+            json!({ "mode": "fast", "domain": "suno.com", "persist": true }),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let err_text = denied["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            err_text.contains("cannot_weaken_pacing_rule"),
+            "expected cannot_weaken_pacing_rule, got: {err_text}"
+        );
+        assert_eq!(
+            fake.count("POST /v1/pacing/domain"),
+            1,
+            "403 must not be retried"
+        );
+
+        // Persisting a new domain rule succeeds and returns updated pacing config.
+        let saved = result_json(
+            &call_tool(
+                &mut srv,
+                "antidebrowser_set_pacing",
+                json!({ "mode": "careful", "domain": "https://Instagram.com/reels", "persist": true }),
+            )
+            .await,
+        );
+        assert_eq!(saved["session_mode"], "careful");
+        assert_eq!(saved["effective_mode"], "careful");
+        assert_eq!(saved["persisted"], true);
+        assert_eq!(saved["domain"], "instagram.com");
+        assert!(saved["pacing"]["domain_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["domain"] == "instagram.com" && r["mode"] == "careful"));
 
         srv.shutdown().await;
     }

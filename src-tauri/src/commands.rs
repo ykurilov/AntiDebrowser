@@ -188,7 +188,7 @@ pub struct FingerprintAttestationPayload {
 }
 
 /// Number of MCP tools exposed by the bundled `antidebrowser-mcp` binary.
-pub const MCP_TOOLS_COUNT: usize = 28;
+pub const MCP_TOOLS_COUNT: usize = 29;
 
 /// Default fallback path to `antidebrowser-mcp` when not running from an `.app` bundle.
 pub const FALLBACK_MCP_BINARY_PATH: &str =

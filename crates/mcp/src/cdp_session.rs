@@ -18,9 +18,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
+use antidebrowser_core::models::{PacingConfig, PacingMode};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -318,6 +320,14 @@ pub struct CdpBrowserSession {
     /// Page load events (`Page.loadEventFired` / `Page.domContentEventFired`) received while
     /// awaiting other command responses; consumed by navigation waits.
     buffered_events: VecDeque<Value>,
+    /// Cached last known URL per target_id (refreshed on tab list / navigation / snapshot).
+    target_urls: HashMap<String, String>,
+    /// Global + per-domain pacing config synced from LocalApi.
+    pacing_config: PacingConfig,
+    /// Optional session-scoped pacing override set via `antidebrowser_set_pacing`.
+    session_pacing_override: Option<PacingMode>,
+    /// Completion timestamp of the previous active action for inter-action pacing.
+    last_action_at: Option<Instant>,
 }
 
 impl CdpBrowserSession {
@@ -355,7 +365,89 @@ impl CdpBrowserSession {
             network_enabled: HashSet::new(),
             focus_tracker: FocusDepthTracker::new(),
             buffered_events: VecDeque::new(),
+            target_urls: HashMap::new(),
+            pacing_config: PacingConfig::default(),
+            session_pacing_override: None,
+            last_action_at: None,
         })
+    }
+
+    pub fn set_pacing_config(&mut self, config: PacingConfig) {
+        self.pacing_config = config;
+    }
+
+    pub fn pacing_config(&self) -> &PacingConfig {
+        &self.pacing_config
+    }
+
+    pub fn set_session_pacing_override(&mut self, mode: Option<PacingMode>) {
+        self.session_pacing_override = mode;
+    }
+
+    pub fn session_pacing_override(&self) -> Option<PacingMode> {
+        self.session_pacing_override
+    }
+
+    pub fn mark_action_completed(&mut self) {
+        self.last_action_at = Some(Instant::now());
+    }
+
+    /// Returns the live URL of the active tab (refreshing from `Target.getTargets` when possible).
+    pub async fn current_active_url(&mut self) -> Option<String> {
+        let tid = self.active_target_id.clone()?;
+        if let Ok(tabs) = self.list_tabs().await {
+            if let Some(tab) = tabs.into_iter().find(|t| t.target_id == tid) {
+                if !tab.url.is_empty() {
+                    return Some(tab.url);
+                }
+            }
+        }
+        self.target_urls
+            .get(&tid)
+            .filter(|u| !u.is_empty())
+            .cloned()
+    }
+
+    /// Computes effective pacing mode for the active tab (and an optional extra destination URL)
+    /// and sleeps the remaining inter-action jitter delay since `last_action_at`.
+    pub async fn pace_before_action(&mut self, extra_url: Option<&str>) -> PacingMode {
+        let current_url = if self.active_target_id.is_some() {
+            self.current_active_url().await
+        } else {
+            None
+        };
+        self.pace_before_urls(current_url.as_deref(), extra_url)
+            .await
+    }
+
+    async fn pace_before_urls(
+        &mut self,
+        current_url: Option<&str>,
+        extra_url: Option<&str>,
+    ) -> PacingMode {
+        let current_mode = self
+            .pacing_config
+            .effective_mode_for_url(current_url, self.session_pacing_override);
+        let effective = match extra_url {
+            Some(next_url) => {
+                let next_mode = self
+                    .pacing_config
+                    .effective_mode_for_url(Some(next_url), self.session_pacing_override);
+                current_mode.max(next_mode)
+            }
+            None => current_mode,
+        };
+
+        if let Some(prev) = self.last_action_at {
+            let target_delay = inter_action_delay(effective);
+            if !target_delay.is_zero() {
+                let elapsed = prev.elapsed();
+                if elapsed < target_delay {
+                    tokio::time::sleep(target_delay - elapsed).await;
+                }
+            }
+        }
+        effective
     }
 
     pub fn ws_url(&self) -> &str {
@@ -456,6 +548,11 @@ impl CdpBrowserSession {
         // Drop owned_tab_ids and active_target_id if those tabs were closed externally.
         self.owned_tab_ids
             .retain(|tid| pages.iter().any(|(id, _, _)| id == tid));
+        self.target_urls
+            .retain(|tid, _| pages.iter().any(|(id, _, _)| id == tid));
+        for (tid, _, url) in &pages {
+            self.target_urls.insert(tid.clone(), url.clone());
+        }
         if let Some(ref cur) = self.active_target_id {
             if !pages.iter().any(|(tid, _, _)| tid == cur) {
                 self.active_target_id = None;
@@ -598,6 +695,15 @@ impl CdpBrowserSession {
 
         // Refresh live tab list so a closed active tab is detected before navigation.
         let _ = self.list_tabs().await?;
+        let current_url = self
+            .active_target_id
+            .as_deref()
+            .and_then(|tid| self.target_urls.get(tid))
+            .cloned();
+        let _effective = self
+            .pace_before_urls(current_url.as_deref(), Some(target_url))
+            .await;
+
         if self.active_target_id.is_none() {
             let _ = self.new_tab(Some("about:blank")).await?;
         }
@@ -621,6 +727,7 @@ impl CdpBrowserSession {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            self.mark_action_completed();
             return Err(CdpSessionError::Protocol {
                 method: "Page.navigate".to_owned(),
                 message: err_text.to_owned(),
@@ -633,6 +740,11 @@ impl CdpBrowserSession {
         }
 
         let (final_url, title) = self.read_url_and_title(&session_id).await?;
+        if !final_url.is_empty() {
+            self.target_urls
+                .insert(target_id.clone(), final_url.clone());
+        }
+        self.mark_action_completed();
         Ok(NavigateResult {
             target_id,
             url: final_url,
@@ -643,6 +755,7 @@ impl CdpBrowserSession {
     /// Navigates the active tab back one step in history.
     pub async fn navigate_back(&mut self) -> Result<NavigateResult, CdpSessionError> {
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
         let history = self
             .send_command(
                 "Page.getNavigationHistory",
@@ -693,6 +806,11 @@ impl CdpBrowserSession {
             .await;
 
         let (final_url, title) = self.read_url_and_title(&session_id).await?;
+        if !final_url.is_empty() {
+            self.target_urls
+                .insert(target_id.clone(), final_url.clone());
+        }
+        self.mark_action_completed();
         Ok(NavigateResult {
             target_id,
             url: final_url,
@@ -749,6 +867,10 @@ impl CdpBrowserSession {
             text.push_str(&format_pending_dialog_banner(dialog));
         }
 
+        if !url.is_empty() {
+            self.target_urls.insert(target_id.clone(), url.clone());
+        }
+
         Ok(PageSnapshot {
             target_id,
             url,
@@ -767,13 +889,15 @@ impl CdpBrowserSession {
     ) -> Result<Value, CdpSessionError> {
         let resolved_selector = build_element_selector(ref_id, selector)?;
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let effective = self.pace_before_action(None).await;
 
         self.acquire_scoped_focus(&session_id).await?;
         let op_res = async {
             let (x, y, tag) = self
                 .locate_and_scroll_element(&session_id, &resolved_selector)
                 .await?;
-            self.dispatch_mouse_click(&session_id, x, y).await?;
+            self.dispatch_mouse_click(&session_id, x, y, effective)
+                .await?;
             Ok(json!({
                 "clicked": true,
                 "target_id": target_id,
@@ -785,6 +909,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -805,12 +930,14 @@ impl CdpBrowserSession {
             None
         };
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let effective = self.pace_before_action(None).await;
 
         self.acquire_scoped_focus(&session_id).await?;
         let op_res = async {
             if let Some(ref sel) = resolved_selector {
                 let (x, y, _) = self.locate_and_scroll_element(&session_id, sel).await?;
-                self.dispatch_mouse_click(&session_id, x, y).await?;
+                self.dispatch_mouse_click(&session_id, x, y, effective)
+                    .await?;
                 self.focus_element_js(&session_id, sel, clear).await?;
                 if clear {
                     let _ = self.dispatch_named_key(&session_id, "Backspace").await;
@@ -854,6 +981,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -868,6 +996,7 @@ impl CdpBrowserSession {
         }
 
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
         self.acquire_scoped_focus(&session_id).await?;
         let op_res = async {
             self.dispatch_named_key(&session_id, trimmed).await?;
@@ -879,6 +1008,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -1051,6 +1181,7 @@ impl CdpBrowserSession {
         };
 
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
 
         let doc = self
             .send_command(
@@ -1140,6 +1271,7 @@ impl CdpBrowserSession {
             DEFAULT_CMD_TIMEOUT,
         )
         .await?;
+        self.mark_action_completed();
 
         Ok(json!({
             "uploaded": true,
@@ -1158,6 +1290,7 @@ impl CdpBrowserSession {
     ) -> Result<Value, CdpSessionError> {
         let resolved_selector = build_element_selector(ref_id, selector)?;
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
 
         self.acquire_scoped_focus(&session_id).await?;
         let op_res = async {
@@ -1187,6 +1320,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -1206,6 +1340,7 @@ impl CdpBrowserSession {
         }
         let resolved_selector = build_element_selector(ref_id, selector)?;
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
 
         let sel_json = serde_json::to_string(&resolved_selector)?;
         let vals_json = serde_json::to_string(values)?;
@@ -1292,6 +1427,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -1328,6 +1464,7 @@ impl CdpBrowserSession {
         };
 
         let (target_id, session_id) = self.ensure_active_session().await?;
+        let _effective = self.pace_before_action(None).await;
         let effective_amount = amount.unwrap_or(DEFAULT_SCROLL_AMOUNT);
         let effective_dir = if resolved_selector.is_some() {
             dir_clean
@@ -1392,6 +1529,7 @@ impl CdpBrowserSession {
         );
 
         let val = self.eval_value_in_session(&session_id, &script).await?;
+        self.mark_action_completed();
         if !val.get("found").and_then(Value::as_bool).unwrap_or(false) {
             return Err(CdpSessionError::ElementNotFound(
                 resolved_selector.unwrap_or_default(),
@@ -1476,9 +1614,12 @@ impl CdpBrowserSession {
         }
 
         let (target_id, session_id) = self.ensure_active_session().await?;
-        let fields_json = serde_json::to_string(&prepared)?;
-        let script = format!(
-            r#"(() => {{
+        let effective = self.pace_before_action(None).await;
+
+        let build_fill_script = |batch: &[Value]| -> Result<String, CdpSessionError> {
+            let fields_json = serde_json::to_string(batch)?;
+            Ok(format!(
+                r#"(() => {{
                 {QUERY_SELECTOR_DEEP_JS}
                 const specs = {fields_json};
                 const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
@@ -1554,12 +1695,32 @@ impl CdpBrowserSession {
                 }}
                 return results;
             }})()"#
-        );
+            ))
+        };
 
         self.acquire_scoped_focus(&session_id).await?;
         let op_res = async {
-            let val = self.eval_value_in_session(&session_id, &script).await?;
-            let results = val.as_array().cloned().unwrap_or_default();
+            let results = if effective == PacingMode::Fast || prepared.len() <= 1 {
+                let script = build_fill_script(&prepared)?;
+                let val = self.eval_value_in_session(&session_id, &script).await?;
+                val.as_array().cloned().unwrap_or_default()
+            } else {
+                let mut collected = Vec::with_capacity(prepared.len());
+                for (i, item) in prepared.iter().enumerate() {
+                    if i > 0 {
+                        let pause = fill_form_field_delay(effective);
+                        if !pause.is_zero() {
+                            tokio::time::sleep(pause).await;
+                        }
+                    }
+                    let script = build_fill_script(std::slice::from_ref(item))?;
+                    let val = self.eval_value_in_session(&session_id, &script).await?;
+                    if let Some(arr) = val.as_array() {
+                        collected.extend(arr.iter().cloned());
+                    }
+                }
+                collected
+            };
             let filled_count = results
                 .iter()
                 .filter(|r| r.get("ok").and_then(Value::as_bool).unwrap_or(false))
@@ -1575,6 +1736,7 @@ impl CdpBrowserSession {
         }
         .await;
         self.release_scoped_focus(&session_id).await;
+        self.mark_action_completed();
 
         op_res
     }
@@ -1960,6 +2122,7 @@ impl CdpBrowserSession {
         session_id: &str,
         x: f64,
         y: f64,
+        mode: PacingMode,
     ) -> Result<(), CdpSessionError> {
         self.send_command(
             "Input.dispatchMouseEvent",
@@ -1973,6 +2136,11 @@ impl CdpBrowserSession {
             DEFAULT_CMD_TIMEOUT,
         )
         .await?;
+
+        let pre_press = click_pre_press_delay(mode);
+        if !pre_press.is_zero() {
+            tokio::time::sleep(pre_press).await;
+        }
 
         self.send_command(
             "Input.dispatchMouseEvent",
@@ -1988,6 +2156,11 @@ impl CdpBrowserSession {
             DEFAULT_CMD_TIMEOUT,
         )
         .await?;
+
+        let hold = click_hold_delay(mode);
+        if !hold.is_zero() {
+            tokio::time::sleep(hold).await;
+        }
 
         self.send_command(
             "Input.dispatchMouseEvent",
@@ -2501,10 +2674,47 @@ impl CdpBrowserSession {
             self.focus_tracker.clear_target(&sid);
         }
         self.owned_tab_ids.remove(target_id);
+        self.target_urls.remove(target_id);
         self.console_logs.remove(target_id);
         self.pending_dialogs.remove(target_id);
         self.network_logs.remove(target_id);
         self.network_enabled.remove(target_id);
+    }
+}
+
+/// Samples a human-like inter-action delay for `mode` (`0` for `Fast`).
+pub(crate) fn inter_action_delay(mode: PacingMode) -> Duration {
+    match mode {
+        PacingMode::Fast => Duration::ZERO,
+        PacingMode::Normal => Duration::from_millis(rand::thread_rng().gen_range(400..=900)),
+        PacingMode::Careful => Duration::from_millis(rand::thread_rng().gen_range(2000..=3200)),
+    }
+}
+
+/// Delay between `mouseMoved` and `mousePressed` during a click.
+fn click_pre_press_delay(mode: PacingMode) -> Duration {
+    match mode {
+        PacingMode::Fast => Duration::ZERO,
+        PacingMode::Normal => Duration::from_millis(rand::thread_rng().gen_range(25..=60)),
+        PacingMode::Careful => Duration::from_millis(rand::thread_rng().gen_range(45..=95)),
+    }
+}
+
+/// Delay between `mousePressed` and `mouseReleased` during a click.
+fn click_hold_delay(mode: PacingMode) -> Duration {
+    match mode {
+        PacingMode::Fast => Duration::ZERO,
+        PacingMode::Normal => Duration::from_millis(rand::thread_rng().gen_range(35..=85)),
+        PacingMode::Careful => Duration::from_millis(rand::thread_rng().gen_range(55..=125)),
+    }
+}
+
+/// Delay between consecutive fields in `browser_fill_form`.
+fn fill_form_field_delay(mode: PacingMode) -> Duration {
+    match mode {
+        PacingMode::Fast => Duration::ZERO,
+        PacingMode::Normal => Duration::from_millis(rand::thread_rng().gen_range(180..=420)),
+        PacingMode::Careful => Duration::from_millis(rand::thread_rng().gen_range(450..=900)),
     }
 }
 
