@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub enum FakeReply {
     Json(u16, Value),
+    DelayJson(u64, u16, Value),
     Hang,
     Drop,
 }
@@ -105,6 +106,10 @@ async fn serve_http(
     recorded.lock().unwrap().push((route.clone(), body.clone()));
     match handler(&route, &body) {
         FakeReply::Json(status, value) => write_http_json(&mut sock, status, &value).await,
+        FakeReply::DelayJson(ms, status, value) => {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            write_http_json(&mut sock, status, &value).await;
+        }
         FakeReply::Hang => tokio::time::sleep(Duration::from_secs(60)).await,
         FakeReply::Drop => drop(sock),
     }
@@ -184,6 +189,13 @@ pub struct FakeCdpOptions {
     pub spa_history_back: bool,
     pub one_shot_console_replay: bool,
     pub radio_fill_returns_unchecked: bool,
+    pub stale_old_loader_events_during_nav: bool,
+    pub dcl_then_complete_without_load_event: bool,
+    pub fail_console_discard: bool,
+    pub console_replay_count: usize,
+    pub invalid_selector_syntax_error: bool,
+    pub select_multiple_missing_option: bool,
+    pub text_fill_mismatch: bool,
 }
 
 struct FakePageState {
@@ -191,13 +203,16 @@ struct FakePageState {
     title: String,
     targets: Vec<(String, String, String)>,
     next_target_num: usize,
+    next_loader_num: usize,
     closed_targets: Vec<String>,
     dead_targets: std::collections::HashMap<String, String>,
+    fail_close_targets: std::collections::HashSet<String>,
     dialog_open: bool,
     history: Vec<(i64, String)>,
     history_index: usize,
     console_discarded: bool,
     console_replayed_once: bool,
+    console_replay_count: usize,
 }
 
 pub struct FakeCdp {
@@ -223,13 +238,15 @@ impl FakeCdp {
         let page = Arc::new(Mutex::new(FakePageState {
             loaded: true, title: "Old".into(),
             targets: vec![("T1".into(), "Fake".into(), "https://fake.test/".into())],
-            next_target_num: 2, closed_targets: Vec::new(),
+            next_target_num: 2, next_loader_num: 1, closed_targets: Vec::new(),
             dead_targets: std::collections::HashMap::new(),
+            fail_close_targets: std::collections::HashSet::new(),
             dialog_open: false,
             history: vec![(1, "https://fake.test/".into())],
             history_index: 0,
             console_discarded: false,
             console_replayed_once: false,
+            console_replay_count: options.console_replay_count,
         }));
 
         let (m, cmds, c, d, p, ev_tx) = (methods.clone(), commands.clone(), connections.clone(), drop_all.clone(), page.clone(), event_tx.clone());
@@ -264,6 +281,26 @@ impl FakeCdp {
         let mut st = self.page.lock().unwrap();
         st.history = entries;
         st.history_index = current_index;
+    }
+    pub fn add_target(&self, tid: &str, title: &str, url: &str) {
+        let mut st = self.page.lock().unwrap();
+        if !st.targets.iter().any(|(t, _, _)| t == tid) {
+            st.targets.push((tid.to_owned(), title.to_owned(), url.to_owned()));
+        }
+    }
+    pub fn set_fail_close_target(&self, tid: &str, fail: bool) {
+        let mut st = self.page.lock().unwrap();
+        if fail {
+            st.fail_close_targets.insert(tid.to_owned());
+        } else {
+            st.fail_close_targets.remove(tid);
+        }
+    }
+    pub fn set_console_replay_count(&self, count: usize) {
+        self.page.lock().unwrap().console_replay_count = count;
+    }
+    pub fn set_dialog_open(&self, open: bool) {
+        self.page.lock().unwrap().dialog_open = open;
     }
 }
 
@@ -340,6 +377,9 @@ fn fake_cdp_replies(
         "Target.closeTarget" => {
             if let Some(tid) = cmd.pointer("/params/targetId").and_then(Value::as_str) {
                 let mut st = page.lock().unwrap();
+                if st.fail_close_targets.contains(tid) {
+                    return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": format!("failed to close target {tid}") }, "sessionId": cmd.get("sessionId") })];
+                }
                 st.closed_targets.push(tid.into());
                 st.targets.retain(|(t, _, _)| t != tid);
             }
@@ -377,6 +417,9 @@ fn fake_cdp_replies(
             out
         }
         "Runtime.discardConsoleEntries" => {
+            if options.fail_console_discard {
+                return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": "discard console failed" }, "sessionId": cmd.get("sessionId") })];
+            }
             page.lock().unwrap().console_discarded = true;
             vec![ok(json!({}))]
         }
@@ -385,10 +428,23 @@ fn fake_cdp_replies(
             let should_replay = !st.console_discarded && !(options.one_shot_console_replay && st.console_replayed_once);
             if should_replay {
                 st.console_replayed_once = true;
-                vec![
-                    json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": { "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }] } }),
-                    ok(json!({})),
-                ]
+                let replay_count = st.console_replay_count;
+                if replay_count > 0 {
+                    let mut out = Vec::with_capacity(replay_count + 1);
+                    for i in 0..replay_count {
+                        out.push(json!({
+                            "method": "Runtime.consoleAPICalled", "sessionId": sid,
+                            "params": { "type": "log", "timestamp": (i + 1) as f64, "args": [{ "type": "string", "value": format!("msg-{i}") }] }
+                        }));
+                    }
+                    out.push(ok(json!({})));
+                    out
+                } else {
+                    vec![
+                        json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": { "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }] } }),
+                        ok(json!({})),
+                    ]
+                }
             } else {
                 vec![ok(json!({}))]
             }
@@ -443,7 +499,7 @@ fn fake_cdp_replies(
         "Page.navigate" => {
             let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
             let new_url = cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("").to_owned();
-            let is_hash_only = {
+            let (is_hash_only, loader_id) = {
                 let mut st = page.lock().unwrap();
                 let cur_url = st.targets.iter().find(|(t, _, _)| t == &tid).map(|(_, _, u)| u.clone()).unwrap_or_default();
                 let cur_base = cur_url.split('#').next().unwrap_or("");
@@ -455,24 +511,35 @@ fn fake_cdp_replies(
                 if !new_url.is_empty() {
                     if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = new_url.clone(); }
                 }
-                hash_only
+                let lid = format!("L{}", st.next_loader_num);
+                st.next_loader_num += 1;
+                (hash_only, lid)
             };
             if is_hash_only {
                 return vec![ok(json!({ "frameId": "F1" }))];
             }
-            let (page_bg, out_bg, delay) = (page.clone(), out_tx.clone(), options.navigation_delay_ms);
+            let (page_bg, out_bg, delay, lid_bg, url_bg) = (page.clone(), out_tx.clone(), options.navigation_delay_ms, loader_id.clone(), new_url.clone());
             if options.dialog_on_navigate {
                 page.lock().unwrap().dialog_open = true;
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     let _ = out_bg.send(json!({
                         "method": "Page.javascriptDialogOpening", "sessionId": sid_owned,
-                        "params": { "url": new_url, "message": "Alert on load!", "type": "alert", "defaultPrompt": "", "hasBrowserHandler": true }
+                        "params": { "url": url_bg, "message": "Alert on load!", "type": "alert", "defaultPrompt": "", "hasBrowserHandler": true }
                     }));
+                });
+            } else if options.dcl_then_complete_without_load_event {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
+                    let _ = out_bg.send(json!({ "method": "Page.domContentEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.5 } }));
+                    tokio::time::sleep(Duration::from_millis(delay.max(80))).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "DCL Complete".into(); }
                 });
             } else if options.dom_content_only {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
                     let _ = out_bg.send(json!({ "method": "Page.domContentEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.5 } }));
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -482,16 +549,24 @@ fn fake_cdp_replies(
                 });
             } else if !options.never_fire_load_event {
                 tokio::spawn(async move {
+                    if options.stale_old_loader_events_during_nav {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": "L_OLD", "url": "https://fake.test/old" } } }));
+                        let _ = out_bg.send(json!({ "method": "Page.lifecycleEvent", "sessionId": sid_owned, "params": { "frameId": "F1", "loaderId": "L_OLD", "name": "load", "timestamp": 1.1 } }));
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "F1" } }));
+                        let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.2 } }));
+                    }
                     if options.iframe_stopped_loading_first {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "IFRAME_99" } }));
                     }
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
                     let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
                 });
             }
-            vec![ok(json!({ "frameId": "F1", "loaderId": "L1" }))]
+            vec![ok(json!({ "frameId": "F1", "loaderId": loader_id }))]
         }
         "Runtime.evaluate" => {
             let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
@@ -499,6 +574,33 @@ fn fake_cdp_replies(
             if expr.contains("querySelector(sel)") && options.hang_wait_checks { return Vec::new(); }
             if expr.contains("querySelectorDeep(sel)") && options.wait_returns_false {
                 return vec![ok(json!({ "result": { "type": "boolean", "value": false } }))];
+            }
+            if options.invalid_selector_syntax_error && expr.contains("[unclosed") {
+                if expr.contains("SyntaxError") {
+                    return vec![ok(json!({
+                        "exceptionDetails": {
+                            "text": "Uncaught",
+                            "exception": { "description": "SyntaxError: Failed to execute 'querySelector' on 'Document': '[unclosed' is not a valid selector." }
+                        }
+                    }))];
+                }
+                return vec![ok(json!({ "result": { "type": "boolean", "value": false } }))];
+            }
+            if options.select_multiple_missing_option && expr.contains("findOpt") {
+                let val = if expr.contains("el.multiple && missing.length") {
+                    json!({ "found": true, "isSelect": true, "missing": ["C"], "matchedValues": [], "available": [{ "value": "A", "label": "A" }, { "value": "B", "label": "B" }] })
+                } else {
+                    json!({ "found": true, "isSelect": true, "matchedValues": ["B"], "matchedLabels": ["B"] })
+                };
+                return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
+            }
+            if options.text_fill_mismatch && expr.contains("setVal") {
+                let val = if expr.contains("field value mismatch") {
+                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": false, "expected": "12,5", "actual": "", "error": "field value mismatch: expected \"12,5\", got \"\"" }])
+                } else {
+                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": true }])
+                };
+                return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
             }
             if options.radio_fill_returns_unchecked && expr.contains("parseBool") {
                 return vec![ok(json!({ "result": { "type": "object", "value": [

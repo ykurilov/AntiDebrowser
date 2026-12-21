@@ -123,6 +123,7 @@ pub struct ProfileStatusResponse {
     pub started_at: Option<i64>,
 }
 
+#[derive(Clone)]
 pub struct LocalApiBridge {
     data_dir: PathBuf,
     no_autostart: bool,
@@ -147,6 +148,12 @@ impl LocalApiBridge {
     }
 
     pub fn data_dir(&self) -> &Path { &self.data_dir }
+
+    pub fn clone_no_autostart(&self) -> Self {
+        let mut copy = self.clone();
+        copy.no_autostart = true;
+        copy
+    }
 
     async fn try_read_and_probe(&mut self) -> Option<RuntimeDescriptor> {
         let desc = read_runtime_descriptor(&self.data_dir)?;

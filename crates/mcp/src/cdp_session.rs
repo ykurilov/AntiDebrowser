@@ -30,12 +30,13 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_NAV_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSOLE_ENTRIES: usize = 500;
+const MAX_REPLAY_CAPTURE: usize = 10_000;
 const MAX_NETWORK_ENTRIES: usize = 200;
 const MAX_BUFFERED_LOAD_EVENTS: usize = 128;
 const DEFAULT_SCROLL_AMOUNT: i32 = 600;
 const WAIT_CHECK_MAX_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_EVENT_DRAIN: Duration = Duration::from_millis(10);
-const DOM_CONTENT_LOAD_GRACE: Duration = Duration::from_secs(5);
+const DCL_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 macro_rules! with_scoped_focus {
     ($self:expr, $sid:expr, $body:block) => {{
@@ -255,6 +256,7 @@ struct SessionState {
     attached_sessions: HashMap<String, String>,
     session_to_target: HashMap<String, String>,
     console_logs: HashMap<String, VecDeque<ConsoleEntry>>,
+    console_replay_capture: Option<(String, Vec<ConsoleEntry>)>,
     pending_dialogs: HashMap<String, DialogInfo>,
     network_logs: HashMap<String, VecDeque<NetworkRequestEntry>>,
     network_enabled: HashSet<String>,
@@ -307,6 +309,13 @@ impl CdpBrowserSession {
     pub fn set_blocked_data_dir(&mut self, dir: PathBuf) { self.st.blocked_data_dir = Some(dir); }
     pub fn set_isolate_user_tabs(&mut self, isolate: bool) { self.st.isolate_user_tabs = isolate; }
     pub fn mark_action_completed(&mut self) { self.st.last_action_at = Some(Instant::now()); }
+    pub fn last_action_at(&self) -> Option<Instant> { self.st.last_action_at }
+    pub fn set_last_action_at(&mut self, ts: Option<Instant>) {
+        self.st.last_action_at = match (self.st.last_action_at, ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
     pub fn ws_url(&self) -> &str { &self.ws_url }
     pub fn active_target_id(&self) -> Option<&str> { self.st.active_target_id.as_deref() }
     pub fn owned_tab_ids(&self) -> &HashSet<String> { &self.st.owned_tab_ids }
@@ -385,19 +394,25 @@ impl CdpBrowserSession {
             .ok_or_else(|| CdpSessionError::TabNotFound(format!("target_id={target_id}")))
     }
 
+    /// Closes all session-owned tabs and returns any target IDs that could not be closed.
     pub async fn close_owned_tabs(&mut self) -> Vec<String> {
         let mut owned: Vec<String> = self.st.owned_tab_ids.iter().cloned().collect();
         owned.sort();
-        let mut closed = Vec::new();
+        let mut remaining = Vec::new();
         for tid in owned {
-            let ok = self.send_command("Target.closeTarget", json!({ "targetId": tid }), None, Duration::from_secs(3)).await.is_ok();
+            let res = self.send_command("Target.closeTarget", json!({ "targetId": tid }), None, Duration::from_secs(3)).await;
+            let gone = match &res {
+                Ok(v) => v.get("success").and_then(Value::as_bool) != Some(false),
+                Err(CdpSessionError::Protocol { message, .. }) => is_target_gone_error(message),
+                Err(_) => false,
+            };
             self.cleanup_target_state(&tid);
             if self.st.active_target_id.as_deref() == Some(tid.as_str()) {
                 self.st.active_target_id = None;
             }
-            if ok { closed.push(tid); }
+            if !gone { remaining.push(tid); }
         }
-        closed
+        remaining
     }
 
     pub async fn list_tabs(&mut self) -> Result<Vec<TabInfo>, CdpSessionError> {
@@ -506,7 +521,7 @@ impl CdpBrowserSession {
         let loader_id = nav.get("loaderId").and_then(Value::as_str).filter(|s| !s.is_empty());
         let frame_id = nav.get("frameId").and_then(Value::as_str).filter(|s| !s.is_empty());
         let outcome = if loader_id.is_some() {
-            self.wait_for_navigation_settle(&sid, frame_id, false, deadline).await?
+            self.wait_for_navigation_settle(&sid, frame_id, loader_id, false, deadline).await?
         } else if self.has_pending_dialog_for_session(&sid) {
             NavSettleOutcome::PendingDialog
         } else {
@@ -546,7 +561,7 @@ impl CdpBrowserSession {
         let outcome = if is_hash_only {
             if self.has_pending_dialog_for_session(&sid) { NavSettleOutcome::PendingDialog } else { NavSettleOutcome::Settled }
         } else {
-            self.wait_for_navigation_settle(&sid, main_frame_id.as_deref(), true, deadline).await?
+            self.wait_for_navigation_settle(&sid, main_frame_id.as_deref(), None, true, deadline).await?
         };
         self.finish_navigation(target_id, &sid, outcome, (!prev_url.is_empty()).then_some(prev_url.as_str()), deadline).await
     }
@@ -720,6 +735,7 @@ impl CdpBrowserSession {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(capped_ms);
         let (target_id, sid) = self.ensure_active_session().await?;
+        self.drain_events(STALE_EVENT_DRAIN, STALE_EVENT_DRAIN).await;
         let body = format!(
             "const sel = {}, txt = {};\
              if (sel !== null && !querySelectorDeep(sel)) return false;\
@@ -728,6 +744,13 @@ impl CdpBrowserSession {
             serde_json::to_string(&sel_clean)?, serde_json::to_string(&txt_clean)?,
         );
         loop {
+            if let Some(dialog) = self.st.pending_dialogs.get(&target_id).cloned() {
+                return Ok(json!({
+                    "matched": false, "target_id": target_id, "selector": sel_clean, "text": txt_clean,
+                    "elapsed_ms": started.elapsed().as_millis() as u64, "pending_dialog": dialog,
+                    "message": "waiting blocked by an open JavaScript dialog; call browser_handle_dialog first",
+                }));
+            }
             let check_timeout = deadline.saturating_duration_since(Instant::now()).min(WAIT_CHECK_MAX_TIMEOUT).max(Duration::from_millis(1));
             match self.eval_dom_js(&sid, &body, check_timeout).await {
                 Ok(Value::Bool(true)) => {
@@ -738,7 +761,18 @@ impl CdpBrowserSession {
                 Err(CdpSessionError::Protocol { method, message }) if is_target_gone_error(&message) => {
                     return Err(CdpSessionError::Protocol { method, message });
                 }
-                Err(_) => {}
+                Err(CdpSessionError::JsException(msg)) if is_selector_syntax_error(&msg) => {
+                    return Err(CdpSessionError::InvalidArgument(format!("invalid CSS selector: {msg}")));
+                }
+                Err(_) => {
+                    if let Some(dialog) = self.st.pending_dialogs.get(&target_id).cloned() {
+                        return Ok(json!({
+                            "matched": false, "target_id": target_id, "selector": sel_clean, "text": txt_clean,
+                            "elapsed_ms": started.elapsed().as_millis() as u64, "pending_dialog": dialog,
+                            "message": "waiting blocked by an open JavaScript dialog; call browser_handle_dialog first",
+                        }));
+                    }
+                }
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -751,26 +785,25 @@ impl CdpBrowserSession {
     pub async fn console_messages(&mut self, clear: bool) -> Result<Vec<ConsoleEntry>, CdpSessionError> {
         let (target_id, sid) = self.ensure_active_session().await?;
         let mut existing = self.st.console_logs.remove(&target_id).unwrap_or_default();
+        self.st.console_replay_capture = Some((target_id.clone(), Vec::new()));
         let collected = self.send_command("Runtime.enable", json!({}), Some(&sid), ATTACH_TIMEOUT).await;
-        if collected.is_ok() && clear {
-            let _ = self.send_command("Runtime.discardConsoleEntries", json!({}), Some(&sid), ATTACH_TIMEOUT).await;
-        }
+        let discard_res = if collected.is_ok() && clear {
+            Some(self.send_command("Runtime.discardConsoleEntries", json!({}), Some(&sid), ATTACH_TIMEOUT).await)
+        } else {
+            None
+        };
         let _ = self.send_command("Runtime.disable", json!({}), Some(&sid), ATTACH_TIMEOUT).await;
-        let replayed = self.st.console_logs.remove(&target_id).unwrap_or_default();
+        let replayed = self.st.console_replay_capture.take().map(|(_, v)| v).unwrap_or_default();
 
-        let mut available: HashMap<ConsoleEntry, usize> = HashMap::new();
-        for entry in &existing {
-            *available.entry(entry.clone()).or_insert(0) += 1;
-        }
-        for entry in replayed {
-            if let Some(cnt) = available.get_mut(&entry).filter(|c| **c > 0) {
-                *cnt -= 1;
-            } else {
-                push_ring(&mut existing, MAX_CONSOLE_ENTRIES, entry);
-            }
-        }
+        merge_console_replay(&mut existing, replayed, MAX_CONSOLE_ENTRIES);
 
         if let Err(err) = collected {
+            if !existing.is_empty() {
+                self.st.console_logs.insert(target_id, existing);
+            }
+            return Err(err);
+        }
+        if let Some(Err(err)) = discard_res {
             if !existing.is_empty() {
                 self.st.console_logs.insert(target_id, existing);
             }
@@ -859,12 +892,20 @@ impl CdpBrowserSession {
             if (!el) return {{ found: false }};
             if (el.tagName.toLowerCase() !== 'select') return {{ found: true, isSelect: false, tag: el.tagName.toLowerCase() }};
             scrollCenter(el);
-            const opts = Array.from(el.options || []), matched = [];
+            const opts = Array.from(el.options || []), matched = [], missing = [];
             for (const w of {vals}) {{
                 const i = findOpt(opts, w);
-                if (i >= 0 && !matched.includes(i)) {{ matched.push(i); if (!el.multiple) break; }}
+                if (i >= 0) {{
+                    if (!matched.includes(i)) matched.push(i);
+                    if (!el.multiple) break;
+                }} else {{
+                    missing.push(w);
+                }}
             }}
-            if (!matched.length) return {{ found: true, isSelect: true, matchedValues: [], available: opts.slice(0, 30).map((o) => ({{ value: o.value, label: normText(o.text) }})) }};
+            if (el.multiple && missing.length > 0) {{
+                return {{ found: true, isSelect: true, missing, matchedValues: [], available: opts.slice(0, 30).map((o) => ({{ value: o.value, label: normText(o.text) }})) }};
+            }}
+            if (!matched.length) return {{ found: true, isSelect: true, missing, matchedValues: [], available: opts.slice(0, 30).map((o) => ({{ value: o.value, label: normText(o.text) }})) }};
             opts.forEach((o, i) => {{ o.selected = matched.includes(i); }});
             fireEv(el);
             return {{ found: true, isSelect: true, matchedValues: matched.map((i) => opts[i].value), matchedLabels: matched.map((i) => normText(opts[i].text)) }};"#,
@@ -878,9 +919,15 @@ impl CdpBrowserSession {
             }
             let matched = val.get("matchedValues").and_then(Value::as_array).cloned().unwrap_or_default();
             if matched.is_empty() {
+                let missing = val.get("missing").and_then(Value::as_array).cloned().unwrap_or_default();
+                let avail = val.get("available").cloned().unwrap_or_else(|| json!([]));
+                if !missing.is_empty() {
+                    return Err(CdpSessionError::InvalidArgument(format!(
+                        "requested <option> values not found in '{sel}': missing={missing:?}; available={avail}"
+                    )));
+                }
                 return Err(CdpSessionError::InvalidArgument(format!(
-                    "no matching <option> found in '{sel}' for {values:?}; available={}",
-                    val.get("available").cloned().unwrap_or_else(|| json!([]))
+                    "no matching <option> found in '{sel}' for {values:?}; available={avail}"
                 )));
             }
             Ok(json!({ "selected": true, "target_id": target_id, "selector": sel, "values": matched, "labels": val.get("matchedLabels").cloned().unwrap_or_else(|| json!([])) }))
@@ -962,6 +1009,14 @@ impl CdpBrowserSession {
         let fill_body = |batch: &[Value]| -> Result<String, CdpSessionError> {
             Ok(format!(
                 r#"const parseBool = (v) => {{ const l = String(v || '').trim().toLowerCase(); return ['true','1','yes','on','checked'].includes(l) ? true : ['false','0','no','off','unchecked',''].includes(l) ? false : null; }};
+                const getFieldLabel = (node) => {{
+                    const aria = normText(node.getAttribute('aria-label')); if (aria) return aria;
+                    const rn = node.getRootNode ? node.getRootNode() : document;
+                    if (node.id) {{ try {{ const s = `label[for="${{CSS.escape(node.id)}}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) {{ const t = normText(l.innerText || l.textContent); if (t) return t; }} }} catch (_) {{}} }}
+                    const pl = node.closest ? node.closest('label') : null; if (pl) {{ const t = normText(pl.innerText || pl.textContent); if (t) return t; }}
+                    return '';
+                }};
+                const matchesLabel = (node, want) => {{ const l = getFieldLabel(node), w = normText(want); return Boolean(l && w && l.toLowerCase() === w.toLowerCase()); }};
                 const results = [];
                 for (const spec of {specs}) {{
                     const el = querySelectorDeep(spec.selector);
@@ -971,24 +1026,54 @@ impl CdpBrowserSession {
                     try {{
                         scrollCenter(el); if (typeof el.focus === 'function') el.focus();
                         if (kind === 'radio' || it === 'radio') {{
-                            const desired = (spec.value === el.value || spec.value === '') ? true : (parseBool(spec.value) === true);
-                            setChecked(el, desired); fireEv(el);
-                            const checked = Boolean(el.checked);
+                            let target = el;
+                            let matched = (spec.value === el.value || spec.value === '' || matchesLabel(el, spec.value) || parseBool(spec.value) === true);
+                            if (!matched && el.name) {{
+                                const scope = el.form || (el.getRootNode ? el.getRootNode() : document);
+                                const group = Array.from(scope.querySelectorAll('input[type="radio"]')).filter((r) => r.name === el.name);
+                                const found = group.find((r) => r.value === spec.value) || group.find((r) => matchesLabel(r, spec.value));
+                                if (found) {{ target = found; matched = true; }}
+                            }}
+                            if (!matched) {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, checked: Boolean(el.checked), error: `radio option '${{spec.value}}' did not match element or group` }});
+                                continue;
+                            }}
+                            scrollCenter(target);
+                            if (!target.checked) target.click();
+                            const checked = Boolean(target.checked);
                             results.push(checked
-                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, checked: true }}
+                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, checked: true, value: target.value }}
                                 : {{ index: spec.index, selector: spec.selector, kind, ok: false, checked: false, error: 'radio input is not checked' }});
                         }} else if (kind === 'checkbox') {{
-                            const p = parseBool(spec.value); setChecked(el, p !== null ? p : el.value === spec.value); fireEv(el);
-                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true, checked: Boolean(el.checked) }});
+                            const p = parseBool(spec.value);
+                            const desired = p !== null ? p : ((spec.value === el.value || matchesLabel(el, spec.value)) ? true : null);
+                            if (desired === null) {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, checked: Boolean(el.checked), error: `unrecognized checkbox value '${{spec.value}}'` }});
+                                continue;
+                            }}
+                            if (Boolean(el.checked) !== desired) el.click();
+                            const actualChecked = Boolean(el.checked);
+                            results.push(actualChecked === desired
+                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, checked: actualChecked }}
+                                : {{ index: spec.index, selector: spec.selector, kind, ok: false, checked: actualChecked, error: `checkbox state mismatch: expected ${{desired}}, got ${{actualChecked}}` }});
                         }} else if (kind === 'select') {{
                             if (tag !== 'select') {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `expected <select>, got <${{tag}}>` }}); continue; }}
                             const opts = Array.from(el.options || []), i = findOpt(opts, spec.value);
                             if (i < 0) {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `option '${{spec.value}}' not found` }}); continue; }}
                             opts.forEach((o, k) => {{ o.selected = (k === i); }}); fireEv(el);
-                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true, value: opts[i].value }});
+                            results.push(opts[i].selected
+                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, value: opts[i].value }}
+                                : {{ index: spec.index, selector: spec.selector, kind, ok: false, error: `select option '${{spec.value}}' did not remain selected` }});
                         }} else {{
                             setVal(el, spec.value); fireEv(el);
-                            results.push({{ index: spec.index, selector: spec.selector, kind, ok: true }});
+                            const actual = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+                                ? String(el.value ?? '')
+                                : (el.isContentEditable ? String(el.textContent ?? '') : spec.value);
+                            if (actual !== spec.value) {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, expected: spec.value, actual, error: `field value mismatch: expected ${{JSON.stringify(spec.value)}}, got ${{JSON.stringify(actual)}}` }});
+                            }} else {{
+                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: true }});
+                            }}
                         }}
                     }} catch (err) {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: String(err) }}); }}
                 }}
@@ -1109,6 +1194,7 @@ impl CdpBrowserSession {
         self.st.session_to_target.insert(sid.clone(), target_id.to_owned());
         // Never enable Emulation.setFocusEmulationEnabled or Runtime.enable here.
         self.send_command("Page.enable", json!({}), Some(&sid), ATTACH_TIMEOUT).await?;
+        let _ = self.send_command("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), Some(&sid), ATTACH_TIMEOUT).await;
         Ok(sid)
     }
 
@@ -1231,50 +1317,64 @@ impl CdpBrowserSession {
         &mut self,
         sid: &str,
         expected_frame: Option<&str>,
+        expected_loader: Option<&str>,
         accept_within_document: bool,
         deadline: tokio::time::Instant,
     ) -> Result<NavSettleOutcome, CdpSessionError> {
         if self.has_pending_dialog_for_session(sid) {
             return Ok(NavSettleOutcome::PendingDialog);
         }
-        let mut wait_until = deadline;
-        while tokio::time::Instant::now() < wait_until {
+        let mut saw_expected_loader = expected_loader.is_none();
+        let mut seen_dcl = false;
+        while tokio::time::Instant::now() < deadline {
             if let Some(ev) = self.st.buffered_events.pop_front() {
-                if is_dialog_opening_for_session(&ev, sid) {
-                    self.record_event(&ev);
-                    return Ok(NavSettleOutcome::PendingDialog);
-                }
-                if is_load_event_matching(&ev, sid, expected_frame, accept_within_document) {
-                    return Ok(NavSettleOutcome::Settled);
-                }
-                if is_dom_content_loaded_for_session(&ev, sid) {
-                    wait_until = wait_until.min(tokio::time::Instant::now() + DOM_CONTENT_LOAD_GRACE);
+                if let Some(outcome) = classify_nav_event(
+                    &ev, sid, expected_frame, expected_loader, accept_within_document,
+                    &mut saw_expected_loader, &mut seen_dcl,
+                ) {
+                    if matches!(outcome, NavSettleOutcome::PendingDialog) {
+                        self.record_event(&ev);
+                    }
+                    return Ok(outcome);
                 }
                 self.record_event(&ev);
                 continue;
             }
-            let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() { break; }
-            match tokio::time::timeout(rem, self.ws.next()).await {
+            let step = if seen_dcl { rem.min(DCL_READY_POLL_INTERVAL) } else { rem };
+            match tokio::time::timeout(step, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
-                    if is_dialog_opening_for_session(&v, sid) {
-                        self.record_event(&v);
-                        return Ok(NavSettleOutcome::PendingDialog);
-                    }
-                    if is_load_event_matching(&v, sid, expected_frame, accept_within_document) {
-                        return Ok(NavSettleOutcome::Settled);
-                    }
-                    if is_dom_content_loaded_for_session(&v, sid) {
-                        wait_until = wait_until.min(tokio::time::Instant::now() + DOM_CONTENT_LOAD_GRACE);
+                    if let Some(outcome) = classify_nav_event(
+                        &v, sid, expected_frame, expected_loader, accept_within_document,
+                        &mut saw_expected_loader, &mut seen_dcl,
+                    ) {
+                        if matches!(outcome, NavSettleOutcome::PendingDialog) {
+                            self.record_event(&v);
+                        }
+                        return Ok(outcome);
                     }
                     self.record_event(&v);
                 },
                 Ok(Some(Ok(Message::Ping(p)))) => {
-                    let _ = tokio::time::timeout_at(wait_until, self.ws.send(Message::Pong(p))).await;
+                    let _ = tokio::time::timeout_at(deadline, self.ws.send(Message::Pong(p))).await;
                 }
                 Ok(Some(Err(e))) => return Err(CdpSessionError::WebSocket(e.to_string())),
                 Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Err(CdpSessionError::WebSocket("CDP WebSocket closed during navigation".into())),
                 Ok(Some(Ok(_))) => {}
+                Err(_) if seen_dcl => {
+                    let poll_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if poll_rem.is_zero() { break; }
+                    match self.eval_js(sid, "document.readyState", poll_rem.min(Duration::from_secs(1))).await {
+                        Ok(Value::String(state)) if state == "complete" => return Ok(NavSettleOutcome::Settled),
+                        Ok(_) => {}
+                        Err(err @ (CdpSessionError::WebSocket(_) | CdpSessionError::Connection(_))) => return Err(err),
+                        Err(_) => {}
+                    }
+                    if self.has_pending_dialog_for_session(sid) {
+                        return Ok(NavSettleOutcome::PendingDialog);
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -1394,16 +1494,22 @@ impl CdpBrowserSession {
             _ => {
                 let Some(tid) = msg.get("sessionId").and_then(Value::as_str).and_then(|s| self.st.session_to_target.get(s)).cloned() else { return };
                 match method {
-                    "Runtime.consoleAPICalled" => push_ring(self.st.console_logs.entry(tid).or_default(), MAX_CONSOLE_ENTRIES, ConsoleEntry {
-                        level: ptr_str(msg, "/params/type").unwrap_or("log").into(),
-                        text: format_console_args(msg.pointer("/params/args")),
-                        timestamp_ms: msg.pointer("/params/timestamp").and_then(Value::as_f64).map(|f| f as i64),
-                    }),
-                    "Runtime.exceptionThrown" => push_ring(self.st.console_logs.entry(tid).or_default(), MAX_CONSOLE_ENTRIES, ConsoleEntry {
-                        level: "exception".into(),
-                        text: msg.pointer("/params/exceptionDetails").map(format_exception_details).unwrap_or_else(|| "Uncaught exception".into()),
-                        timestamp_ms: msg.pointer("/params/timestamp").and_then(Value::as_f64).map(|f| f as i64),
-                    }),
+                    "Runtime.consoleAPICalled" => {
+                        let entry = ConsoleEntry {
+                            level: ptr_str(msg, "/params/type").unwrap_or("log").into(),
+                            text: format_console_args(msg.pointer("/params/args")),
+                            timestamp_ms: msg.pointer("/params/timestamp").and_then(Value::as_f64).map(|f| f as i64),
+                        };
+                        self.push_console_entry(tid, entry);
+                    }
+                    "Runtime.exceptionThrown" => {
+                        let entry = ConsoleEntry {
+                            level: "exception".into(),
+                            text: msg.pointer("/params/exceptionDetails").map(format_exception_details).unwrap_or_else(|| "Uncaught exception".into()),
+                            timestamp_ms: msg.pointer("/params/timestamp").and_then(Value::as_f64).map(|f| f as i64),
+                        };
+                        self.push_console_entry(tid, entry);
+                    }
                     "Page.javascriptDialogOpening" => { self.st.pending_dialogs.insert(tid, parse_dialog_opening_event(msg)); }
                     "Page.javascriptDialogClosed" => { self.st.pending_dialogs.remove(&tid); }
                     "Network.requestWillBeSent" => if let Some(e) = parse_network_request_event(msg) {
@@ -1415,6 +1521,19 @@ impl CdpBrowserSession {
                 }
             }
         }
+    }
+
+    fn push_console_entry(&mut self, tid: String, entry: ConsoleEntry) {
+        if let Some((ref cap_tid, ref mut cap_vec)) = self.st.console_replay_capture {
+            if cap_tid == &tid {
+                if cap_vec.len() >= MAX_REPLAY_CAPTURE {
+                    cap_vec.remove(0);
+                }
+                cap_vec.push(entry);
+                return;
+            }
+        }
+        push_ring(self.st.console_logs.entry(tid).or_default(), MAX_CONSOLE_ENTRIES, entry);
     }
 
     fn cleanup_target_state(&mut self, target_id: &str) {
@@ -1461,7 +1580,13 @@ pub(crate) fn effective_pacing_mode(
                 .map(|(_, mode)| *mode)
                 .max()
         });
-    config.effective_mode_for_url(page_url, domain_ov.or(global_override))
+    let session_ov = match (domain_ov, global_override) {
+        (Some(d), Some(g)) => Some(d.max(g)),
+        (Some(d), None) => Some(d),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    };
+    config.effective_mode_for_url(page_url, session_ov)
 }
 
 pub(crate) fn inter_action_delay(mode: PacingMode) -> Duration { pacing_delay(mode, 400..=900, 2000..=3200) }
@@ -1514,43 +1639,177 @@ fn is_target_gone_error(s: &str) -> bool {
         || s.contains("Target with given id not found")
 }
 
+fn is_selector_syntax_error(msg: &str) -> bool {
+    msg.contains("SyntaxError") || msg.contains("not a valid selector")
+}
+
+fn merge_console_replay(existing: &mut VecDeque<ConsoleEntry>, replayed: Vec<ConsoleEntry>, max: usize) {
+    if replayed.is_empty() {
+        return;
+    }
+    if existing.is_empty() {
+        let start = replayed.len().saturating_sub(max);
+        existing.extend(replayed.into_iter().skip(start));
+        return;
+    }
+    let ex: Vec<&ConsoleEntry> = existing.iter().collect();
+    let ex_len = ex.len();
+
+    // 1. If the entire existing buffer occurs contiguously inside replayed, only entries after it are new.
+    if replayed.len() >= ex_len {
+        let last_ex = ex[ex_len - 1];
+        for i in (0..=replayed.len() - ex_len).rev() {
+            if &replayed[i + ex_len - 1] == last_ex
+                && &replayed[i] == ex[0]
+                && (0..ex_len).all(|k| &replayed[i + k] == ex[k])
+            {
+                for entry in replayed.into_iter().skip(i + ex_len) {
+                    push_ring(existing, max, entry);
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. If a suffix of existing matches a prefix of replayed (e.g. browser rotated older entries), append the tail.
+    let max_overlap = ex_len.min(replayed.len());
+    for k in (1..=max_overlap).rev() {
+        if (0..k).all(|j| ex[ex_len - k + j] == &replayed[j]) {
+            for entry in replayed.into_iter().skip(k) {
+                push_ring(existing, max, entry);
+            }
+            return;
+        }
+    }
+
+    // 3. If the tail of replayed is already inside existing (no entries newer than existing), do nothing.
+    if let Some(last_rep) = replayed.last() {
+        for pos in (0..ex_len).rev() {
+            if ex[pos] == last_rep {
+                let check = (pos + 1).min(replayed.len());
+                if (0..check).all(|j| ex[pos + 1 - check + j] == &replayed[replayed.len() - check + j]) {
+                    return;
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: deduplicate full replay against existing before inserting, dropping older evicted entries when full.
+    let min_existing_ts = if ex_len >= max {
+        existing.iter().filter_map(|e| e.timestamp_ms).min()
+    } else {
+        None
+    };
+    let mut available: HashMap<ConsoleEntry, usize> = HashMap::new();
+    for entry in existing.iter() {
+        *available.entry(entry.clone()).or_insert(0) += 1;
+    }
+    let mut new_entries = Vec::new();
+    for entry in replayed {
+        if let Some(cnt) = available.get_mut(&entry).filter(|c| **c > 0) {
+            *cnt -= 1;
+        } else if min_existing_ts.is_some_and(|min_ts| entry.timestamp_ms.is_some_and(|ts| ts < min_ts)) {
+            continue;
+        } else {
+            new_entries.push(entry);
+        }
+    }
+    for entry in new_entries {
+        push_ring(existing, max, entry);
+    }
+}
+
 fn is_load_event(ev: &Value) -> bool {
     matches!(
         ev.get("method").and_then(Value::as_str),
-        Some("Page.loadEventFired" | "Page.domContentEventFired" | "Page.frameStoppedLoading" | "Page.navigatedWithinDocument")
+        Some(
+            "Page.loadEventFired"
+                | "Page.domContentEventFired"
+                | "Page.frameStoppedLoading"
+                | "Page.navigatedWithinDocument"
+                | "Page.frameNavigated"
+                | "Page.lifecycleEvent"
+        )
     )
 }
 
-fn is_dialog_opening_for_session(ev: &Value, sid: &str) -> bool {
-    ev.get("sessionId").and_then(Value::as_str) == Some(sid)
-        && ev.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening")
-}
-
-fn is_dom_content_loaded_for_session(ev: &Value, sid: &str) -> bool {
-    ev.get("sessionId").and_then(Value::as_str) == Some(sid)
-        && ev.get("method").and_then(Value::as_str) == Some("Page.domContentEventFired")
-}
-
-fn is_load_event_matching(
+fn classify_nav_event(
     ev: &Value,
     sid: &str,
     expected_frame: Option<&str>,
+    expected_loader: Option<&str>,
     accept_within_document: bool,
-) -> bool {
+    saw_expected_loader: &mut bool,
+    seen_dcl: &mut bool,
+) -> Option<NavSettleOutcome> {
     if ev.get("sessionId").and_then(Value::as_str) != Some(sid) {
-        return false;
+        return None;
     }
-    match ev.get("method").and_then(Value::as_str) {
-        Some("Page.loadEventFired") => true,
-        Some("Page.frameStoppedLoading") => match expected_frame {
-            Some(fid) => ptr_str(ev, "/params/frameId") == Some(fid),
-            None => false,
-        },
-        Some("Page.navigatedWithinDocument") if accept_within_document => match expected_frame {
-            Some(fid) => ptr_str(ev, "/params/frameId").is_none_or(|f| f == fid),
-            None => true,
-        },
-        _ => false,
+    match ev.get("method").and_then(Value::as_str)? {
+        "Page.javascriptDialogOpening" => Some(NavSettleOutcome::PendingDialog),
+        "Page.frameNavigated" => {
+            let frame_matches = match expected_frame {
+                Some(fid) => ptr_str(ev, "/params/frame/id") == Some(fid),
+                None => ptr_str(ev, "/params/frame/parentId").is_none(),
+            };
+            if frame_matches {
+                if let Some(exp_l) = expected_loader {
+                    if ptr_str(ev, "/params/frame/loaderId") == Some(exp_l) {
+                        *saw_expected_loader = true;
+                    }
+                }
+            }
+            None
+        }
+        "Page.lifecycleEvent" => {
+            let frame_matches = match expected_frame {
+                Some(fid) => ptr_str(ev, "/params/frameId") == Some(fid),
+                None => true,
+            };
+            if !frame_matches {
+                return None;
+            }
+            if let Some(exp_l) = expected_loader {
+                if ptr_str(ev, "/params/loaderId") != Some(exp_l) {
+                    return None;
+                }
+            }
+            match ptr_str(ev, "/params/name") {
+                Some("commit") => {
+                    *saw_expected_loader = true;
+                    None
+                }
+                Some("DOMContentLoaded") => {
+                    *saw_expected_loader = true;
+                    *seen_dcl = true;
+                    None
+                }
+                Some("load") => {
+                    *saw_expected_loader = true;
+                    Some(NavSettleOutcome::Settled)
+                }
+                _ => None,
+            }
+        }
+        "Page.domContentEventFired" => {
+            if *saw_expected_loader {
+                *seen_dcl = true;
+            }
+            None
+        }
+        "Page.loadEventFired" => (*saw_expected_loader).then_some(NavSettleOutcome::Settled),
+        "Page.frameStoppedLoading" => {
+            let frame_matches = expected_frame.is_some_and(|fid| ptr_str(ev, "/params/frameId") == Some(fid));
+            (*saw_expected_loader && frame_matches).then_some(NavSettleOutcome::Settled)
+        }
+        "Page.navigatedWithinDocument" if accept_within_document => {
+            let frame_matches = match expected_frame {
+                Some(fid) => ptr_str(ev, "/params/frameId").is_none_or(|f| f == fid),
+                None => true,
+            };
+            frame_matches.then_some(NavSettleOutcome::Settled)
+        }
+        _ => None,
     }
 }
 
@@ -1699,6 +1958,7 @@ pub(crate) fn is_forbidden_upload_path(
                 "Library/Keychains",
                 "Library/Cookies",
                 "Library/Safari",
+                "Library/Containers",
                 "Library/Application Support/com.antidebrowser.desktop",
                 "Library/Application Support/Google/Chrome",
                 "Library/Application Support/Google/Chrome Beta",
@@ -1708,6 +1968,11 @@ pub(crate) fn is_forbidden_upload_path(
                 "Library/Application Support/Microsoft Edge",
                 "Library/Application Support/Vivaldi",
                 "Library/Application Support/Arc",
+                "Library/Application Support/Dia",
+                "Library/Application Support/Zen",
+                "Library/Application Support/zen",
+                "Library/Application Support/Tor Browser",
+                "Library/Application Support/TorBrowser-Data",
                 "Library/Application Support/Opera",
                 "Library/Application Support/Firefox",
                 "Library/Application Support/Mozilla",
@@ -1854,14 +2119,14 @@ fn resolve_key_descriptor(key: &str) -> KeyDescriptor {
 
 const QUERY_SELECTOR_DEEP_JS: &str = r#"const querySelectorDeep = (sel, root = document) => {
     if (!root || !sel) return null;
-    try { const d = root.querySelector(sel); if (d) return d; } catch (_) { return null; }
+    try { const d = root.querySelector(sel); if (d) return d; } catch (e) { if (e && e.name === 'SyntaxError') throw e; return null; }
     for (const node of root.querySelectorAll('*')) if (node.shadowRoot) { const f = querySelectorDeep(sel, node.shadowRoot); if (f) return f; }
     return null;
 };"#;
 
 const QUERY_SELECTOR_ALL_DEEP_JS: &str = r#"const querySelectorAllDeep = (sel, root = document, out = []) => {
     if (!root || !sel) return out;
-    try { for (const d of root.querySelectorAll(sel)) out.push(d); } catch (_) { return out; }
+    try { for (const d of root.querySelectorAll(sel)) out.push(d); } catch (e) { if (e && e.name === 'SyntaxError') throw e; return out; }
     for (const node of root.querySelectorAll('*')) if (node.shadowRoot) querySelectorAllDeep(sel, node.shadowRoot, out);
     return out;
 };"#;
@@ -1908,7 +2173,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
         const t = (el.getAttribute('type') || '').toLowerCase();
         if (t === 'password' || el.getAttribute('data-adb-secret-filled') === '1') return true;
         const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
-        return ac.includes('current-password') || ac.includes('new-password');
+        return ac.includes('current-password') || ac.includes('new-password') || ac.includes('cc-number') || ac.includes('cc-csc') || ac.includes('one-time-code');
     };
     const getLabel = (el) => {
         const aria = clean(el.getAttribute('aria-label')); if (aria) return aria;
@@ -2534,5 +2799,163 @@ mod tests {
         let radio_branch_pos = eval_expr.find("kind === 'radio'").expect("dedicated radio branch");
         assert!(val_cmp_pos > radio_branch_pos, "radio branch must compare spec.value === el.value before parseBool");
         session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn navigate_correlates_loader_id_and_polls_ready_state_after_dcl() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        // 1. Stale events from L_OLD (frameNavigated, lifecycleEvent, frameStoppedLoading, loadEventFired) must be ignored until L_NEW commits.
+        let cdp_stale = FakeCdp::start(FakeCdpOptions {
+            stale_old_loader_events_during_nav: true,
+            navigation_delay_ms: 250,
+            ..Default::default()
+        }).await;
+        let mut s_stale = CdpBrowserSession::connect(&cdp_stale.ws_url, None).await.unwrap();
+        s_stale.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        let res = s_stale.navigate("https://fake.test/new-loader", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(res.title, "New", "must ignore stale L_OLD load/stop events and wait for L_NEW");
+        assert!(!res.timed_out);
+        s_stale.disconnect().await;
+
+        // 2. After DOMContentLoaded, if loadEventFired never fires, polling readyState === complete settles cleanly.
+        let cdp_dcl = FakeCdp::start(FakeCdpOptions {
+            dcl_then_complete_without_load_event: true,
+            navigation_delay_ms: 120,
+            ..Default::default()
+        }).await;
+        let mut s_dcl = CdpBrowserSession::connect(&cdp_dcl.ws_url, None).await.unwrap();
+        s_dcl.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        let t0 = Instant::now();
+        let res_dcl = s_dcl.navigate("https://fake.test/dcl-ready", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(res_dcl.title, "DCL Complete");
+        assert!(!res_dcl.timed_out);
+        assert!(t0.elapsed() < Duration::from_secs(2), "must settle via readyState === complete without waiting full 5s");
+        s_dcl.disconnect().await;
+
+        // 3. DCL must NOT truncate user's navigation deadline down to DCL + 5s.
+        let src = include_str!("cdp_session.rs");
+        assert!(!src.contains(concat!("DOM_CONTENT_", "LOAD_GRACE")), "DCL must not truncate user's navigation deadline");
+    }
+
+    #[tokio::test]
+    async fn wait_for_rejects_invalid_css_selector_and_returns_immediately_on_pending_dialog() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        assert!(QUERY_SELECTOR_DEEP_JS.contains("SyntaxError"), "querySelectorDeep must rethrow SyntaxError");
+
+        // 1. Invalid CSS selector fails immediately as InvalidArgument.
+        let cdp_syn = FakeCdp::start(FakeCdpOptions { invalid_selector_syntax_error: true, ..Default::default() }).await;
+        let mut s_syn = CdpBrowserSession::connect(&cdp_syn.ws_url, None).await.unwrap();
+        let t0 = Instant::now();
+        let err = s_syn.wait_for(Some("[unclosed"), None, 30_000).await.unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(2), "invalid CSS selector must fail immediately, took {:?}", t0.elapsed());
+        assert!(matches!(err, CdpSessionError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+        s_syn.disconnect().await;
+
+        // 2. Open JS dialog returns immediately with pending_dialog info instead of waiting 120s.
+        let cdp_dlg = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut s_dlg = CdpBrowserSession::connect(&cdp_dlg.ws_url, None).await.unwrap();
+        let _ = s_dlg.evaluate("1").await.unwrap();
+        cdp_dlg.set_dialog_open(true);
+        cdp_dlg.emit_event(json!({
+            "method": "Page.javascriptDialogOpening", "sessionId": "S1",
+            "params": { "url": "https://fake.test/", "message": "Blocking alert!", "type": "alert", "defaultPrompt": "", "hasBrowserHandler": true }
+        }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let t1 = Instant::now();
+        let res = s_dlg.wait_for(Some("#never"), None, 120_000).await.unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(2), "wait_for with open dialog must return immediately, took {:?}", t1.elapsed());
+        assert_eq!(res["matched"], false);
+        assert_eq!(res["pending_dialog"]["message"], "Blocking alert!");
+        s_dlg.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn fill_form_select_option_console_messages_and_security_guards_round3() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        // 1. fill_form: text/number mismatch must fail; radio/checkbox use .click() and radio group search.
+        let cdp_f = FakeCdp::start(FakeCdpOptions { text_fill_mismatch: true, ..Default::default() }).await;
+        let mut s_f = CdpBrowserSession::connect(&cdp_f.ws_url, None).await.unwrap();
+        s_f.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        let fill_res = s_f.fill_form(&[FormFieldInput {
+            ref_id: None, selector: Some("#amount".into()), value: "12,5".into(), kind: Some("text".into()),
+        }]).await.unwrap();
+        assert_eq!(fill_res["all_succeeded"], false, "rejected numeric value must mark field failed");
+        let fill_js = cdp_f.commands().into_iter()
+            .find_map(|c| (c["method"] == "Runtime.evaluate").then(|| c["params"]["expression"].as_str().map(str::to_owned)).flatten())
+            .unwrap();
+        assert!(fill_js.contains("input[type=\"radio\"]"), "fill_form must search radio group by name");
+        assert!(fill_js.contains(".click()"), "fill_form must use .click() for React controlled radio/checkbox");
+        s_f.disconnect().await;
+
+        // 2. select_option multiple: missing value must fail without mutating DOM.
+        let cdp_sel = FakeCdp::start(FakeCdpOptions { select_multiple_missing_option: true, ..Default::default() }).await;
+        let mut s_sel = CdpBrowserSession::connect(&cdp_sel.ws_url, None).await.unwrap();
+        s_sel.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        let sel_err = s_sel.select_option(None, Some("#multi"), &["B".into(), "C".into()]).await.unwrap_err();
+        assert!(matches!(sel_err, CdpSessionError::InvalidArgument(ref m) if m.contains("C")), "must report missing option C, got {sel_err:?}");
+        s_sel.disconnect().await;
+
+        // 3. console_messages(clear=true) checks Runtime.discardConsoleEntries error and preserves buffer.
+        let cdp_ce = FakeCdp::start(FakeCdpOptions { fail_console_discard: true, ..Default::default() }).await;
+        let mut s_ce = CdpBrowserSession::connect(&cdp_ce.ws_url, None).await.unwrap();
+        let initial = s_ce.console_messages(false).await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert!(s_ce.console_messages(true).await.is_err(), "clear=true must fail if Runtime.discardConsoleEntries errors");
+        assert_eq!(s_ce.st.console_logs.get("T1").map(VecDeque::len), Some(1), "local console buffer must be preserved on discard error");
+        s_ce.disconnect().await;
+
+        // 4. console_messages(clear=false) with >500 replayed messages preserves exact newest 500 without corruption.
+        let cdp_big = FakeCdp::start(FakeCdpOptions { console_replay_count: 600, ..Default::default() }).await;
+        let mut s_big = CdpBrowserSession::connect(&cdp_big.ws_url, None).await.unwrap();
+        let first = s_big.console_messages(false).await.unwrap();
+        assert_eq!(first.len(), 500);
+        assert_eq!((first.first().unwrap().text.as_str(), first.last().unwrap().text.as_str()), ("msg-100", "msg-599"));
+        // Second call replays all 600 again (same history) -> must stay msg-100..msg-599!
+        let second = s_big.console_messages(false).await.unwrap();
+        assert_eq!(second, first, "repeated >500 replay must not corrupt or displace newest entries");
+        // Third call replays 605 (5 new messages) -> must become msg-105..msg-604!
+        cdp_big.set_console_replay_count(605);
+        let third = s_big.console_messages(false).await.unwrap();
+        assert_eq!(third.len(), 500);
+        assert_eq!((third.first().unwrap().text.as_str(), third.last().unwrap().text.as_str()), ("msg-105", "msg-604"));
+        s_big.disconnect().await;
+
+        // 5. SNAPSHOT_JS masks cc-number, cc-csc, one-time-code.
+        for ac in ["cc-number", "cc-csc", "one-time-code"] {
+            assert!(SNAPSHOT_JS.contains(ac), "SNAPSHOT_JS must mask autocomplete={ac}");
+        }
+
+        // 6. validate_upload_paths blocks Dia, Zen, Tor Browser, Library/Containers.
+        let root = std::env::temp_dir().join(format!("adb-upload-r3-{}", uuid::Uuid::new_v4()));
+        let fake_home = root.join("home");
+        let fake_data = root.join("app-data");
+        for f in [
+            fake_home.join("Library/Application Support/Dia/User Data/Default/Cookies"),
+            fake_home.join("Library/Application Support/Zen/Profiles/p1/cookies.sqlite"),
+            fake_home.join("Library/Application Support/Tor Browser/Browser/TorBrowser/Data/Browser/profile.default/cookies.sqlite"),
+            fake_home.join("Library/Application Support/TorBrowser-Data/Browser/profile.default/cookies.sqlite"),
+            fake_home.join("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"),
+        ] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, b"secret").unwrap();
+            assert!(
+                validate_upload_paths_with_roots(&[f.to_string_lossy().into_owned()], Some(&fake_home), std::slice::from_ref(&fake_data)).is_err(),
+                "must reject {}", f.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 7. effective_pacing_mode combines domain and global session overrides via max.
+        let cfg = PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] };
+        let mut dom_ov = HashMap::new();
+        dom_ov.insert("example.com".into(), PacingMode::Normal);
+        assert_eq!(
+            effective_pacing_mode(&cfg, Some("https://example.com/"), Some(PacingMode::Careful), &dom_ov),
+            PacingMode::Careful,
+            "global Careful override must not be weakened by domain Normal session override"
+        );
     }
 }
