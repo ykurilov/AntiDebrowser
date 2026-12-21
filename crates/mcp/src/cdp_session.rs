@@ -8,10 +8,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
+use antidebrowser_core::local_api::default_data_dir;
 use antidebrowser_core::models::{PacingConfig, PacingMode};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -251,6 +252,7 @@ struct SessionState {
     pacing_config: PacingConfig,
     session_pacing_override: Option<PacingMode>,
     last_action_at: Option<Instant>,
+    blocked_data_dir: Option<PathBuf>,
 }
 
 pub struct CdpBrowserSession {
@@ -285,6 +287,7 @@ impl CdpBrowserSession {
     pub fn pacing_config(&self) -> &PacingConfig { &self.st.pacing_config }
     pub fn set_session_pacing_override(&mut self, mode: Option<PacingMode>) { self.st.session_pacing_override = mode; }
     pub fn session_pacing_override(&self) -> Option<PacingMode> { self.st.session_pacing_override }
+    pub fn set_blocked_data_dir(&mut self, dir: PathBuf) { self.st.blocked_data_dir = Some(dir); }
     pub fn mark_action_completed(&mut self) { self.st.last_action_at = Some(Instant::now()); }
     pub fn ws_url(&self) -> &str { &self.ws_url }
     pub fn active_target_id(&self) -> Option<&str> { self.st.active_target_id.as_deref() }
@@ -292,19 +295,45 @@ impl CdpBrowserSession {
     pub fn set_active_target_id_raw(&mut self, target_id: Option<String>) { self.st.active_target_id = target_id; }
     pub fn active_pending_dialog(&self) -> Option<&DialogInfo> { self.st.pending_dialogs.get(self.st.active_target_id.as_deref()?) }
 
-    pub async fn current_active_url(&mut self) -> Option<String> {
-        let tid = self.st.active_target_id.clone()?;
+    pub async fn restore_and_verify_tab_state(
+        &mut self,
+        prev_active: Option<String>,
+        prev_owned: HashSet<String>,
+    ) -> Result<(), CdpSessionError> {
+        self.st.owned_tab_ids = prev_owned;
+        self.st.active_target_id = prev_active.clone();
+        let tabs = self.list_tabs().await?;
+        if let Some(tid) = prev_active {
+            if !tabs.iter().any(|t| t.target_id == tid) {
+                self.st.active_target_id = None;
+                return Err(CdpSessionError::TabNotFound(tid));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn url_for_target(&mut self, target_id: &str) -> Option<String> {
         if let Ok(tabs) = self.list_tabs().await {
-            if let Some(tab) = tabs.into_iter().find(|t| t.target_id == tid && !t.url.is_empty()) {
+            if let Some(tab) = tabs.into_iter().find(|t| t.target_id == target_id && !t.url.is_empty()) {
                 return Some(tab.url);
             }
         }
-        self.st.target_urls.get(&tid).filter(|u| !u.is_empty()).cloned()
+        self.st.target_urls.get(target_id).filter(|u| !u.is_empty()).cloned()
+    }
+
+    pub async fn current_active_url(&mut self) -> Option<String> {
+        let tid = self.st.active_target_id.clone()?;
+        self.url_for_target(&tid).await
     }
 
     pub async fn pace_before_action(&mut self, extra_url: Option<&str>) -> PacingMode {
         let cur = if self.st.active_target_id.is_some() { self.current_active_url().await } else { None };
         self.pace_before_urls(cur.as_deref(), extra_url).await
+    }
+
+    pub async fn pace_before_target(&mut self, target_id: &str) -> PacingMode {
+        let url = self.url_for_target(target_id).await;
+        self.pace_before_urls(url.as_deref(), None).await
     }
 
     async fn pace_before_urls(&mut self, current_url: Option<&str>, extra_url: Option<&str>) -> PacingMode {
@@ -371,7 +400,15 @@ impl CdpBrowserSession {
     }
 
     pub async fn new_tab(&mut self, url: Option<&str>) -> Result<TabInfo, CdpSessionError> {
-        let target_url = url.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("about:blank");
+        let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => validate_navigation_url(u, true)?,
+            None => "about:blank".to_owned(),
+        };
+        let is_real_url = target_url != "about:blank" && !target_url.eq_ignore_ascii_case("chrome://newtab");
+        if is_real_url {
+            let cur = self.st.active_target_id.as_deref().and_then(|t| self.st.target_urls.get(t)).cloned();
+            self.pace_before_urls(cur.as_deref(), Some(&target_url)).await;
+        }
         let created = self.browser_cmd("Target.createTarget", json!({ "url": target_url, "background": true })).await?;
         let target_id = created.get("targetId").and_then(Value::as_str)
             .ok_or_else(|| proto_err("Target.createTarget", "missing targetId"))?.to_owned();
@@ -379,8 +416,9 @@ impl CdpBrowserSession {
         self.st.owned_tab_ids.insert(target_id.clone());
         self.st.active_target_id = Some(target_id.clone());
         let sid = self.attach_target(&target_id).await?;
-        if target_url != "about:blank" {
+        if is_real_url {
             let _ = self.wait_document_ready(&sid, Duration::from_secs(10)).await;
+            self.mark_action_completed();
         }
         self.list_tabs().await?.into_iter().find(|t| t.target_id == target_id)
             .ok_or(CdpSessionError::TabNotFound(target_id))
@@ -410,13 +448,10 @@ impl CdpBrowserSession {
     }
 
     pub async fn navigate(&mut self, url: &str, timeout: Option<Duration>) -> Result<NavigateResult, CdpSessionError> {
-        let target_url = url.trim();
-        if target_url.is_empty() {
-            return Err(CdpSessionError::InvalidArgument("url must not be empty".into()));
-        }
+        let target_url = validate_navigation_url(url, false)?;
         let _ = self.list_tabs().await?;
         let cur = self.st.active_target_id.as_deref().and_then(|t| self.st.target_urls.get(t)).cloned();
-        self.pace_before_urls(cur.as_deref(), Some(target_url)).await;
+        self.pace_before_urls(cur.as_deref(), Some(&target_url)).await;
         if self.st.active_target_id.is_none() {
             let _ = self.new_tab(Some("about:blank")).await?;
         }
@@ -430,9 +465,13 @@ impl CdpBrowserSession {
             self.mark_action_completed();
             return Err(proto_err("Page.navigate", err));
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if !rem.is_zero() {
-            let _ = self.wait_for_navigation_settle(&sid, rem).await;
+        let loader_id = nav.get("loaderId").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let frame_id = nav.get("frameId").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if loader_id.is_some() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                let _ = self.wait_for_navigation_settle(&sid, frame_id, true, rem).await;
+            }
         }
         self.finish_navigation(target_id, &sid).await
     }
@@ -445,13 +484,20 @@ impl CdpBrowserSession {
         if idx <= 0 {
             return Err(CdpSessionError::InvalidArgument("no previous page in navigation history".into()));
         }
-        let prev_id = history.get("entries").and_then(Value::as_array)
-            .and_then(|a| a.get((idx - 1) as usize)).and_then(|e| e.get("id")).and_then(Value::as_i64)
+        let entries = history.get("entries").and_then(Value::as_array);
+        let cur_url = entries.and_then(|a| a.get(idx as usize)).and_then(|e| e.get("url")).and_then(Value::as_str).unwrap_or("");
+        let prev_entry = entries.and_then(|a| a.get((idx - 1) as usize));
+        let prev_url = prev_entry.and_then(|e| e.get("url")).and_then(Value::as_str).unwrap_or("");
+        let prev_id = prev_entry.and_then(|e| e.get("id")).and_then(Value::as_i64)
             .ok_or_else(|| proto_err("Page.getNavigationHistory", "missing previous entry id"))?;
 
+        let is_hash_only = !cur_url.is_empty() && cur_url != prev_url
+            && cur_url.split('#').next() == prev_url.split('#').next();
         self.discard_stale_load_events(&sid).await;
         self.send_command("Page.navigateToHistoryEntry", json!({ "entryId": prev_id }), Some(&sid), DEFAULT_NAV_TIMEOUT).await?;
-        let _ = self.wait_for_navigation_settle(&sid, Duration::from_secs(10)).await;
+        if !is_hash_only {
+            let _ = self.wait_for_navigation_settle(&sid, None, true, Duration::from_secs(10)).await;
+        }
         self.finish_navigation(target_id, &sid).await
     }
 
@@ -607,7 +653,7 @@ impl CdpBrowserSession {
     }
 
     pub async fn file_upload(&mut self, paths: &[String], ref_id: Option<&str>, selector: Option<&str>) -> Result<Value, CdpSessionError> {
-        let canonical = validate_upload_paths(paths)?;
+        let canonical = validate_upload_paths_for_data_dir(paths, self.st.blocked_data_dir.as_deref())?;
         let resolved_sel = opt_selector(ref_id, selector)?;
         let (target_id, sid) = self.ensure_active_session().await?;
         self.pace_before_action(None).await;
@@ -624,14 +670,26 @@ impl CdpBrowserSession {
             (nid, sel)
         } else {
             let default_sel = r#"input[type="file"]"#.to_owned();
-            let ids: Vec<i64> = self.page_cmd(&sid, "DOM.querySelectorAll", json!({ "nodeId": root_id, "selector": default_sel })).await?
+            let light_ids: Vec<i64> = self.page_cmd(&sid, "DOM.querySelectorAll", json!({ "nodeId": root_id, "selector": default_sel })).await?
                 .get("nodeIds").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_i64).filter(|&i| i != 0).collect()).unwrap_or_default();
-            match ids.as_slice() {
-                [] => return Err(CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into())),
-                [only] => (*only, default_sel),
-                many => return Err(CdpSessionError::InvalidArgument(format!("found {} <input type=\"file\"> elements on page; specify 'ref' or 'selector'", many.len()))),
-            }
+            let deep_count = self.count_elements_deep(&sid, &default_sel).await.ok().flatten();
+            let nid = match deep_count {
+                Some(0) => return Err(CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into())),
+                Some(1) => match light_ids.as_slice() {
+                    [only] => *only,
+                    _ => self.resolve_node_id_deep(&sid, &default_sel).await?
+                        .ok_or_else(|| CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into()))?,
+                },
+                Some(many) => return Err(CdpSessionError::InvalidArgument(format!("found {many} <input type=\"file\"> elements on page; specify 'ref' or 'selector'"))),
+                None => match light_ids.as_slice() {
+                    [] => self.resolve_node_id_deep(&sid, &default_sel).await?
+                        .ok_or_else(|| CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into()))?,
+                    [only] => *only,
+                    many => return Err(CdpSessionError::InvalidArgument(format!("found {} <input type=\"file\"> elements on page; specify 'ref' or 'selector'", many.len()))),
+                },
+            };
+            (nid, default_sel)
         };
 
         if !is_file_input_node(&self.page_cmd(&sid, "DOM.describeNode", json!({ "nodeId": node_id })).await?) {
@@ -859,7 +917,9 @@ impl CdpBrowserSession {
         Ok(())
     }
 
-    pub async fn disconnect(&mut self) { let _ = self.ws.close(None).await; }
+    pub async fn disconnect(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.ws.close(None)).await;
+    }
 
     // ========================================================================
     // Internal CDP Session & Input Helpers
@@ -941,6 +1001,12 @@ impl CdpBrowserSession {
         ))
     }
 
+    async fn count_elements_deep(&mut self, sid: &str, selector: &str) -> Result<Option<usize>, CdpSessionError> {
+        let expr = format!("(() => {{ {QUERY_SELECTOR_ALL_DEEP_JS} return querySelectorAllDeep({}).length; }})()", serde_json::to_string(selector)?);
+        let val = self.eval_js(sid, &expr, DEFAULT_CMD_TIMEOUT).await?;
+        Ok(val.as_u64().map(|n| n as usize))
+    }
+
     async fn resolve_node_id_deep(&mut self, sid: &str, selector: &str) -> Result<Option<i64>, CdpSessionError> {
         let expr = format!("(() => {{ {QUERY_SELECTOR_DEEP_JS} return querySelectorDeep({}); }})()", serde_json::to_string(selector)?);
         let eval_res = self.page_cmd(sid, "Runtime.evaluate", json!({ "expression": expr, "awaitPromise": false, "returnByValue": false })).await?;
@@ -1005,29 +1071,44 @@ impl CdpBrowserSession {
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
-    async fn wait_for_navigation_settle(&mut self, sid: &str, timeout: Duration) -> Result<(), CdpSessionError> {
-        let deadline = Instant::now() + timeout;
-        let event_deadline = Instant::now() + timeout.min(Duration::from_secs(5));
-        while Instant::now() < event_deadline {
+    async fn wait_for_navigation_settle(
+        &mut self,
+        sid: &str,
+        expected_frame: Option<&str>,
+        require_load_event: bool,
+        timeout: Duration,
+    ) -> Result<(), CdpSessionError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let event_deadline = if require_load_event {
+            deadline
+        } else {
+            tokio::time::Instant::now() + timeout.min(Duration::from_secs(5))
+        };
+        while tokio::time::Instant::now() < event_deadline {
             if let Some(ev) = self.st.buffered_events.pop_front() {
-                if is_load_event_for_session(&ev, sid) { return Ok(()); }
+                if is_load_event_matching(&ev, sid, expected_frame) { return Ok(()); }
                 self.record_event(&ev);
                 continue;
             }
-            let slice = event_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(120));
-            if slice.is_zero() { break; }
+            let rem = event_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() { break; }
+            let slice = if require_load_event { rem } else { rem.min(Duration::from_millis(120)) };
             match tokio::time::timeout(slice, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
-                    if is_load_event_for_session(&v, sid) { return Ok(()); }
+                    if is_load_event_matching(&v, sid, expected_frame) { return Ok(()); }
                     self.record_event(&v);
                 },
-                Ok(Some(Ok(Message::Ping(p)))) => { let _ = self.ws.send(Message::Pong(p)).await; }
+                Ok(Some(Ok(Message::Ping(p)))) => {
+                    let _ = tokio::time::timeout_at(event_deadline, self.ws.send(Message::Pong(p))).await;
+                }
                 Ok(Some(Err(e))) => return Err(CdpSessionError::WebSocket(e.to_string())),
-                Ok(None) => return Err(CdpSessionError::WebSocket("CDP WebSocket closed during navigation".into())),
-                _ => if self.is_document_ready(sid).await { return Ok(()); },
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Err(CdpSessionError::WebSocket("CDP WebSocket closed during navigation".into())),
+                Ok(Some(Ok(_))) => {}
+                Err(_) if !require_load_event => if self.is_document_ready(sid).await { return Ok(()); },
+                Err(_) => break,
             }
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if !rem.is_zero() { self.wait_document_ready(sid, rem).await?; }
         Ok(())
     }
@@ -1047,39 +1128,51 @@ impl CdpBrowserSession {
 
     async fn discard_stale_load_events(&mut self, sid: &str) {
         self.drain_events(STALE_EVENT_DRAIN, STALE_EVENT_DRAIN).await;
-        self.st.buffered_events.retain(|ev| !is_load_event_for_session(ev, sid));
+        self.st.buffered_events.retain(|ev| !(ev.get("sessionId").and_then(Value::as_str) == Some(sid) && is_load_event(ev)));
     }
 
     async fn drain_events(&mut self, idle_wait: Duration, max_total: Duration) {
-        let deadline = Instant::now() + max_total;
-        while Instant::now() < deadline {
-            let step = idle_wait.min(deadline.saturating_duration_since(Instant::now()));
+        let deadline = tokio::time::Instant::now() + max_total;
+        while tokio::time::Instant::now() < deadline {
+            let step = idle_wait.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             if step.is_zero() { break; }
             match tokio::time::timeout(step, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) { self.handle_incoming_event(v); },
-                Ok(Some(Ok(Message::Ping(p)))) => { let _ = self.ws.send(Message::Pong(p)).await; }
+                Ok(Some(Ok(Message::Ping(p)))) => {
+                    if tokio::time::timeout_at(deadline, self.ws.send(Message::Pong(p))).await.is_err() { break; }
+                }
                 _ => break,
             }
         }
     }
 
     async fn send_command(&mut self, method: &str, params: Value, session_id: Option<&str>, timeout: Duration) -> Result<Value, CdpSessionError> {
+        let target_id_param = params.get("targetId").and_then(Value::as_str).map(str::to_owned);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let mut payload = json!({ "id": id, "method": method, "params": params });
         if let Some(sid) = session_id { payload["sessionId"] = Value::String(sid.to_owned()); }
-        self.ws.send(Message::Text(payload.to_string().into())).await.map_err(|e| CdpSessionError::WebSocket(e.to_string()))?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, self.ws.send(Message::Text(payload.to_string().into())))
+            .await
+            .map_err(|_| CdpSessionError::Timeout(format!("CDP command '{method}' send timed out")))?
+            .map_err(|e| CdpSessionError::WebSocket(e.to_string()))?;
+
         loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() { return Err(CdpSessionError::Timeout(format!("CDP command '{method}' timed out"))); }
-            let frame = tokio::time::timeout(rem, self.ws.next()).await
+            let frame = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
                 .map_err(|_| CdpSessionError::Timeout(format!("CDP command '{method}' timed out")))?;
             let msg: Value = match frame {
                 Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_ref())?,
                 Some(Ok(Message::Binary(bin))) => match serde_json::from_slice(&bin) { Ok(v) => v, Err(_) => continue },
-                Some(Ok(Message::Ping(p))) => { let _ = self.ws.send(Message::Pong(p)).await; continue; }
+                Some(Ok(Message::Ping(p))) => {
+                    tokio::time::timeout_at(deadline, self.ws.send(Message::Pong(p)))
+                        .await
+                        .map_err(|_| CdpSessionError::Timeout(format!("CDP Pong send timed out during '{method}'")))?
+                        .map_err(|e| CdpSessionError::WebSocket(e.to_string()))?;
+                    continue;
+                }
                 Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => return Err(CdpSessionError::WebSocket("CDP WebSocket connection closed".into())),
                 Some(Err(e)) => return Err(CdpSessionError::WebSocket(e.to_string())),
@@ -1087,9 +1180,17 @@ impl CdpBrowserSession {
             if msg.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = msg.get("error") {
                     let s = err.to_string();
-                    if s.contains("Session with given id not found") {
-                        if let Some(tid) = session_id.and_then(|sid| self.st.session_to_target.remove(sid)) {
-                            self.st.attached_sessions.remove(&tid);
+                    if is_target_gone_error(&s) {
+                        let dead_tid = session_id
+                            .and_then(|sid| self.st.session_to_target.get(sid).cloned())
+                            .or_else(|| target_id_param.clone());
+                        if let Some(tid) = dead_tid {
+                            self.cleanup_target_state(&tid);
+                            if self.st.active_target_id.as_deref() == Some(tid.as_str()) {
+                                self.st.active_target_id = None;
+                            }
+                        } else if let Some(sid) = session_id {
+                            self.st.focus_tracker.clear_target(sid);
                         }
                     }
                     return Err(proto_err(method, s));
@@ -1216,14 +1317,105 @@ fn build_element_selector(ref_id: Option<&str>, selector: Option<&str>) -> Resul
         .ok_or_else(|| CdpSessionError::InvalidArgument("either 'ref' or 'selector' must be provided".into()))
 }
 
-fn is_load_event(ev: &Value) -> bool {
-    matches!(ev.get("method").and_then(Value::as_str), Some("Page.loadEventFired" | "Page.domContentEventFired"))
-}
-fn is_load_event_for_session(ev: &Value, sid: &str) -> bool {
-    ev.get("sessionId").and_then(Value::as_str) == Some(sid) && is_load_event(ev)
+fn is_target_gone_error(s: &str) -> bool {
+    s.contains("No target with given id")
+        || s.contains("Session with given id not found")
+        || s.contains("Target closed")
+        || s.contains("Target with given id not found")
 }
 
+fn is_load_event(ev: &Value) -> bool {
+    matches!(
+        ev.get("method").and_then(Value::as_str),
+        Some("Page.loadEventFired" | "Page.domContentEventFired" | "Page.frameStoppedLoading")
+    )
+}
+
+fn is_load_event_matching(ev: &Value, sid: &str, expected_frame: Option<&str>) -> bool {
+    if ev.get("sessionId").and_then(Value::as_str) != Some(sid) {
+        return false;
+    }
+    match ev.get("method").and_then(Value::as_str) {
+        Some("Page.loadEventFired" | "Page.domContentEventFired") => true,
+        Some("Page.frameStoppedLoading") => match expected_frame {
+            Some(fid) => ptr_str(ev, "/params/frameId") == Some(fid),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_navigation_url(raw: &str, allow_newtab: bool) -> Result<String, CdpSessionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CdpSessionError::InvalidArgument("url must not be empty".into()));
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".to_owned());
+    }
+    if allow_newtab && (trimmed.eq_ignore_ascii_case("chrome://newtab") || trimmed.eq_ignore_ascii_case("chrome://newtab/")) {
+        return Ok("chrome://newtab".to_owned());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| CdpSessionError::InvalidArgument(format!("invalid URL '{trimmed}': {e}")))?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Ok(trimmed.to_owned()),
+        scheme => Err(CdpSessionError::InvalidArgument(format!(
+            "URL scheme '{scheme}:' is not allowed; only http://, https://, and about:blank are permitted"
+        ))),
+    }
+}
+
+pub(crate) fn sanitize_network_url(raw: &str) -> String {
+    if raw.is_empty() { return String::new(); }
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        if parsed.scheme().eq_ignore_ascii_case("data") {
+            return "data:[redacted]".to_owned();
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        let had_query = parsed.query().is_some();
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let mut out = parsed.to_string();
+        if had_query {
+            out.push_str("?[redacted]");
+        }
+        return out;
+    }
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    match no_frag.split_once('?') {
+        Some((base, _)) => format!("{base}?[redacted]"),
+        None => no_frag.to_owned(),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn validate_upload_paths(paths: &[String]) -> Result<Vec<String>, CdpSessionError> {
+    validate_upload_paths_for_data_dir(paths, None)
+}
+
+pub(crate) fn validate_upload_paths_for_data_dir(
+    paths: &[String],
+    extra_data_dir: Option<&Path>,
+) -> Result<Vec<String>, CdpSessionError> {
+    let mut data_dirs = vec![default_data_dir()];
+    if let Ok(env_dir) = std::env::var("ANTIDEBROWSER_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() { data_dirs.push(PathBuf::from(trimmed)); }
+    }
+    if let Some(d) = extra_data_dir { data_dirs.push(d.to_path_buf()); }
+    let home = dirs::home_dir();
+    validate_upload_paths_with_roots(paths, home.as_deref(), &data_dirs)
+}
+
+pub(crate) fn validate_upload_paths_with_roots(
+    paths: &[String],
+    home_dir: Option<&Path>,
+    data_dirs: &[PathBuf],
+) -> Result<Vec<String>, CdpSessionError> {
     if paths.is_empty() { return Err(CdpSessionError::InvalidArgument("paths must not be empty".into())); }
     paths.iter().map(|raw| {
         let t = raw.trim();
@@ -1231,9 +1423,76 @@ pub(crate) fn validate_upload_paths(paths: &[String]) -> Result<Vec<String>, Cdp
         let p = Path::new(t);
         if !p.exists() { return Err(CdpSessionError::InvalidArgument(format!("file does not exist: {t}"))); }
         if !p.is_file() { return Err(CdpSessionError::InvalidArgument(format!("path is not a regular file: {t}"))); }
-        std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned())
-            .map_err(|e| CdpSessionError::InvalidArgument(format!("failed to resolve file '{t}': {e}")))
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| CdpSessionError::InvalidArgument(format!("failed to resolve file '{t}': {e}")))?;
+        if let Some(reason) = is_forbidden_upload_path(&canon, home_dir, data_dirs) {
+            return Err(CdpSessionError::InvalidArgument(format!(
+                "refusing to upload protected file '{t}' ({reason})"
+            )));
+        }
+        Ok(canon.to_string_lossy().into_owned())
     }).collect()
+}
+
+pub(crate) fn is_forbidden_upload_path(
+    canon: &Path,
+    home_dir: Option<&Path>,
+    data_dirs: &[PathBuf],
+) -> Option<&'static str> {
+    if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with("antidebrowser.sqlite") {
+            return Some("AntiDebrowser database");
+        }
+        if name == "agent-runtime.json" {
+            return Some("AntiDebrowser runtime descriptor");
+        }
+    }
+    for sys in ["/etc", "/private/etc", "/var/db", "/private/var/db"] {
+        if canon.starts_with(sys) {
+            return Some("system configuration directory");
+        }
+    }
+    for dir in data_dirs {
+        if canon.starts_with(dir) {
+            return Some("AntiDebrowser data directory");
+        }
+        if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+            if canon.starts_with(&canon_dir) {
+                return Some("AntiDebrowser data directory");
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        let mut homes = vec![home.to_path_buf()];
+        if let Ok(ch) = std::fs::canonicalize(home) {
+            if ch != home { homes.push(ch); }
+        }
+        for h in homes {
+            let Ok(rel) = canon.strip_prefix(&h) else { continue };
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                let first = first.to_string_lossy();
+                if matches!(
+                    first.as_ref(),
+                    ".ssh" | ".aws" | ".gnupg" | ".kube" | ".codex" | ".gemini" | ".netrc" | ".env"
+                ) || first.starts_with(".claude")
+                {
+                    return Some("sensitive home credential path");
+                }
+            }
+            for sub in [
+                ".config/soniox",
+                ".config/gh",
+                "Library/Keychains",
+                "Library/Cookies",
+                "Library/Application Support/com.antidebrowser.desktop",
+            ] {
+                if rel.starts_with(sub) {
+                    return Some("sensitive home directory");
+                }
+            }
+        }
+    }
+    None
 }
 
 fn is_file_input_node(described: &Value) -> bool {
@@ -1265,7 +1524,7 @@ pub(crate) fn parse_dialog_opening_event(msg: &Value) -> DialogInfo {
 pub(crate) fn parse_network_request_event(msg: &Value) -> Option<NetworkRequestEntry> {
     Some(NetworkRequestEntry {
         request_id: ptr_str(msg, "/params/requestId")?.into(),
-        url: ptr_str(msg, "/params/request/url").unwrap_or("").into(),
+        url: sanitize_network_url(ptr_str(msg, "/params/request/url").unwrap_or("")),
         method: ptr_str(msg, "/params/request/method").unwrap_or("GET").into(),
         status: None,
         resource_type: ptr_str(msg, "/params/type").map(str::to_owned),
@@ -1299,7 +1558,7 @@ pub(crate) fn apply_network_response_event(buf: &mut VecDeque<NetworkRequestEntr
         return;
     }
     push_ring(buf, MAX_NETWORK_ENTRIES, NetworkRequestEntry {
-        request_id: req_id.into(), url: ptr_str(msg, "/params/response/url").unwrap_or("").into(),
+        request_id: req_id.into(), url: sanitize_network_url(ptr_str(msg, "/params/response/url").unwrap_or("")),
         method: "GET".into(), status, resource_type, mime_type, failed: false, error_text: None,
         timestamp: msg.pointer("/params/timestamp").and_then(Value::as_f64),
     });
@@ -1372,6 +1631,13 @@ const QUERY_SELECTOR_DEEP_JS: &str = r#"const querySelectorDeep = (sel, root = d
     return null;
 };"#;
 
+const QUERY_SELECTOR_ALL_DEEP_JS: &str = r#"const querySelectorAllDeep = (sel, root = document, out = []) => {
+    if (!root || !sel) return out;
+    try { for (const d of root.querySelectorAll(sel)) out.push(d); } catch (_) { return out; }
+    for (const node of root.querySelectorAll('*')) if (node.shadowRoot) querySelectorAllDeep(sel, node.shadowRoot, out);
+    return out;
+};"#;
+
 const JS_DOM_HELPERS: &str = r#"const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
 const scrollCenter = (el) => { try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) { try { el.scrollIntoView(); } catch (_) {} } };
 const setVal = (el, v) => {
@@ -1420,7 +1686,8 @@ const SNAPSHOT_JS: &str = r#"(() => {
         }
         if (el.id) { try { const s = `label[for="${CSS.escape(el.id)}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) { const t = clean(l.innerText || l.textContent); if (t) return t; } } catch (_) {} }
         const pl = el.closest('label'); if (pl) { const t = clean(pl.innerText || pl.textContent); if (t) return t; }
-        return clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) || clean(el.innerText || el.textContent) || clean(el.getAttribute('name'));
+        const isSecret = el.getAttribute('data-adb-secret-filled') === '1';
+        return clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) || (isSecret ? '' : clean(el.innerText || el.textContent)) || clean(el.getAttribute('name'));
     };
     const interactiveRole = (el) => {
         const tag = el.tagName.toLowerCase(), role = (el.getAttribute('role') || '').toLowerCase();
@@ -1440,7 +1707,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
     const title = clean(document.title), url = window.location.href || '';
     const lines = [`Page: ${title || '(untitled)'}`, `URL: ${url}`, '---'];
     let refCounter = 0; const seenTexts = new Set();
-    const walk = (root) => {
+    const walk = (root, inHeading = false) => {
         if (!root || lines.length >= MAX_LINES + 3) return;
         for (const el of (root.children || [])) {
             if (lines.length >= MAX_LINES + 3) break;
@@ -1452,8 +1719,9 @@ const SNAPSHOT_JS: &str = r#"(() => {
                 const label = trunc(getLabel(el), MAX_TEXT_LEN), extras = [];
                 if (tag === 'input' || tag === 'textarea') {
                     const t = (el.getAttribute('type') || 'text').toLowerCase();
+                    const isSecret = t === 'password' || el.getAttribute('data-adb-secret-filled') === '1';
                     if (t === 'checkbox' || t === 'radio') extras.push(el.checked ? 'checked' : 'unchecked');
-                    else if (t === 'password') extras.push(`value=${el.value ? '"***"' : '""'}`);
+                    else if (isSecret) extras.push(`value=${el.value ? '"••••"' : '""'}`);
                     else if (typeof el.value === 'string' && el.value.length > 0) extras.push(`value=${JSON.stringify(trunc(el.value, 80))}`);
                 } else if (tag === 'select') {
                     const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
@@ -1466,15 +1734,17 @@ const SNAPSHOT_JS: &str = r#"(() => {
             if (/^h[1-6]$/.test(tag) && vis) {
                 const h = trunc(clean(el.innerText || el.textContent), MAX_TEXT_LEN);
                 if (h) { lines.push(`- heading ${JSON.stringify(h)} [level=${tag[1]}]`); seenTexts.add(h); }
+                if (el.shadowRoot) walk(el.shadowRoot, true);
+                walk(el, true);
                 continue;
             }
-            if (vis && !el.shadowRoot && !shadowAncestors.has(el) && ['p','li','span','div','label','td','th','strong','em','pre','code','article','section'].includes(tag)
-                && !el.querySelector('a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"]')) {
+            if (!inHeading && vis && !el.shadowRoot && !shadowAncestors.has(el) && ['p','li','span','div','label','td','th','strong','em','pre','code','article','section'].includes(tag)
+                && !el.querySelector('a[href],button,input,textarea,select,[contenteditable],[role="button"],[role="link"],[role="textbox"],[role="tab"],[role="switch"],[role="combobox"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="option"]')) {
                 const dt = trunc(clean(el.innerText || el.textContent), MAX_TEXT_LEN);
                 if (dt && !seenTexts.has(dt)) { lines.push(`- text ${JSON.stringify(dt)}`); seenTexts.add(dt); continue; }
             }
-            if (el.shadowRoot) walk(el.shadowRoot);
-            walk(el);
+            if (el.shadowRoot) walk(el.shadowRoot, inHeading);
+            walk(el, inHeading);
         }
     };
     if (document.body) walk(document.body);
@@ -1573,5 +1843,253 @@ mod tests {
         for secret in ["SUPER_SECRET_TOKEN_XYZ", "TOP_SECRET_COOKIE_999", "TOP_SECRET_BODY_PASSWORD", "RESPONSE_SECRET_COOKIE", "Authorization", "Cookie"] {
             assert!(!s.contains(secret));
         }
+    }
+
+    #[tokio::test]
+    async fn navigate_waits_for_load_event_when_old_page_is_complete_and_exits_fast_on_hash() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+        let cdp = FakeCdp::start(FakeCdpOptions {
+            navigation_delay_ms: 350,
+            stay_complete_during_nav: true,
+            ..Default::default()
+        }).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        let res = session.navigate("https://fake.test/new-page", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(res.title, "New", "must wait for Page.loadEventFired instead of exiting at 120ms on old complete readyState");
+
+        let t0 = Instant::now();
+        let hash_res = session.navigate("https://fake.test/new-page#section2", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(hash_res.url, "https://fake.test/new-page#section2");
+        assert!(t0.elapsed() < Duration::from_millis(250), "hash-only navigation without loaderId should settle quickly");
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn navigate_and_new_tab_enforce_allowed_url_schemes() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "chrome://settings", "view-source:https://example.com"] {
+            assert!(session.navigate(bad, Some(Duration::from_secs(2))).await.is_err(), "navigate must reject {bad}");
+            assert!(session.new_tab(Some(bad)).await.is_err(), "new_tab must reject {bad}");
+        }
+        assert!(session.navigate("https://example.com", Some(Duration::from_secs(2))).await.is_ok());
+        assert!(session.navigate("about:blank", Some(Duration::from_secs(2))).await.is_ok());
+        assert!(session.new_tab(Some("about:blank")).await.is_ok());
+        assert!(session.new_tab(Some("chrome://newtab")).await.is_ok());
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn network_requests_strip_query_values_and_fragments() {
+        let mut buf = VecDeque::new();
+        let entry = parse_network_request_event(&json!({
+            "method": "Network.requestWillBeSent", "sessionId": "S1",
+            "params": {
+                "requestId": "req-oauth", "type": "Document", "wallTime": 1.0,
+                "request": { "url": "https://app.example.com/callback?access_token=secret123&state=xyz#id_token=abc", "method": "GET" }
+            }
+        })).unwrap();
+        record_network_request(&mut buf, entry);
+        apply_network_response_event(&mut buf, &json!({
+            "method": "Network.responseReceived", "sessionId": "S1",
+            "params": {
+                "requestId": "req-resp-only", "type": "XHR",
+                "response": { "url": "https://api.example.com/reset?token=resp_secret#frag_secret", "status": 200, "mimeType": "application/json" }
+            }
+        }));
+        let serialized = serde_json::to_string(&buf).unwrap();
+        for leaked in ["secret123", "id_token", "abc", "resp_secret", "frag_secret"] {
+            assert!(!serialized.contains(leaked), "network log leaked '{leaked}' in {serialized}");
+        }
+        assert!(buf[0].url.starts_with("https://app.example.com/callback"));
+        assert!(buf[1].url.starts_with("https://api.example.com/reset"));
+    }
+
+    #[test]
+    fn snapshot_js_masks_secret_filled_walks_headings_and_all_interactive_roles() {
+        assert!(SNAPSHOT_JS.contains("data-adb-secret-filled"), "SNAPSHOT_JS must mask data-adb-secret-filled");
+        assert!(SNAPSHOT_JS.contains("••••"), "SNAPSHOT_JS must mask secret values with ••••");
+        for role_sel in [
+            "[contenteditable]",
+            "[role=\"tab\"]",
+            "[role=\"switch\"]",
+            "[role=\"combobox\"]",
+            "[role=\"menuitem\"]",
+            "[role=\"checkbox\"]",
+            "[role=\"radio\"]",
+            "[role=\"option\"]",
+        ] {
+            assert!(SNAPSHOT_JS.contains(role_sel), "SNAPSHOT_JS leaf-text exclusion missing {role_sel}");
+        }
+        // Heading block must not blindly skip children with an unconditional continue before descending.
+        let heading_idx = SNAPSHOT_JS.find("/^h[1-6]$/").expect("heading branch");
+        let heading_slice = &SNAPSHOT_JS[heading_idx..heading_idx + 340];
+        assert!(heading_slice.contains("walk(el, true)"), "heading branch must descend into interactive descendants: {heading_slice}");
+    }
+
+    #[test]
+    fn validate_upload_paths_blocks_db_and_runtime_files_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("adb-upload-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("antidebrowser.sqlite");
+        let wal = dir.join("antidebrowser.sqlite-wal");
+        let runtime = dir.join("agent-runtime.json");
+        let normal = dir.join("report.pdf");
+        for f in [&db, &wal, &runtime, &normal] { std::fs::write(f, b"x").unwrap(); }
+
+        for forbidden in [&db, &wal, &runtime] {
+            assert!(
+                validate_upload_paths(&[forbidden.to_string_lossy().into_owned()]).is_err(),
+                "must block {}", forbidden.display()
+            );
+        }
+        assert!(validate_upload_paths(&[normal.to_string_lossy().into_owned()]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closed_active_tab_clears_state_and_allows_recovery() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        let t2 = session.new_tab(Some("about:blank")).await.unwrap().target_id;
+        assert_eq!(session.active_target_id(), Some(t2.as_str()));
+        assert!(session.owned_tab_ids().contains(&t2));
+
+        // External close without Target.targetDestroyed event.
+        cdp.kill_target_with_error(&t2, "Session with given id not found");
+        assert!(session.evaluate("1+1").await.is_err());
+        assert_eq!(session.active_target_id(), None, "dead active_target_id must be cleared");
+        assert!(!session.owned_tab_ids().contains(&t2), "dead tab must be removed from owned_tab_ids");
+
+        // Subsequent commands recover cleanly without getting stuck on dead T2.
+        let tabs = session.list_tabs().await.unwrap();
+        assert_eq!(tabs.len(), 1);
+        let t3 = session.new_tab(Some("about:blank")).await.unwrap().target_id;
+        assert_ne!(t3, t2);
+        assert!(session.evaluate("1+1").await.is_ok());
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn file_upload_auto_finds_shadow_root_file_input() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+        let cdp = FakeCdp::start(FakeCdpOptions { shadow_only_file_input: true, ..Default::default() }).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        let tmp = std::env::temp_dir().join(format!("adb-shadow-up-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"hi").unwrap();
+        let res = session.file_upload(&[tmp.to_string_lossy().into_owned()], None, None).await.unwrap();
+        assert_eq!(res["uploaded"], true);
+        let set_cmd = cdp.commands().into_iter().find(|c| c["method"] == "DOM.setFileInputFiles").unwrap();
+        assert_eq!(set_cmd["params"]["nodeId"], 99);
+        let _ = std::fs::remove_file(&tmp);
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn upload_path_guard_blocks_all_sensitive_roots_and_symlinks_but_allows_user_files() {
+        let root = std::env::temp_dir().join(format!("adb-upload-roots-{}", uuid::Uuid::new_v4()));
+        let fake_home = root.join("home");
+        let fake_data = root.join("app-data");
+        let downloads = fake_home.join("Downloads");
+        let desktop = fake_home.join("Desktop");
+        let documents = fake_home.join("Documents");
+
+        let sensitive_files = [
+            fake_home.join(".ssh/id_ed25519"),
+            fake_home.join(".aws/credentials"),
+            fake_home.join(".gnupg/secring.gpg"),
+            fake_home.join(".kube/config"),
+            fake_home.join(".codex/secrets/token.txt"),
+            fake_home.join(".claude/settings.json"),
+            fake_home.join(".claude.json"),
+            fake_home.join(".claude-second/auth.json"),
+            fake_home.join(".claude-closerouter/auth.json"),
+            fake_home.join(".claude-edu/auth.json"),
+            fake_home.join(".claudeam/auth.json"),
+            fake_home.join(".gemini/oauth.json"),
+            fake_home.join(".config/soniox/.env"),
+            fake_home.join(".config/gh/hosts.yml"),
+            fake_home.join(".netrc"),
+            fake_home.join(".env"),
+            fake_home.join("Library/Keychains/login.keychain-db"),
+            fake_home.join("Library/Cookies/Cookies.binarycookies"),
+            fake_home.join("Library/Application Support/com.antidebrowser.desktop/prefs.json"),
+            fake_data.join("any-profile-file.txt"),
+        ];
+        for f in &sensitive_files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"secret").unwrap();
+            let res = validate_upload_paths_with_roots(
+                &[f.to_string_lossy().into_owned()],
+                Some(&fake_home),
+                std::slice::from_ref(&fake_data),
+            );
+            assert!(res.is_err(), "must reject sensitive file {}", f.display());
+        }
+
+        // Symlink inside Downloads pointing to ~/.ssh/id_ed25519 must be blocked after canonicalize.
+        std::fs::create_dir_all(&downloads).unwrap();
+        #[cfg(unix)]
+        {
+            let link = downloads.join("innocent.txt");
+            std::os::unix::fs::symlink(&sensitive_files[0], &link).unwrap();
+            assert!(
+                validate_upload_paths_with_roots(
+                    &[link.to_string_lossy().into_owned()],
+                    Some(&fake_home),
+                    std::slice::from_ref(&fake_data),
+                ).is_err(),
+                "must reject symlink escaping into .ssh"
+            );
+        }
+
+        // Pure path checks for system directories (no real host files touched).
+        for sys in ["/etc/passwd", "/private/etc/hosts", "/var/db/dslocal/nodes/Default/users/root.plist", "/private/var/db/x"] {
+            assert!(is_forbidden_upload_path(Path::new(sys), Some(&fake_home), std::slice::from_ref(&fake_data)).is_some(), "must reject {sys}");
+        }
+
+        // Normal user directories must be allowed.
+        for ok_file in [downloads.join("photo.png"), desktop.join("doc.pdf"), documents.join("notes.txt")] {
+            std::fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+            std::fs::write(&ok_file, b"ok").unwrap();
+            assert!(
+                validate_upload_paths_with_roots(
+                    &[ok_file.to_string_lossy().into_owned()],
+                    Some(&fake_home),
+                    std::slice::from_ref(&fake_data),
+                ).is_ok(),
+                "must allow normal file {}", ok_file.display()
+            );
+        }
+        assert!(is_forbidden_upload_path(Path::new("/Volumes/YurySSD/work/file.png"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn send_command_and_pong_respect_deadline_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await {
+                    let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
+                    // Never reply to the command; keep socket open until client times out.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let mut session = CdpBrowserSession::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/hang"), None).await.unwrap();
+        let t0 = Instant::now();
+        let err = session.send_command("Target.getTargets", json!({}), None, Duration::from_millis(120)).await;
+        assert!(matches!(err, Err(CdpSessionError::Timeout(_))), "expected timeout, got {err:?}");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        session.disconnect().await;
+        server.abort();
     }
 }

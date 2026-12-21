@@ -174,6 +174,8 @@ pub struct FakeCdpOptions {
     pub stale_load_event_on_page_enable: bool,
     pub navigation_delay_ms: u64,
     pub hang_wait_checks: bool,
+    pub stay_complete_during_nav: bool,
+    pub shadow_only_file_input: bool,
 }
 
 struct FakePageState {
@@ -182,6 +184,7 @@ struct FakePageState {
     targets: Vec<(String, String, String)>,
     next_target_num: usize,
     closed_targets: Vec<String>,
+    dead_targets: std::collections::HashMap<String, String>,
 }
 
 pub struct FakeCdp {
@@ -208,6 +211,7 @@ impl FakeCdp {
             loaded: true, title: "Old".into(),
             targets: vec![("T1".into(), "Fake".into(), "https://fake.test/".into())],
             next_target_num: 2, closed_targets: Vec::new(),
+            dead_targets: std::collections::HashMap::new(),
         }));
 
         let (m, cmds, c, d, p, ev_tx) = (methods.clone(), commands.clone(), connections.clone(), drop_all.clone(), page.clone(), event_tx.clone());
@@ -227,6 +231,17 @@ impl FakeCdp {
     pub fn emit_event(&self, event: Value) { let _ = self.event_tx.send(event); }
     pub fn connections(&self) -> usize { self.connections.load(Ordering::SeqCst) }
     pub fn drop_connections(&self) { self.drop_all.notify_waiters(); }
+    pub fn kill_target_with_error(&self, target_id: &str, err_msg: &str) {
+        let mut st = self.page.lock().unwrap();
+        st.targets.retain(|(t, _, _)| t != target_id);
+        st.dead_targets.insert(target_id.to_owned(), err_msg.to_owned());
+    }
+    pub fn set_target_url(&self, target_id: &str, url: &str) {
+        let mut st = self.page.lock().unwrap();
+        if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == target_id) {
+            e.2 = url.to_owned();
+        }
+    }
 }
 
 async fn serve_cdp(
@@ -277,6 +292,16 @@ fn fake_cdp_replies(
     let sid = cmd.get("sessionId").and_then(Value::as_str).unwrap_or("S1");
     let ok = |result: Value| json!({ "id": cmd["id"], "result": result, "sessionId": cmd.get("sessionId") });
 
+    // Simulate dead target/session errors when a target was closed externally.
+    {
+        let st = page.lock().unwrap();
+        let target_key = cmd.get("sessionId").and_then(Value::as_str).map(sid_to_tid)
+            .or_else(|| cmd.pointer("/params/targetId").and_then(Value::as_str));
+        if let Some(err_msg) = target_key.and_then(|t| st.dead_targets.get(t)) {
+            return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": err_msg }, "sessionId": cmd.get("sessionId") })];
+        }
+    }
+
     match method {
         "Target.getTargets" => vec![ok(json!({
             "targetInfos": page.lock().unwrap().targets.iter()
@@ -302,9 +327,13 @@ fn fake_cdp_replies(
             vec![ok(json!({ "sessionId": if tid == "T1" { "S1".into() } else { format!("S_{tid}") } }))]
         }
         "DOM.getDocument" => vec![ok(json!({ "root": { "nodeId": 1 } }))],
-        "DOM.querySelector" => vec![ok(json!({ "nodeId": 42 }))],
-        "DOM.querySelectorAll" => vec![ok(json!({ "nodeIds": [42] }))],
-        "DOM.describeNode" => vec![ok(json!({ "node": { "nodeId": 42, "nodeName": "INPUT", "attributes": ["type", "file"] } }))],
+        "DOM.querySelector" => vec![ok(json!({ "nodeId": if options.shadow_only_file_input { 0 } else { 42 } }))],
+        "DOM.querySelectorAll" => vec![ok(json!({ "nodeIds": if options.shadow_only_file_input { json!([]) } else { json!([42]) } }))],
+        "DOM.requestNode" => vec![ok(json!({ "nodeId": 99 }))],
+        "DOM.describeNode" => {
+            let nid = cmd.pointer("/params/nodeId").and_then(Value::as_i64).unwrap_or(42);
+            vec![ok(json!({ "node": { "nodeId": nid, "nodeName": "INPUT", "attributes": ["type", "file"] } }))]
+        }
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
         "Page.enable" => {
             let mut out = Vec::new();
@@ -320,12 +349,23 @@ fn fake_cdp_replies(
         ],
         "Page.navigate" => {
             let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
-            {
+            let new_url = cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+            let is_hash_only = {
                 let mut st = page.lock().unwrap();
-                st.loaded = false;
-                if let Some(u) = cmd.pointer("/params/url").and_then(Value::as_str) {
-                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = u.into(); }
+                let cur_url = st.targets.iter().find(|(t, _, _)| t == &tid).map(|(_, _, u)| u.clone()).unwrap_or_default();
+                let cur_base = cur_url.split('#').next().unwrap_or("");
+                let new_base = new_url.split('#').next().unwrap_or("");
+                let hash_only = new_url.contains('#') && cur_base == new_base;
+                if !hash_only && !options.stay_complete_during_nav {
+                    st.loaded = false;
                 }
+                if !new_url.is_empty() {
+                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = new_url.into(); }
+                }
+                hash_only
+            };
+            if is_hash_only {
+                return vec![ok(json!({ "frameId": "F1" }))];
             }
             let (page_bg, out_bg, delay) = (page.clone(), out_tx.clone(), options.navigation_delay_ms);
             tokio::spawn(async move {
@@ -338,6 +378,12 @@ fn fake_cdp_replies(
         "Runtime.evaluate" => {
             let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
             if expr.contains("querySelector(sel)") && options.hang_wait_checks { return Vec::new(); }
+            if options.shadow_only_file_input && expr.contains("input[type=\\\"file\\\"]") {
+                if cmd.pointer("/params/returnByValue").and_then(Value::as_bool) == Some(false) {
+                    return vec![ok(json!({ "result": { "type": "object", "objectId": "OBJ_SHADOW_FILE" } }))];
+                }
+                return vec![ok(json!({ "result": { "type": "number", "value": 1 } }))];
+            }
             let st = page.lock().unwrap();
             let cur_url = st.targets.iter().find(|(t, _, _)| t == sid_to_tid(sid)).map_or("https://fake.test/", |(_, _, u)| u.as_str());
             let value = if expr == "document.readyState" { json!(if st.loaded { "complete" } else { "loading" }) }

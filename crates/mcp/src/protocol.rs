@@ -1,6 +1,6 @@
 //! MCP JSON-RPC 2.0 protocol router and 29-tool implementation for `antidebrowser-mcp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -12,7 +12,8 @@ use serde_json::{json, Map, Value};
 
 use crate::bridge::{BridgeError, LocalApiBridge, OpenProfileResponse};
 use crate::cdp_session::{
-    inter_action_delay, validate_upload_paths, CdpBrowserSession, CdpSessionError, FormFieldInput,
+    inter_action_delay, validate_navigation_url, validate_upload_paths_for_data_dir,
+    CdpBrowserSession, CdpSessionError, FormFieldInput,
 };
 
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -56,6 +57,14 @@ struct OpenedProfileMeta {
     debug_port: Option<u16>,
     ws_url: String,
     keep_open: bool,
+    started_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct SavedTabState {
+    started_at: Option<i64>,
+    active_target_id: Option<String>,
+    owned_tab_ids: HashSet<String>,
 }
 
 enum BrowserToolError {
@@ -74,6 +83,8 @@ pub struct McpServer {
     selected_profile_id: Option<String>,
     owned_profiles: HashMap<String, i64>,
     profile_meta: HashMap<String, OpenedProfileMeta>,
+    saved_tab_states: HashMap<String, SavedTabState>,
+    profile_aliases: HashMap<String, String>,
     sessions: HashMap<String, CdpBrowserSession>,
     pacing_config: PacingConfig,
     pacing_fetched_at: Option<Instant>,
@@ -88,6 +99,8 @@ impl McpServer {
             selected_profile_id: None,
             owned_profiles: HashMap::new(),
             profile_meta: HashMap::new(),
+            saved_tab_states: HashMap::new(),
+            profile_aliases: HashMap::new(),
             sessions: HashMap::new(),
             pacing_config: PacingConfig::default(),
             pacing_fetched_at: None,
@@ -126,10 +139,13 @@ impl McpServer {
         if !msg.is_object() {
             return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: expected a JSON object"));
         }
-        let id = msg.get("id").cloned();
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing 'method'"));
+        if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: 'jsonrpc' must be \"2.0\""));
+        }
+        let Some(method) = msg.get("method").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) else {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: missing or empty 'method'"));
         };
+        let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let req_id = id?;
 
@@ -147,19 +163,29 @@ impl McpServer {
     }
 
     pub async fn shutdown(&mut self) {
-        for (profile_id, mut session) in self.sessions.drain() {
-            let keep_open = self.profile_meta.get(&profile_id).is_some_and(|m| m.keep_open);
-            if !(self.owned_profiles.contains_key(&profile_id) && !keep_open) {
+        let owned_profiles: HashMap<String, i64> = self.owned_profiles.drain().collect();
+        let mut sessions: HashMap<String, CdpBrowserSession> = self.sessions.drain().collect();
+        let mut closed_profiles: HashSet<String> = HashSet::new();
+
+        for (profile_id, started_at) in owned_profiles {
+            if self.profile_meta.get(&profile_id).is_some_and(|m| m.keep_open) {
+                continue;
+            }
+            if let Ok(resp) = self.bridge.close_profile_if_instance(&profile_id, started_at).await {
+                if resp.closed && !resp.kept_open {
+                    closed_profiles.insert(profile_id);
+                }
+            }
+        }
+        for (profile_id, mut session) in sessions.drain() {
+            if !closed_profiles.contains(&profile_id) {
                 let _ = session.close_owned_tabs().await;
             }
             session.disconnect().await;
         }
-        for (profile_id, started_at) in self.owned_profiles.drain().collect::<Vec<_>>() {
-            if !self.profile_meta.get(&profile_id).is_some_and(|m| m.keep_open) {
-                let _ = self.bridge.close_profile_if_instance(&profile_id, started_at).await;
-            }
-        }
         self.profile_meta.clear();
+        self.saved_tab_states.clear();
+        self.profile_aliases.clear();
         self.selected_profile_id = None;
     }
 
@@ -189,9 +215,16 @@ impl McpServer {
         }
     }
 
-    fn record_profile_meta(&mut self, id: &str, debug_port: Option<u16>, ws_url: String, keep_open: bool) {
+    fn record_alias(&mut self, alias: &str, canonical_id: &str) {
+        let k = alias.trim();
+        if !k.is_empty() && k != canonical_id {
+            self.profile_aliases.insert(k.to_owned(), canonical_id.to_owned());
+        }
+    }
+
+    fn record_profile_meta(&mut self, id: &str, debug_port: Option<u16>, ws_url: String, keep_open: bool, started_at: Option<i64>) {
         self.selected_profile_id = Some(id.to_owned());
-        self.profile_meta.insert(id.to_owned(), OpenedProfileMeta { debug_port, ws_url, keep_open });
+        self.profile_meta.insert(id.to_owned(), OpenedProfileMeta { debug_port, ws_url, keep_open, started_at });
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
@@ -199,6 +232,8 @@ impl McpServer {
             "antidebrowser_profiles_list" => {
                 let group = opt_str(&args, "group").or_else(|| opt_str(&args, "group_name"));
                 let res = self.bridge.list_profiles(opt_str(&args, "query"), group, opt_bool(&args, "keep_open")).await.map_err(|e| e.to_string())?;
+                for p in &res.profiles { self.record_alias(&p.name, &p.id); }
+                if let Some(ref def) = res.default_agent_profile_id { self.record_alias("default", def); }
                 Ok(tool_json_result(&json!({ "profiles": res.profiles, "default_agent_profile_id": res.default_agent_profile_id })))
             }
             "antidebrowser_profile_create" => {
@@ -212,6 +247,8 @@ impl McpServer {
                 copy_opt_fields(&args, &mut payload, &["name", "proxy_raw", "clear_proxy", "group_name", "tags", "notes", "keep_open", "webrtc_policy"]);
                 let res = self.bridge.update_profile(id, payload).await;
                 let profile = self.map_bridge(id, res).await?;
+                self.record_alias(id, &profile.id);
+                self.record_alias(&profile.name, &profile.id);
                 if let Some(meta) = self.profile_meta.get_mut(&profile.id) {
                     meta.keep_open = profile.keep_open;
                     if profile.keep_open { self.owned_profiles.remove(&profile.id); }
@@ -225,6 +262,7 @@ impl McpServer {
                 let canonical = val.get("profile_id").and_then(Value::as_str).unwrap_or(id);
                 self.owned_profiles.remove(canonical);
                 self.profile_meta.remove(canonical);
+                self.saved_tab_states.remove(canonical);
                 if self.selected_profile_id.as_deref() == Some(canonical) { self.selected_profile_id = None; }
                 Ok(tool_json_result(&val))
             }
@@ -232,32 +270,42 @@ impl McpServer {
                 let target = profile_target(&args, None);
                 let res = self.bridge.open_profile(&target, opt_bool(&args, "headless").unwrap_or(false), opt_bool(&args, "sync_geoip").unwrap_or(false)).await;
                 let opened = self.map_bridge(&target, res).await?;
+                self.record_alias(&target, &opened.profile_id);
+                self.record_alias(&opened.name, &opened.profile_id);
                 self.update_ownership_after_open(&opened);
                 if self.sessions.get(&opened.profile_id).is_some_and(|s| s.ws_url() != opened.ws_url) {
                     self.forget_session(&opened.profile_id).await;
+                    self.saved_tab_states.remove(&opened.profile_id);
                 }
-                self.record_profile_meta(&opened.profile_id, opened.debug_port, opened.ws_url.clone(), opened.keep_open);
+                self.record_profile_meta(&opened.profile_id, opened.debug_port, opened.ws_url.clone(), opened.keep_open, opened.started_at);
                 Ok(tool_json_result(&json!(opened)))
             }
             "antidebrowser_browser_select" => {
                 let target = profile_target(&args, None);
                 let res = self.bridge.profile_status(&target).await;
                 let status = self.map_bridge(&target, res).await?;
+                self.record_alias(&target, &status.profile_id);
+                self.record_alias(&status.name, &status.profile_id);
                 if status.state != "running" {
                     return Err(format!("profile '{}' is not running (state={}); call antidebrowser_browser_open first", status.profile_id, status.state));
                 }
                 let ws_url = status.ws_url.clone().unwrap_or_default();
                 if self.sessions.get(&status.profile_id).is_some_and(|s| ws_url.is_empty() || s.ws_url() != ws_url) {
                     self.forget_session(&status.profile_id).await;
+                    self.saved_tab_states.remove(&status.profile_id);
                 }
-                self.record_profile_meta(&status.profile_id, status.debug_port, ws_url, status.keep_open);
+                self.record_profile_meta(&status.profile_id, status.debug_port, ws_url, status.keep_open, status.started_at);
                 Ok(tool_json_result(&json!({ "selected_profile_id": status.profile_id, "status": status })))
             }
             "antidebrowser_browser_status" => {
                 let default_id = self.bridge.health().await.ok().and_then(|h| h.default_agent_profile_id);
+                if let Some(ref def) = default_id { self.record_alias("default", def); }
                 if let Some(target) = opt_str(&args, "profile_id").or_else(|| opt_str(&args, "profile_name")) {
                     let res = self.bridge.profile_status(target).await;
                     let status = self.map_bridge(target, res).await?;
+                    self.record_alias(target, &status.profile_id);
+                    self.record_alias(&status.name, &status.profile_id);
+                    if let Some(meta) = self.profile_meta.get_mut(&status.profile_id) { meta.keep_open = status.keep_open; }
                     let (tab, owned_tabs, dialog) = self.session_status_snapshot(&status.profile_id);
                     return Ok(tool_json_result(&json!({
                         "selected_profile_id": self.selected_profile_id, "default_agent_profile_id": default_id,
@@ -293,6 +341,7 @@ impl McpServer {
                 self.owned_profiles.remove(&canonical);
                 if closed.closed {
                     self.profile_meta.remove(&canonical);
+                    self.saved_tab_states.remove(&canonical);
                     if self.selected_profile_id.as_deref() == Some(canonical.as_str()) { self.selected_profile_id = None; }
                 }
                 Ok(tool_json_result(&json!(closed)))
@@ -300,7 +349,9 @@ impl McpServer {
             "antidebrowser_credentials_list" => {
                 let target = profile_target(&args, self.selected_profile_id.as_deref());
                 let res = self.bridge.list_credentials(&target).await;
-                Ok(tool_json_result(&json!(self.map_bridge(&target, res).await?)))
+                let creds = self.map_bridge(&target, res).await?;
+                self.record_alias(&target, &creds.profile_id);
+                Ok(tool_json_result(&json!(creds)))
             }
             "antidebrowser_set_pacing" => self.handle_set_pacing(&args).await,
             "browser_fill_credential" => self.handle_fill_credential(&args).await,
@@ -340,18 +391,29 @@ impl McpServer {
 
     async fn handle_fill_credential(&mut self, args: &Value) -> Result<Value, String> {
         let cred_id = req_str(args, "credential_id")?;
-        let explicit = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile_name"));
-        let target = profile_target(args, self.selected_profile_id.as_deref());
+        let raw_target = profile_target(args, self.selected_profile_id.as_deref());
+        let status_res = self.bridge.profile_status(&raw_target).await;
+        let status = self.map_bridge(&raw_target, status_res).await?;
+        let canonical_id = status.profile_id.clone();
+        self.record_alias(&raw_target, &canonical_id);
+        self.record_alias(&status.name, &canonical_id);
+        if status.state != "running" {
+            return Err(format!("profile '{canonical_id}' is not running (state={})", status.state));
+        }
         self.sync_pacing_config(false).await;
 
-        let session_key = if self.sessions.contains_key(&target) {
-            Some(target.clone())
-        } else if explicit.is_none() {
-            self.selected_profile_id.clone().filter(|p| self.sessions.contains_key(p))
-        } else { None };
+        let explicit_tab = opt_str(args, "tab_id").or_else(|| opt_str(args, "target_id")).map(str::to_owned);
+        let target_id = match explicit_tab {
+            Some(tid) => tid,
+            None => self.sessions.get(&canonical_id)
+                .and_then(|s| s.active_target_id().map(str::to_owned))
+                .ok_or_else(|| format!(
+                    "no active tab selected for profile '{canonical_id}'; open or select a tab with browser_tabs (or pass tab_id) before calling browser_fill_credential"
+                ))?,
+        };
 
-        if let Some(s) = session_key.as_ref().and_then(|k| self.sessions.get_mut(k)) {
-            let _ = s.pace_before_action(None).await;
+        if let Some(s) = self.sessions.get_mut(&canonical_id) {
+            let _ = s.pace_before_target(&target_id).await;
         } else if let Some(prev) = self.last_credential_action_at {
             let delay = inter_action_delay(self.pacing_config.effective_mode_for_url(None, self.session_pacing_override));
             if let Some(rem) = delay.checked_sub(prev.elapsed()).filter(|d| !d.is_zero()) {
@@ -359,16 +421,14 @@ impl McpServer {
             }
         }
 
-        let target_id = opt_str(args, "tab_id").or_else(|| opt_str(args, "target_id")).map(str::to_owned)
-            .or_else(|| session_key.as_ref().and_then(|k| self.sessions.get(k)).and_then(|s| s.active_target_id().map(str::to_owned)));
         let res = self.bridge.fill_credential(
-            &target, cred_id, target_id.as_deref(),
+            &canonical_id, cred_id, Some(&target_id),
             opt_str(args, "username_selector"), opt_str(args, "password_selector"),
             opt_bool(args, "submit").unwrap_or(false),
         ).await;
-        let fill_res = self.map_bridge(&target, res).await?;
+        let fill_res = self.map_bridge(&canonical_id, res).await?;
         self.last_credential_action_at = Some(Instant::now());
-        if let Some(s) = session_key.as_ref().and_then(|k| self.sessions.get_mut(k)) { s.mark_action_completed(); }
+        if let Some(s) = self.sessions.get_mut(&canonical_id) { s.mark_action_completed(); }
         Ok(tool_json_result(&json!(fill_res)))
     }
 
@@ -380,6 +440,15 @@ impl McpServer {
         };
         let Some(pid) = self.selected_profile_id.clone() else { return Err(err.into_message()) };
         tracing::info!(%pid, error = %err.into_message(), "CDP connection lost; reconnecting");
+        if let Some(prev_session) = self.sessions.get(&pid) {
+            let active_target_id = prev_session.active_target_id().map(str::to_owned);
+            let owned_tab_ids = prev_session.owned_tab_ids().clone();
+            if active_target_id.is_some() || !owned_tab_ids.is_empty() {
+                let started_at = self.profile_meta.get(&pid).and_then(|m| m.started_at)
+                    .or_else(|| self.owned_profiles.get(&pid).copied());
+                self.saved_tab_states.insert(pid.clone(), SavedTabState { started_at, active_target_id, owned_tab_ids });
+            }
+        }
         self.forget_session(&pid).await;
         self.profile_meta.remove(&pid);
         if is_safe_to_repeat(name, args) {
@@ -392,6 +461,9 @@ impl McpServer {
     async fn run_browser_tool(&mut self, name: &str, args: &Value) -> Result<Value, BrowserToolError> {
         if name == "browser_tabs" {
             let (action, url, index) = (req_str(args, "action")?, opt_str(args, "url").map(str::to_owned), opt_usize(args, "index"));
+            if action == "new" {
+                if let Some(ref u) = url { validate_navigation_url(u, true)?; }
+            }
             let tid = opt_str(args, "tab_id").or_else(|| opt_str(args, "target_id")).map(str::to_owned);
             let session = self.active_cdp_session().await?;
             let out = match action {
@@ -404,12 +476,15 @@ impl McpServer {
             return Ok(tool_json_result(&out));
         }
 
+        if name == "browser_navigate" {
+            validate_navigation_url(req_str(args, "url")?, false)?;
+        }
         let save_path = if name == "browser_take_screenshot" {
             opt_str(args, "path").map(|p| resolve_screenshot_path(&self.bridge.data_dir().join(SCREENSHOTS_DIR), p)).transpose()?
         } else { None };
         let upload_paths = if name == "browser_file_upload" {
             let raw = req_string_array(args, "paths")?;
-            validate_upload_paths(&raw)?;
+            validate_upload_paths_for_data_dir(&raw, Some(self.bridge.data_dir()))?;
             Some(raw)
         } else { None };
 
@@ -448,11 +523,27 @@ impl McpServer {
         if let Some(mut s) = self.sessions.remove(profile_id) { s.disconnect().await; }
     }
 
-    async fn revoke_blocked_profile(&mut self, profile_id: &str) {
-        self.forget_session(profile_id).await;
-        self.profile_meta.remove(profile_id);
-        self.owned_profiles.remove(profile_id);
-        if self.selected_profile_id.as_deref() == Some(profile_id) { self.selected_profile_id = None; }
+    async fn revoke_blocked_profile(&mut self, target: &str) {
+        let trimmed = target.trim();
+        let mut ids: HashSet<String> = HashSet::new();
+        if !trimmed.is_empty() { ids.insert(trimmed.to_owned()); }
+        if let Some(cid) = self.profile_aliases.get(trimmed) {
+            ids.insert(cid.clone());
+        }
+        if trimmed.eq_ignore_ascii_case("default") {
+            if let Some(def) = self.bridge.health().await.ok().and_then(|h| h.default_agent_profile_id) {
+                ids.insert(def);
+            }
+        }
+        for id in ids {
+            self.forget_session(&id).await;
+            self.profile_meta.remove(&id);
+            self.owned_profiles.remove(&id);
+            self.saved_tab_states.remove(&id);
+            if self.selected_profile_id.as_deref() == Some(id.as_str()) {
+                self.selected_profile_id = None;
+            }
+        }
     }
 
     async fn sync_pacing_config(&mut self, force: bool) {
@@ -478,15 +569,20 @@ impl McpServer {
         })?;
         let status_res = self.bridge.profile_status(&pid).await;
         let live_status = self.map_bridge(&pid, status_res).await?;
+        self.record_alias(&live_status.name, &live_status.profile_id);
+        if let Some(meta) = self.profile_meta.get_mut(&pid) {
+            meta.keep_open = live_status.keep_open;
+            if live_status.started_at.is_some() { meta.started_at = live_status.started_at; }
+        }
         self.sync_pacing_config(false).await;
 
         if !self.sessions.contains_key(&pid) {
-            let (ws_url, debug_port) = if let Some(m) = self.profile_meta.get(&pid) {
-                (m.ws_url.clone(), m.debug_port)
+            let (ws_url, debug_port, cached_started_at) = if let Some(m) = self.profile_meta.get(&pid) {
+                (m.ws_url.clone(), m.debug_port, m.started_at)
             } else if live_status.state != "running" {
                 return Err(format!("profile '{pid}' is not running"));
             } else {
-                (live_status.ws_url.unwrap_or_default(), live_status.debug_port)
+                (live_status.ws_url.clone().unwrap_or_default(), live_status.debug_port, live_status.started_at)
             };
 
             let mut session = match CdpBrowserSession::connect(&ws_url, debug_port).await {
@@ -501,7 +597,41 @@ impl McpServer {
             };
             session.set_pacing_config(self.pacing_config.clone());
             session.set_session_pacing_override(self.session_pacing_override);
+            session.set_blocked_data_dir(self.bridge.data_dir().to_path_buf());
+
+            let saved = self.saved_tab_states.remove(&pid);
+            let effective_started_at = live_status.started_at.or(cached_started_at).or_else(|| saved.as_ref().and_then(|s| s.started_at));
+            self.profile_meta.insert(pid.clone(), OpenedProfileMeta {
+                debug_port: live_status.debug_port,
+                ws_url: session.ws_url().to_owned(),
+                keep_open: live_status.keep_open,
+                started_at: effective_started_at,
+            });
+
+            let restore_err = if let Some(saved) = saved {
+                let same_instance = match (saved.started_at, live_status.started_at) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if !same_instance {
+                    saved.active_target_id.map(|tid| {
+                        format!("browser for profile '{pid}' restarted and previously active tab '{tid}' no longer exists; open or select a tab with browser_tabs before continuing")
+                    })
+                } else {
+                    match session.restore_and_verify_tab_state(saved.active_target_id, saved.owned_tab_ids).await {
+                        Ok(()) => None,
+                        Err(CdpSessionError::TabNotFound(tid)) => Some(format!(
+                            "CDP reconnected to profile '{pid}', but previously active tab '{tid}' no longer exists (tab closed or browser restarted); open or select a tab with browser_tabs before continuing"
+                        )),
+                        Err(e) => Some(e.to_string()),
+                    }
+                }
+            } else { None };
+
             self.sessions.insert(pid.clone(), session);
+            if let Some(msg) = restore_err {
+                return Err(msg);
+            }
         }
         self.sessions.get_mut(&pid).ok_or_else(|| "failed to obtain CDP session".into())
     }
@@ -588,7 +718,7 @@ fn tool_error_result(msg: String) -> Value { json!({ "content": [{ "type": "text
 
 fn is_safe_to_repeat(name: &str, args: &Value) -> bool {
     match name {
-        "browser_navigate" | "browser_snapshot" | "browser_take_screenshot" | "browser_wait_for" | "browser_console_messages" => true,
+        "browser_snapshot" | "browser_take_screenshot" | "browser_wait_for" | "browser_console_messages" => true,
         "browser_tabs" => matches!(args.get("action").and_then(Value::as_str), Some("list" | "select")),
         "browser_network_requests" => matches!(args.get("action").and_then(Value::as_str), None | Some("list")),
         _ => false,
@@ -941,6 +1071,8 @@ mod tests {
 
         let missing = std::env::temp_dir().join(format!("adb-no-file-{}", uuid::Uuid::new_v4()));
         assert_err(&call_tool(&mut srv, "browser_file_upload", json!({ "paths": [missing.to_string_lossy()] })).await, "does not exist");
+        let runtime_file = fake.data_dir.join("agent-runtime.json");
+        assert_err(&call_tool(&mut srv, "browser_file_upload", json!({ "paths": [runtime_file.to_string_lossy()] })).await, "protected file");
         let real = std::env::temp_dir().join(format!("adb-real-upload-{}.txt", uuid::Uuid::new_v4()));
         fs::write(&real, b"payload").unwrap();
         assert_eq!(result_json(&call_tool(&mut srv, "browser_file_upload", json!({ "paths": [real.to_string_lossy()] })).await)["uploaded"], true);
@@ -1150,6 +1282,164 @@ mod tests {
         let saved = result_json(&call_tool(&mut srv, "antidebrowser_set_pacing", json!({ "mode": "careful", "domain": "https://Instagram.com/reels", "persist": true })).await);
         assert_eq!((saved["persisted"].as_bool(), saved["domain"].as_str()), (Some(true), Some("instagram.com")));
         assert!(saved["pacing"]["domain_rules"].as_array().unwrap().iter().any(|r| r["domain"] == "instagram.com" && r["mode"] == "careful"));
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_strict_validation_rejects_missing_version_or_method() {
+        let mut srv = test_server();
+        for invalid in [
+            json!({}),
+            json!({ "id": 1 }),
+            json!({ "jsonrpc": "1.0", "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "method": "" }),
+        ] {
+            let resp = srv.handle_message(invalid.clone()).await
+                .unwrap_or_else(|| panic!("must return -32600 error, not swallow {invalid}"));
+            assert_eq!(resp["id"], Value::Null, "invalid request {invalid} must have id=null");
+            assert_eq!(resp["error"]["code"], -32600, "invalid request {invalid} must return -32600");
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_never_repeats_navigate_preserves_tabs_and_errors_if_active_tab_gone() {
+        let (cdp1, current_ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        let t2 = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "about:blank" })).await)["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(t2, "T2");
+
+        // 1. Drop connection on the SAME browser instance: browser_navigate must NOT auto-repeat.
+        cdp1.drop_connections();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let nav_err = call_tool(&mut srv, "browser_navigate", json!({ "url": "https://fake.test/oauth-cb" })).await;
+        assert_err(&nav_err, "not repeated automatically");
+        assert!(!cdp1.methods().contains(&"Page.navigate".into()), "browser_navigate must never be blindly repeated on reconnect");
+
+        // 2. Active tab T2 and owned_tab_ids were preserved after reconnecting to the same instance.
+        let status = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await);
+        assert_eq!(status["active_tab_id"], "T2");
+        assert_eq!(status["owned_tabs"], json!(["T2"]));
+
+        // 3. Now simulate browser restart where T2 disappeared (only T1 exists in cdp2).
+        let cdp2 = FakeCdp::start(FakeCdpOptions::default()).await;
+        *current_ws.lock().unwrap() = Some(cdp2.ws_url.clone());
+        cdp1.drop_connections();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap_err = call_tool(&mut srv, "browser_snapshot", json!({})).await;
+        assert_eq!(snap_err["isError"], true, "must fail explicitly instead of silently snapshotting user's T1");
+        assert!(!cdp2.methods().contains(&"Runtime.evaluate".into()), "must not run snapshot JS on user's tab T1");
+
+        // Subsequent browser_tabs(list) recovers on the reconnected session.
+        let tabs = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(tabs["tabs"][0]["target_id"], "T1");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fill_credential_resolves_default_and_russian_name_and_requires_active_tab() {
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let (ru, enc, cid) = ("Профиль для агентов", "%D0%9F%D1%80%D0%BE%D1%84%D0%B8%D0%BB%D1%8C%20%D0%B4%D0%BB%D1%8F%20%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2", "p_ru_cred");
+        let fake = FakeLocalApi::start_with_pacing(
+            PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![DomainPacingRule { domain: "suno.com".into(), mode: PacingMode::Careful }] },
+            move |route, body| match route {
+            "POST /v1/profiles/default/open" => FakeReply::Json(200, open_response(cid, &ws, true, false, 7)),
+            "GET /v1/profiles/default/status" => FakeReply::Json(200, json!({
+                "profile_id": cid, "name": ru, "state": "running", "debug_port": null, "ws_url": ws, "keep_open": false, "pid": 1, "headless": true
+            })),
+            r if r == format!("GET /v1/profiles/{enc}/status") || r == format!("GET /v1/profiles/{cid}/status") => FakeReply::Json(200, json!({
+                "profile_id": cid, "name": ru, "state": "running", "debug_port": null, "ws_url": ws, "keep_open": false, "pid": 1, "headless": true
+            })),
+            r if r == format!("POST /v1/profiles/{cid}/credentials/cred_1/fill")
+                || r == "POST /v1/profiles/default/credentials/cred_1/fill"
+                || r == format!("POST /v1/profiles/{enc}/credentials/cred_1/fill") => {
+                assert_eq!(body["target_id"].as_str(), Some("T2"), "must pass agent tab T2, not None");
+                FakeReply::Json(200, json!({ "filled": true, "username_filled": true, "password_filled": true, "submitted": false, "origin": "https://suno.com/login", "label": "Suno" }))
+            }
+            r if r == format!("POST /v1/profiles/{cid}/close") => FakeReply::Json(200, close_response(cid, true, false)),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({})).await);
+
+        // Before selecting/opening a tab, browser_fill_credential without tab_id must error explicitly.
+        let no_tab = call_tool(&mut srv, "browser_fill_credential", json!({ "profile_id": "default", "credential_id": "cred_1" })).await;
+        assert_eq!(no_tab["isError"], true, "must refuse to fill credential without selected tab");
+        assert!(fake.requests().iter().all(|(r, _)| !r.contains("/credentials/")), "must not call bridge fill without tab");
+
+        // Open agent tab T2, then fill via "default" and via Russian profile_name.
+        let t2 = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "about:blank" })).await)["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(t2, "T2");
+        cdp.set_target_url(&t2, "https://suno.com/login");
+        assert_eq!(result_json(&call_tool(&mut srv, "browser_fill_credential", json!({ "profile_id": "default", "credential_id": "cred_1" })).await)["filled"], true);
+        let t_pace = Instant::now();
+        assert_eq!(result_json(&call_tool(&mut srv, "browser_fill_credential", json!({ "profile_name": ru, "credential_id": "cred_1" })).await)["filled"], true);
+        assert!(t_pace.elapsed() >= Duration::from_millis(1900), "browser_fill_credential must apply target tab URL pacing (suno.com careful)");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_owned_tabs_when_keep_open_enabled_mid_session() {
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let fake = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, open_response(P1, &ws, true, false, 55)),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, status_response(P1, Some(&ws))),
+            // User turned keep_open=true in UI mid-session, so close returns kept_open=true.
+            "POST /v1/profiles/p1/close" => FakeReply::Json(200, json!({
+                "profile_id": P1, "closed": false, "kept_open": true, "keep_open": true, "instance_changed": false
+            })),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        let t2 = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "about:blank" })).await)["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(t2, "T2");
+
+        srv.shutdown().await;
+        assert_eq!(cdp.closed_targets(), vec!["T2"], "owned tab T2 must be closed when profile stays kept_open on shutdown");
+    }
+
+    #[tokio::test]
+    async fn new_tab_with_url_applies_pacing_and_revoke_blocked_handles_aliases() {
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let bf = blocked.clone();
+        let (ru, enc, cid) = ("Профиль для агентов", "%D0%9F%D1%80%D0%BE%D1%84%D0%B8%D0%BB%D1%8C%20%D0%B4%D0%BB%D1%8F%20%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2", "p_alias_test");
+        let fake = FakeLocalApi::start_with_pacing(
+            PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![DomainPacingRule { domain: "suno.com".into(), mode: PacingMode::Careful }] },
+            move |route, _| {
+                if bf.load(Ordering::SeqCst) && (route.contains(enc) || route.contains("default") || route.contains(cid)) {
+                    return FakeReply::Json(403, json!({ "error": "blocked", "code": "agent_access_blocked" }));
+                }
+                match route {
+                    "POST /v1/profiles/default/open" => FakeReply::Json(200, json!({
+                        "profile_id": cid, "name": ru, "debug_port": null, "ws_url": ws,
+                        "already_open": false, "owned_by_connection": true, "keep_open": false, "headless": true, "started_at": 9
+                    })),
+                    r if r == format!("GET /v1/profiles/{cid}/status") => FakeReply::Json(200, json!({
+                        "profile_id": cid, "name": ru, "state": "running", "debug_port": null, "ws_url": ws, "keep_open": false, "pid": 1, "headless": true
+                    })),
+                    r if r == format!("POST /v1/profiles/{cid}/close") => FakeReply::Json(200, close_response(cid, true, false)),
+                    _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+                }
+            },
+        ).await;
+
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({})).await);
+        // Prime last_action_at with a click, then open new tab to suno.com -> must wait careful delay (~2s).
+        result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
+        let t0 = Instant::now();
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "https://suno.com/create" })).await);
+        assert!(t0.elapsed() >= Duration::from_millis(1900), "browser_tabs(new, url=suno.com) must enforce careful pacing");
+
+        // Block profile mid-session and trigger 403 via Russian profile_name alias -> must revoke canonical session/selection!
+        blocked.store(true, Ordering::SeqCst);
+        assert_err(&call_tool(&mut srv, "antidebrowser_credentials_list", json!({ "profile_name": ru })).await, "agent_access_blocked");
+        assert!(result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await)["selected_profile_id"].is_null());
         srv.shutdown().await;
     }
 }

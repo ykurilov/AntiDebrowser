@@ -119,6 +119,8 @@ pub struct ProfileStatusResponse {
     pub pid: Option<u32>,
     #[serde(default)]
     pub headless: Option<bool>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
 }
 
 pub struct LocalApiBridge {
