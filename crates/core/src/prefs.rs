@@ -44,33 +44,105 @@ const RESTORABLE_SESSION_PATHS: &[&str] = &[
 ];
 
 const CLOSE_CLEANUP_HISTORY_PATHS: &[&str] = &[
+    // Standard Chromium history databases (+ SQLite journal/WAL/SHM sidecars)
     "Default/History",
     "Default/History-journal",
+    "Default/History-wal",
+    "Default/History-shm",
     "Default/Visited Links",
     "Default/Top Sites",
     "Default/Top Sites-journal",
+    "Default/Top Sites-wal",
+    "Default/Top Sites-shm",
     "Default/Shortcuts",
     "Default/Shortcuts-journal",
+    "Default/Shortcuts-wal",
+    "Default/Shortcuts-shm",
     "Default/Favicons",
     "Default/Favicons-journal",
+    "Default/Favicons-wal",
+    "Default/Favicons-shm",
     "Default/Network Action Predictor",
     "Default/Network Action Predictor-journal",
+    "Default/Network Action Predictor-wal",
+    "Default/Network Action Predictor-shm",
     "Default/Media History",
     "Default/Media History-journal",
+    "Default/Media History-wal",
+    "Default/Media History-shm",
+    // Hidden Chromium 155 databases & caches storing visited domains / network history
+    "Default/DIPS",
+    "Default/DIPS-journal",
+    "Default/DIPS-wal",
+    "Default/DIPS-shm",
+    "Default/Network/Network Persistent State",
+    "Default/Network/Reporting and NEL",
+    "Default/Network/Reporting and NEL-journal",
+    "Default/Network/Reporting and NEL-wal",
+    "Default/Network/Reporting and NEL-shm",
+    "Default/Network/TransportSecurity",
+    "Default/Network/SCT Auditing Pending Reports",
+    "Default/MediaDeviceSalts",
+    "Default/MediaDeviceSalts-journal",
+    "Default/MediaDeviceSalts-wal",
+    "Default/MediaDeviceSalts-shm",
+    "segmentation_platform",
+    "Default/Segmentation Platform",
+    "Default/Site Characteristics Database",
+    "Default/shared_proto_db",
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/annotated_page_contents_db",
+    "Default/annotated_page_contents_db-journal",
+    "Default/annotated_page_contents_db-wal",
+    "Default/annotated_page_contents_db-shm",
+    "Default/declarative_performance_observer.db",
+    "Default/declarative_performance_observer.db-journal",
+    "Default/declarative_performance_observer.db-wal",
+    "Default/declarative_performance_observer.db-shm",
+    "Default/heavy_ad_intervention_opt_out.db",
+    "Default/heavy_ad_intervention_opt_out.db-journal",
+    "Default/heavy_ad_intervention_opt_out.db-wal",
+    "Default/heavy_ad_intervention_opt_out.db-shm",
+    "Default/ServerCertificate",
+    "Default/ServerCertificate-journal",
+    "Default/ServerCertificate-wal",
+    "Default/ServerCertificate-shm",
+    "Default/PersistentOriginTrials",
+    "Default/VideoDecodeStats",
+    "Default/WebrtcVideoStats",
+    "Default/BudgetDatabase",
+    "Default/optimization_guide_hint_cache_store",
+    "Default/Feature Engagement Tracker",
+    "Default/chrome_cart_db",
+    "Default/commerce_subscription_db",
+    "Default/discount_infos_db",
+    "Default/discounts_db",
+    "Default/parcel_tracking_db",
 ];
 
 const CLOSE_CLEANUP_COOKIES_PATHS: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
+    "Default/Network/Cookies-wal",
+    "Default/Network/Cookies-shm",
     "Default/Network/TransportSecurity",
     "Default/Network/Trust Tokens",
     "Default/Network/Trust Tokens-journal",
+    "Default/Network/Trust Tokens-wal",
+    "Default/Network/Trust Tokens-shm",
     "Default/Cookies",
     "Default/Cookies-journal",
+    "Default/Cookies-wal",
+    "Default/Cookies-shm",
 ];
 
 const CLOSE_CLEANUP_SITE_STORAGE_PATHS: &[&str] = &[
     "Default/Local Storage",
+    "Default/LocalStorage",
+    "Default/LocalStorage-journal",
+    "Default/LocalStorage-wal",
+    "Default/LocalStorage-shm",
     "Default/Session Storage",
     "Default/IndexedDB",
     "Default/Service Worker",
@@ -80,6 +152,32 @@ const CLOSE_CLEANUP_SITE_STORAGE_PATHS: &[&str] = &[
     "Default/blob_storage",
     "Default/Shared Dictionary",
     "Default/Storage",
+    "Default/Platform Notifications",
+    "Default/GCM Store",
+];
+
+const PREFS_HISTORY_EXCEPTION_KEYS: &[&str] = &[
+    "site_engagement",
+    "media_engagement",
+    "app_banner",
+    "client_hints",
+    "important_site_info",
+    "https_enforced",
+    "installed_web_app_metadata",
+    "permission_autoblocking_data",
+    "ssl_cert_decisions",
+];
+
+const PREFS_HISTORY_ROOT_KEYS: &[&str] = &[
+    "zerosuggest",
+    "https_upgrade_navigations",
+    "domain_diversity",
+];
+
+const PREFS_COOKIES_EXCEPTION_KEYS: &[&str] = &[
+    "fedcm_idp_signin",
+    "storage_access",
+    "top_level_storage_access",
 ];
 
 /// Atomically writes `bytes` to `path` via a unique temporary file in the same directory,
@@ -285,7 +383,8 @@ pub fn clean_post_stop_caches(user_data_dir: &Path) {
 
 /// Applies the profile's optional post-close cleanup policy after Chromium has stopped.
 ///
-/// Never touches `Default/Preferences`, `Default/Secure Preferences`, `Local State`,
+/// Surgically prunes only selected domain-tracking keys inside `Default/Preferences` (via atomic
+/// write, never deleting the file). Never touches `Default/Secure Preferences`, `Local State`,
 /// or `_antidebrowser_stealth`.
 pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPolicy) {
     if !policy.is_any_enabled() {
@@ -313,6 +412,100 @@ pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPol
     if policy.clear_site_storage {
         for rel in CLOSE_CLEANUP_SITE_STORAGE_PATHS {
             remove_path_best_effort(&user_data_dir.join(rel), "close cleanup site storage");
+        }
+    }
+
+    prune_preferences_for_close_cleanup(user_data_dir, policy);
+}
+
+fn prune_preferences_for_close_cleanup(user_data_dir: &Path, policy: &CloseCleanupPolicy) {
+    if !(policy.clear_history || policy.clear_cookies || policy.clear_tabs) {
+        return;
+    }
+
+    let prefs_path = user_data_dir.join("Default/Preferences");
+    let Ok(meta) = fs::symlink_metadata(&prefs_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+
+    let Ok(raw) = fs::read(&prefs_path) else {
+        return;
+    };
+    let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+
+    let mut changed = false;
+
+    if policy.clear_history {
+        for key in PREFS_HISTORY_ROOT_KEYS {
+            if root.remove(*key).is_some() {
+                changed = true;
+            }
+        }
+        if let Some(profile_obj) = root.get_mut("profile").and_then(Value::as_object_mut) {
+            if profile_obj.remove("last_engagement_time").is_some() {
+                changed = true;
+            }
+            if let Some(exceptions) = profile_obj
+                .get_mut("content_settings")
+                .and_then(Value::as_object_mut)
+                .and_then(|cs| cs.get_mut("exceptions"))
+                .and_then(Value::as_object_mut)
+            {
+                for key in PREFS_HISTORY_EXCEPTION_KEYS {
+                    if exceptions.remove(*key).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if policy.clear_cookies {
+        if let Some(exceptions) = root
+            .get_mut("profile")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("content_settings"))
+            .and_then(Value::as_object_mut)
+            .and_then(|cs| cs.get_mut("exceptions"))
+            .and_then(Value::as_object_mut)
+        {
+            for key in PREFS_COOKIES_EXCEPTION_KEYS {
+                if exceptions.remove(*key).is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if policy.clear_tabs && root.remove("sessions").is_some() {
+        changed = true;
+    }
+
+    if !changed {
+        return;
+    }
+
+    match serialize_prefs(&root) {
+        Ok(encoded) => {
+            if let Err(err) = write_file_atomic(&prefs_path, &encoded) {
+                tracing::debug!(
+                    path = %prefs_path.display(),
+                    error = %err,
+                    "failed to write pruned Preferences during post-stop cleanup"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                path = %prefs_path.display(),
+                error = %err,
+                "failed to serialize pruned Preferences during post-stop cleanup"
+            );
         }
     }
 }
@@ -653,20 +846,71 @@ mod tests {
             "Default/Preferences",
             "Default/Secure Preferences",
             "_antidebrowser_stealth/manifest.json",
-            // History artifacts
+            // History artifacts (+ SQLite sidecars and hidden Chromium 155 domain stores)
             "Default/History",
             "Default/History-journal",
+            "Default/History-wal",
+            "Default/History-shm",
             "Default/Visited Links",
             "Default/Top Sites",
             "Default/Top Sites-journal",
+            "Default/Top Sites-wal",
+            "Default/Top Sites-shm",
             "Default/Shortcuts",
             "Default/Shortcuts-journal",
+            "Default/Shortcuts-wal",
+            "Default/Shortcuts-shm",
             "Default/Favicons",
             "Default/Favicons-journal",
+            "Default/Favicons-wal",
+            "Default/Favicons-shm",
             "Default/Network Action Predictor",
             "Default/Network Action Predictor-journal",
+            "Default/Network Action Predictor-wal",
+            "Default/Network Action Predictor-shm",
             "Default/Media History",
             "Default/Media History-journal",
+            "Default/Media History-wal",
+            "Default/Media History-shm",
+            "Default/DIPS",
+            "Default/DIPS-journal",
+            "Default/DIPS-wal",
+            "Default/DIPS-shm",
+            "Default/Network/Network Persistent State",
+            "Default/Network/Reporting and NEL",
+            "Default/Network/Reporting and NEL-journal",
+            "Default/Network/Reporting and NEL-wal",
+            "Default/Network/Reporting and NEL-shm",
+            "Default/Network/SCT Auditing Pending Reports",
+            "Default/MediaDeviceSalts",
+            "Default/MediaDeviceSalts-journal",
+            "Default/MediaDeviceSalts-wal",
+            "Default/MediaDeviceSalts-shm",
+            "segmentation_platform/ukm_db",
+            "Default/Segmentation Platform/SegmentInfoDB/CURRENT",
+            "Default/Site Characteristics Database/CURRENT",
+            "Default/shared_proto_db/CURRENT",
+            "Default/Cache/Cache_Data/index",
+            "Default/Code Cache/js/index",
+            "Default/annotated_page_contents_db",
+            "Default/annotated_page_contents_db-wal",
+            "Default/declarative_performance_observer.db",
+            "Default/declarative_performance_observer.db-wal",
+            "Default/heavy_ad_intervention_opt_out.db",
+            "Default/heavy_ad_intervention_opt_out.db-wal",
+            "Default/ServerCertificate",
+            "Default/ServerCertificate-wal",
+            "Default/PersistentOriginTrials/CURRENT",
+            "Default/VideoDecodeStats/CURRENT",
+            "Default/WebrtcVideoStats/CURRENT",
+            "Default/BudgetDatabase/CURRENT",
+            "Default/optimization_guide_hint_cache_store/CURRENT",
+            "Default/Feature Engagement Tracker/EventDB/CURRENT",
+            "Default/chrome_cart_db/CURRENT",
+            "Default/commerce_subscription_db/CURRENT",
+            "Default/discount_infos_db/CURRENT",
+            "Default/discounts_db/CURRENT",
+            "Default/parcel_tracking_db/CURRENT",
             // Tab/session artifacts
             "Default/Sessions/Session_1",
             "Default/Current Session",
@@ -676,13 +920,23 @@ mod tests {
             // Cookies & auth artifacts
             "Default/Network/Cookies",
             "Default/Network/Cookies-journal",
+            "Default/Network/Cookies-wal",
+            "Default/Network/Cookies-shm",
             "Default/Network/TransportSecurity",
             "Default/Network/Trust Tokens",
             "Default/Network/Trust Tokens-journal",
+            "Default/Network/Trust Tokens-wal",
+            "Default/Network/Trust Tokens-shm",
             "Default/Cookies",
             "Default/Cookies-journal",
+            "Default/Cookies-wal",
+            "Default/Cookies-shm",
             // Site storage artifacts
             "Default/Local Storage/leveldb/000001.ldb",
+            "Default/LocalStorage",
+            "Default/LocalStorage-journal",
+            "Default/LocalStorage-wal",
+            "Default/LocalStorage-shm",
             "Default/Session Storage/000001.ldb",
             "Default/IndexedDB/https_example.com_0.indexeddb.leveldb/CURRENT",
             "Default/Service Worker/Database/CURRENT",
@@ -692,6 +946,8 @@ mod tests {
             "Default/blob_storage/abc",
             "Default/Shared Dictionary/db",
             "Default/Storage/ext/data",
+            "Default/Platform Notifications/CURRENT",
+            "Default/GCM Store/Encryption/CURRENT",
         ];
 
         for rel in files {
@@ -728,6 +984,7 @@ mod tests {
         assert!(has_restorable_session(root));
         assert!(root.join("Default/Network/Cookies").is_file());
         assert!(root.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+        assert!(root.join("Default/LocalStorage").is_file());
     }
 
     #[test]
@@ -750,13 +1007,18 @@ mod tests {
                 "history artifact '{rel}' should be deleted"
             );
         }
+        assert!(!root.join("segmentation_platform/ukm_db").exists());
         assert_protected_files_intact(root);
         assert!(has_restorable_session(root), "sessions must remain intact");
         assert!(root.join("Default/Network/Cookies").is_file(), "cookies must remain intact");
         assert!(root.join("Default/Cookies").is_file(), "legacy cookies must remain intact");
         assert!(
             root.join("Default/Local Storage/leveldb/000001.ldb").is_file(),
-            "site storage must remain intact"
+            "legacy Local Storage must remain intact"
+        );
+        assert!(
+            root.join("Default/LocalStorage").is_file(),
+            "SQLite LocalStorage must remain intact"
         );
     }
 
@@ -806,6 +1068,7 @@ mod tests {
         assert!(root.join("Default/History").is_file());
         assert!(has_restorable_session(root));
         assert!(root.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+        assert!(root.join("Default/LocalStorage").is_file());
     }
 
     #[test]
@@ -825,9 +1088,150 @@ mod tests {
         for rel in CLOSE_CLEANUP_SITE_STORAGE_PATHS {
             assert!(!root.join(rel).exists(), "site storage '{rel}' should be deleted");
         }
+        assert!(!root.join("Default/LocalStorage").exists());
+        assert!(!root.join("Default/LocalStorage-wal").exists());
+        assert!(!root.join("Default/LocalStorage-shm").exists());
+        assert!(!root.join("Default/Local Storage").exists());
         assert_protected_files_intact(root);
         assert!(root.join("Default/History").is_file());
         assert!(has_restorable_session(root));
         assert!(root.join("Default/Network/Cookies").is_file());
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_prunes_preferences_surgically_and_keeps_protected_files_untouched() {
+        let tmp = TempDirGuard::new("cleanup-prefs-surgical");
+        let root = tmp.path();
+        let default_dir = root.join("Default");
+        let stealth_dir = root.join("_antidebrowser_stealth");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&stealth_dir).unwrap();
+
+        let local_state_raw = r#"{"os_crypt":{"encrypted_key":"keep"}}"#;
+        let secure_prefs_raw = r#"{"protection":{"macs":{"profile":"keep"}}}"#;
+        let stealth_raw = r#"{"manifest_version":3,"name":"stealth"}"#;
+        fs::write(root.join("Local State"), local_state_raw).unwrap();
+        fs::write(default_dir.join("Secure Preferences"), secure_prefs_raw).unwrap();
+        fs::write(stealth_dir.join("manifest.json"), stealth_raw).unwrap();
+
+        let initial_prefs = serde_json::json!({
+            "profile": {
+                "exit_type": "Normal",
+                "exited_cleanly": true,
+                "last_engagement_time": "13370000000000000",
+                "content_settings": {
+                    "exceptions": {
+                        "site_engagement": {"https://reddit.com,*": {"setting": {"rawScore": 12.0}}},
+                        "media_engagement": {"https://pixelscan.net,*": {"setting": {}}},
+                        "app_banner": {"https://browserscan.net,*": {"setting": {}}},
+                        "client_hints": {"https://whatismyip.com,*": {"setting": {}}},
+                        "important_site_info": {"https://reddit.com,*": {"setting": {}}},
+                        "https_enforced": {"https://reddit.com,*": {"setting": {}}},
+                        "installed_web_app_metadata": {"https://reddit.com,*": {"setting": {}}},
+                        "permission_autoblocking_data": {"https://reddit.com,*": {"setting": {}}},
+                        "ssl_cert_decisions": {"https://reddit.com,*": {"setting": {}}},
+                        "fedcm_idp_signin": {"https://accounts.example.com,*": {"setting": 1}},
+                        "storage_access": {"https://reddit.com,*": {"setting": 1}},
+                        "top_level_storage_access": {"https://reddit.com,*": {"setting": 1}},
+                        "notifications": {"https://keep.example.com,*": {"setting": 1}}
+                    }
+                }
+            },
+            "zerosuggest": {"cachedresults": "reddit.com"},
+            "https_upgrade_navigations": {"reddit.com": 1},
+            "domain_diversity": {"last_reporting_timestamp": "123"},
+            "sessions": {"session_data_status": 3},
+            "webrtc": {"ip_handling_policy": "disable_non_proxied_udp"},
+            "intl": {"accept_languages": "en-US,en"},
+            "signin": {"allowed_on_next_startup": false},
+            "extensions": {"settings": {"ext1": {}}}
+        });
+        let prefs_path = default_dir.join("Preferences");
+        fs::write(&prefs_path, serde_json::to_vec(&initial_prefs).unwrap()).unwrap();
+
+        // 1. clear_history: true only -> prunes history keys, keeps cookie/tab/profile keys.
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_history: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+
+        let after_history: Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        let ex = after_history["profile"]["content_settings"]["exceptions"]
+            .as_object()
+            .expect("exceptions object must remain");
+        for removed in PREFS_HISTORY_EXCEPTION_KEYS {
+            assert!(!ex.contains_key(*removed), "exception '{removed}' must be removed");
+        }
+        assert!(after_history["profile"].get("last_engagement_time").is_none());
+        for removed in PREFS_HISTORY_ROOT_KEYS {
+            assert!(after_history.get(*removed).is_none(), "root key '{removed}' must be removed");
+        }
+        assert!(ex.contains_key("fedcm_idp_signin"), "fedcm_idp_signin must remain when clear_cookies=false");
+        assert!(ex.contains_key("storage_access"), "storage_access must remain when clear_cookies=false");
+        assert!(
+            ex.contains_key("top_level_storage_access"),
+            "top_level_storage_access must remain when clear_cookies=false"
+        );
+        assert!(ex.contains_key("notifications"), "unrelated exception must remain");
+        assert!(after_history.get("sessions").is_some(), "sessions must remain when clear_tabs=false");
+        assert_eq!(after_history["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert_eq!(after_history["intl"]["accept_languages"], "en-US,en");
+        assert_eq!(after_history["signin"]["allowed_on_next_startup"], false);
+        assert_eq!(after_history["profile"]["exit_type"], "Normal");
+        assert_eq!(after_history["profile"]["exited_cleanly"], true);
+        assert_eq!(after_history["extensions"]["settings"]["ext1"], serde_json::json!({}));
+
+        // 2. clear_cookies: true -> prunes cookie-related exceptions, keeps sessions & core settings.
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_cookies: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+        let after_cookies: Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        let ex = after_cookies["profile"]["content_settings"]["exceptions"]
+            .as_object()
+            .unwrap();
+        for removed in PREFS_COOKIES_EXCEPTION_KEYS {
+            assert!(!ex.contains_key(*removed), "cookie exception '{removed}' must be removed");
+        }
+        assert!(ex.contains_key("notifications"));
+        assert!(after_cookies.get("sessions").is_some());
+
+        // 3. All flags enabled -> also prunes sessions, never deletes Preferences or touches protected files.
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_history: true,
+                clear_tabs: true,
+                clear_cookies: true,
+                clear_site_storage: true,
+            },
+        );
+        assert!(prefs_path.is_file(), "Default/Preferences must NEVER be deleted");
+        let after_all: Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert!(after_all.get("sessions").is_none(), "sessions must be removed when clear_tabs=true");
+        assert_eq!(after_all["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert_eq!(after_all["intl"]["accept_languages"], "en-US,en");
+        assert_eq!(after_all["signin"]["allowed_on_next_startup"], false);
+        assert_eq!(after_all["profile"]["exit_type"], "Normal");
+
+        // Protected files must remain byte-for-byte untouched under every flag combination.
+        assert_eq!(fs::read_to_string(root.join("Local State")).unwrap(), local_state_raw);
+        assert_eq!(
+            fs::read_to_string(default_dir.join("Secure Preferences")).unwrap(),
+            secure_prefs_raw
+        );
+        assert_eq!(
+            fs::read_to_string(stealth_dir.join("manifest.json")).unwrap(),
+            stealth_raw
+        );
     }
 }

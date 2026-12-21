@@ -1017,6 +1017,12 @@ impl Launcher {
 
         // 5. Spawn background post-stop cache cleanup with a completion barrier in `cache_clears`.
         self.spawn_post_stop_cache_clear(profile_id.to_owned(), user_data_dir);
+        if profile_opt
+            .as_ref()
+            .is_some_and(|p| p.close_cleanup.is_any_enabled())
+        {
+            self.wait_for_cache_clear(profile_id).await;
+        }
 
         self.broadcast_status(ProfileRuntimeView {
             profile_id: profile_id.to_owned(),
@@ -1181,6 +1187,10 @@ impl Launcher {
                 Ok(None) => {
                     let _ = self.store.delete_launch(&launch.profile_id);
                     self.release_debug_port(launch.debug_port);
+                    self.spawn_post_stop_cache_clear(
+                        launch.profile_id.clone(),
+                        PathBuf::from(&launch.user_data_dir),
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(
