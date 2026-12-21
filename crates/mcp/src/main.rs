@@ -3,8 +3,8 @@
 //! Strict stdio discipline:
 //! - stdout is reserved EXCLUSIVELY for newline-delimited JSON-RPC 2.0 responses.
 //! - All tracing/diagnostic logs go strictly to stderr.
-//! - On stdin EOF, shuts down cleanly and closes ONLY profiles owned by this MCP connection
-//!   (never closing `keep_open` or user-opened profiles).
+//! - On stdin EOF, SIGTERM or SIGINT, shuts down cleanly and closes ONLY profiles owned by this
+//!   MCP connection (never closing `keep_open`, user-opened or since-relaunched profiles).
 
 use antidebrowser_mcp::protocol::McpServer;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,9 +18,19 @@ async fn main() {
     let stdin = io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let mut stdout = io::stdout();
+    let stop_signal = termination_signal();
+    tokio::pin!(stop_signal);
 
     loop {
-        match lines.next_line().await {
+        // `next_line` is cancel-safe, so a signal never loses a partially read request.
+        let next = tokio::select! {
+            next = lines.next_line() => next,
+            signal = &mut stop_signal => {
+                tracing::debug!(signal, "termination signal received; shutting down antidebrowser-mcp");
+                break;
+            }
+        };
+        match next {
             Ok(Some(line)) => {
                 if let Some(reply) = server.handle_line(&line).await {
                     if let Err(err) = stdout.write_all(reply.as_bytes()).await {
@@ -49,6 +59,38 @@ async fn main() {
     }
 
     server.shutdown().await;
+}
+
+/// Resolves with the signal name on SIGTERM or SIGINT (Ctrl+C).
+async fn termination_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt() => "SIGINT",
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot listen for SIGTERM; only SIGINT will stop the server");
+                interrupt().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        interrupt().await;
+        "SIGINT"
+    }
+}
+
+/// Waits for Ctrl+C; if the handler cannot be installed, never resolves (stdin EOF still works).
+async fn interrupt() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "cannot listen for SIGINT");
+        std::future::pending::<()>().await;
+    }
 }
 
 fn init_stderr_logging() {

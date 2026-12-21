@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use antidebrowser_core::local_api::{
     default_data_dir, read_runtime_descriptor, ProfileWithRuntime, RuntimeDescriptor,
 };
+use antidebrowser_core::profile_id::generate_profile_id;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,6 +35,14 @@ pub enum BridgeError {
     LaunchFailed(String),
     #[error("HTTP transport error: {0}")]
     Http(String),
+    /// The request never reached the local API (connection refused before sending);
+    /// retrying is always safe.
+    #[error("could not connect to local API: {0}")]
+    ConnectFailed(String),
+    /// The request may already have been processed (timeout or broken connection after sending);
+    /// non-idempotent requests must NOT be retried.
+    #[error("local API transport failed after request was sent: {0}")]
+    TransportAfterSend(String),
     #[error("local API error ({status}, code={code}): {message}")]
     Api {
         status: u16,
@@ -63,6 +72,9 @@ pub struct OpenProfileResponse {
     pub owned_by_connection: bool,
     pub keep_open: bool,
     pub headless: bool,
+    /// Identifies the running browser instance; used to avoid closing a later relaunch.
+    #[serde(default)]
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -71,6 +83,9 @@ pub struct CloseProfileResponse {
     pub closed: bool,
     pub kept_open: bool,
     pub keep_open: bool,
+    /// `true` when a different browser instance is running than the one the caller expected.
+    #[serde(default)]
+    pub instance_changed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,6 +107,7 @@ pub struct LocalApiBridge {
     no_autostart: bool,
     client: reqwest::Client,
     cached_descriptor: Option<RuntimeDescriptor>,
+    api_timeout: Duration,
 }
 
 impl LocalApiBridge {
@@ -126,6 +142,7 @@ impl LocalApiBridge {
             no_autostart,
             client,
             cached_descriptor: None,
+            api_timeout: DEFAULT_API_TIMEOUT,
         }
     }
 
@@ -260,10 +277,7 @@ impl LocalApiBridge {
             .await
         {
             Ok(v) => Ok(v),
-            Err(BridgeError::Http(_))
-            | Err(BridgeError::Api {
-                status: 401, ..
-            }) => {
+            Err(err) if is_safe_to_retry(&method, &err) => {
                 // Descriptor may have rotated after an app restart; refresh once and retry.
                 self.cached_descriptor = None;
                 let fresh = self.ensure_ready().await?;
@@ -293,14 +307,26 @@ impl LocalApiBridge {
 
         let resp = tokio::time::timeout(timeout, req.send())
             .await
-            .map_err(|_| BridgeError::Http(format!("request timed out: {path_and_query}")))?
-            .map_err(|e| BridgeError::Http(e.to_string()))?;
+            .map_err(|_| {
+                BridgeError::TransportAfterSend(format!("request timed out: {path_and_query}"))
+            })?
+            .map_err(|e| {
+                if e.is_connect() {
+                    BridgeError::ConnectFailed(e.to_string())
+                } else {
+                    BridgeError::TransportAfterSend(e.to_string())
+                }
+            })?;
 
         let status = resp.status();
         let text = tokio::time::timeout(timeout, resp.text())
             .await
-            .map_err(|_| BridgeError::Http(format!("reading response timed out: {path_and_query}")))?
-            .map_err(|e| BridgeError::Http(e.to_string()))?;
+            .map_err(|_| {
+                BridgeError::TransportAfterSend(format!(
+                    "reading response timed out: {path_and_query}"
+                ))
+            })?
+            .map_err(|e| BridgeError::TransportAfterSend(e.to_string()))?;
 
         let parsed: Value = serde_json::from_str(&text)
             .map_err(|e| BridgeError::InvalidJson(format!("{e}: {text}")))?;
@@ -361,15 +387,27 @@ impl LocalApiBridge {
         };
 
         let v = self
-            .request_json(Method::GET, &path, None, DEFAULT_API_TIMEOUT)
+            .request_json(Method::GET, &path, None, self.api_timeout)
             .await?;
         let profiles_val = v.get("profiles").cloned().unwrap_or_else(|| json!([]));
         serde_json::from_value(profiles_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
     }
 
-    pub async fn create_profile(&mut self, payload: Value) -> Result<ProfileWithRuntime, BridgeError> {
+    /// Creates a profile. A client-side `id` is assigned before the first send so a retried
+    /// request can never produce a duplicate profile.
+    pub async fn create_profile(
+        &mut self,
+        mut payload: Value,
+    ) -> Result<ProfileWithRuntime, BridgeError> {
+        let has_id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_id {
+            payload["id"] = Value::String(generate_profile_id());
+        }
         let v = self
-            .request_json(Method::POST, "/v1/profiles", Some(payload), DEFAULT_API_TIMEOUT)
+            .request_json(Method::POST, "/v1/profiles", Some(payload), self.api_timeout)
             .await?;
         let prof_val = v.get("profile").cloned().unwrap_or(v);
         serde_json::from_value(prof_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
@@ -382,7 +420,7 @@ impl LocalApiBridge {
     ) -> Result<ProfileWithRuntime, BridgeError> {
         let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
         let v = self
-            .request_json(Method::PATCH, &path, Some(payload), DEFAULT_API_TIMEOUT)
+            .request_json(Method::PATCH, &path, Some(payload), self.api_timeout)
             .await?;
         let prof_val = v.get("profile").cloned().unwrap_or(v);
         serde_json::from_value(prof_val).map_err(|e| BridgeError::InvalidJson(e.to_string()))
@@ -390,7 +428,7 @@ impl LocalApiBridge {
 
     pub async fn delete_profile(&mut self, profile_id: &str) -> Result<Value, BridgeError> {
         let path = format!("/v1/profiles/{}", encode_path_segment(profile_id));
-        self.request_json(Method::DELETE, &path, None, DEFAULT_API_TIMEOUT)
+        self.request_json(Method::DELETE, &path, None, self.api_timeout)
             .await
     }
 
@@ -416,9 +454,28 @@ impl LocalApiBridge {
         &mut self,
         profile_id: &str,
     ) -> Result<CloseProfileResponse, BridgeError> {
+        self.close_profile_with_body(profile_id, json!({})).await
+    }
+
+    /// Closes the profile only if the running instance is still the one started at `started_at`;
+    /// a relaunch by the user is left untouched (`instance_changed = true`).
+    pub async fn close_profile_if_instance(
+        &mut self,
+        profile_id: &str,
+        started_at: i64,
+    ) -> Result<CloseProfileResponse, BridgeError> {
+        self.close_profile_with_body(profile_id, json!({ "expected_started_at": started_at }))
+            .await
+    }
+
+    async fn close_profile_with_body(
+        &mut self,
+        profile_id: &str,
+        body: Value,
+    ) -> Result<CloseProfileResponse, BridgeError> {
         let path = format!("/v1/profiles/{}/close", encode_path_segment(profile_id));
         let v = self
-            .request_json(Method::POST, &path, Some(json!({})), DEFAULT_API_TIMEOUT)
+            .request_json(Method::POST, &path, Some(body), self.api_timeout)
             .await?;
         serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
     }
@@ -429,9 +486,19 @@ impl LocalApiBridge {
     ) -> Result<ProfileStatusResponse, BridgeError> {
         let path = format!("/v1/profiles/{}/status", encode_path_segment(profile_id));
         let v = self
-            .request_json(Method::GET, &path, None, DEFAULT_API_TIMEOUT)
+            .request_json(Method::GET, &path, None, self.api_timeout)
             .await?;
         serde_json::from_value(v).map_err(|e| BridgeError::InvalidJson(e.to_string()))
+    }
+}
+
+/// Retry only when the server certainly did not process the request (`401`, connect failure),
+/// or when a lost response can be re-read safely (`GET`).
+fn is_safe_to_retry(method: &Method, err: &BridgeError) -> bool {
+    match err {
+        BridgeError::Api { status: 401, .. } | BridgeError::ConnectFailed(_) => true,
+        BridgeError::TransportAfterSend(_) => *method == Method::GET,
+        _ => false,
     }
 }
 
@@ -485,4 +552,93 @@ fn find_app_bundle() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{fake_profile_json, FakeLocalApi, FakeReply};
+
+    const CREATE: &str = "POST /v1/profiles";
+
+    #[tokio::test]
+    async fn create_profile_is_not_resent_after_read_timeout() {
+        let fake = FakeLocalApi::start(|_, _| FakeReply::Hang).await;
+        let mut bridge = LocalApiBridge::new(fake.data_dir.clone(), true);
+        bridge.api_timeout = Duration::from_millis(400);
+
+        let err = bridge
+            .create_profile(json!({ "name": "Once" }))
+            .await
+            .expect_err("hanging create must fail");
+        assert!(
+            matches!(err, BridgeError::TransportAfterSend(_)),
+            "unexpected error: {err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fake.count(CREATE),
+            1,
+            "POST /v1/profiles must not be retried after it was sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_profile_is_not_resent_after_dropped_connection() {
+        let fake = FakeLocalApi::start(|_, _| FakeReply::Drop).await;
+        let mut bridge = LocalApiBridge::new(fake.data_dir.clone(), true);
+
+        let err = bridge
+            .create_profile(json!({ "name": "Once" }))
+            .await
+            .expect_err("dropped create must fail");
+        assert!(
+            matches!(err, BridgeError::TransportAfterSend(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(fake.count(CREATE), 1);
+    }
+
+    #[tokio::test]
+    async fn create_profile_sends_client_generated_id() {
+        let fake = FakeLocalApi::start(|_, body| {
+            let id = body["id"].as_str().unwrap_or("p_missing").to_owned();
+            FakeReply::Json(201, fake_profile_json(&id))
+        })
+        .await;
+        let mut bridge = LocalApiBridge::new(fake.data_dir.clone(), true);
+
+        let profile = bridge
+            .create_profile(json!({ "name": "With id" }))
+            .await
+            .expect("create succeeds");
+        let sent = fake.requests();
+        assert_eq!(sent.len(), 1);
+        let sent_id = sent[0].1["id"].as_str().expect("client id sent").to_owned();
+        assert!(sent_id.starts_with("p_"), "unexpected generated id {sent_id}");
+        assert_eq!(profile.id, sent_id);
+
+        let explicit = bridge
+            .create_profile(json!({ "name": "Explicit", "id": "my_custom_id" }))
+            .await
+            .expect("explicit create");
+        assert_eq!(explicit.id, "my_custom_id");
+    }
+
+    #[test]
+    fn retry_policy_only_allows_requests_that_were_not_processed() {
+        let connect = BridgeError::ConnectFailed("refused".to_owned());
+        let after_send = BridgeError::TransportAfterSend("timeout".to_owned());
+        let unauthorized = BridgeError::Api {
+            status: 401,
+            code: "unauthorized".to_owned(),
+            message: String::new(),
+        };
+        assert!(is_safe_to_retry(&Method::POST, &connect));
+        assert!(is_safe_to_retry(&Method::POST, &unauthorized));
+        assert!(!is_safe_to_retry(&Method::POST, &after_send));
+        assert!(!is_safe_to_retry(&Method::PATCH, &after_send));
+        assert!(!is_safe_to_retry(&Method::DELETE, &after_send));
+        assert!(is_safe_to_retry(&Method::GET, &after_send));
+    }
 }

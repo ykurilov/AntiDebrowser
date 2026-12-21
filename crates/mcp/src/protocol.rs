@@ -1,8 +1,9 @@
 //! MCP JSON-RPC 2.0 protocol router and 19-tool implementation for `antidebrowser-mcp`.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -42,13 +43,51 @@ struct OpenedProfileMeta {
     keep_open: bool,
 }
 
+/// Failure of a `browser_*` tool, keeping CDP errors typed so a lost socket can be recovered.
+enum BrowserToolError {
+    Message(String),
+    Cdp(CdpSessionError),
+}
+
+impl From<String> for BrowserToolError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<CdpSessionError> for BrowserToolError {
+    fn from(err: CdpSessionError) -> Self {
+        Self::Cdp(err)
+    }
+}
+
+impl BrowserToolError {
+    fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Cdp(CdpSessionError::WebSocket(_) | CdpSessionError::Connection(_))
+        )
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::Cdp(err) => err.to_string(),
+        }
+    }
+}
+
+/// Folder under `<data_dir>` where `browser_take_screenshot(path)` may write files.
+const SCREENSHOTS_DIR: &str = "screenshots";
+
 /// Stateful MCP JSON-RPC 2.0 server managing profile bridge calls, active profile selection,
 /// connection-owned profile lifecycle, and focus-safe raw CDP sessions.
 pub struct McpServer {
     bridge: LocalApiBridge,
     selected_profile_id: Option<String>,
-    /// Profiles strictly opened & owned by THIS MCP connection (never contains `keep_open` or `already_open`).
-    owned_profiles: HashSet<String>,
+    /// Profiles opened by THIS MCP connection: `profile_id -> started_at` of the owned instance.
+    /// Never contains `keep_open` profiles or instances launched by someone else.
+    owned_profiles: HashMap<String, i64>,
     profile_meta: HashMap<String, OpenedProfileMeta>,
     sessions: HashMap<String, CdpBrowserSession>,
 }
@@ -58,7 +97,7 @@ impl McpServer {
         Self {
             bridge,
             selected_profile_id: None,
-            owned_profiles: HashSet::new(),
+            owned_profiles: HashMap::new(),
             profile_meta: HashMap::new(),
             sessions: HashMap::new(),
         }
@@ -82,11 +121,35 @@ impl McpServer {
                 return Some(resp.to_string());
             }
         };
-        self.handle_message(msg).await.map(|v| v.to_string())
+        match msg {
+            Value::Array(batch) => self.handle_batch(batch).await.map(|v| v.to_string()),
+            single => self.handle_message(single).await.map(|v| v.to_string()),
+        }
+    }
+
+    /// Processes a JSON-RPC 2.0 batch; returns `None` when every element was a notification.
+    async fn handle_batch(&mut self, batch: Vec<Value>) -> Option<Value> {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch"));
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for msg in batch {
+            if let Some(resp) = self.handle_message(msg).await {
+                responses.push(resp);
+            }
+        }
+        (!responses.is_empty()).then_some(Value::Array(responses))
     }
 
     /// Processes a parsed JSON-RPC 2.0 message value.
     pub async fn handle_message(&mut self, msg: Value) -> Option<Value> {
+        if !msg.is_object() {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected a JSON object",
+            ));
+        }
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(Value::as_str) {
             Some(m) => m,
@@ -148,8 +211,8 @@ impl McpServer {
             session.disconnect().await;
         }
 
-        let to_close: Vec<String> = self.owned_profiles.drain().collect();
-        for profile_id in to_close {
+        let to_close: Vec<(String, i64)> = self.owned_profiles.drain().collect();
+        for (profile_id, started_at) in to_close {
             let is_keep_open = self
                 .profile_meta
                 .get(&profile_id)
@@ -158,8 +221,18 @@ impl McpServer {
                 continue;
             }
             tracing::info!(%profile_id, "closing connection-owned profile on MCP shutdown");
-            if let Err(err) = self.bridge.close_profile(&profile_id).await {
-                tracing::warn!(%profile_id, error = %err, "failed to close owned profile during MCP shutdown");
+            match self
+                .bridge
+                .close_profile_if_instance(&profile_id, started_at)
+                .await
+            {
+                Ok(closed) if closed.instance_changed => {
+                    tracing::info!(%profile_id, "profile was relaunched by someone else; left open");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(%profile_id, error = %err, "failed to close owned profile during MCP shutdown");
+                }
             }
         }
         self.profile_meta.clear();
@@ -179,7 +252,12 @@ impl McpServer {
             return jsonrpc_error(req_id, -32602, format!("Unknown tool: {name}"));
         }
 
-        match self.dispatch_tool(name, args).await {
+        let outcome = if name.starts_with("browser_") {
+            self.call_browser_tool(name, &args).await
+        } else {
+            self.dispatch_tool(name, args).await
+        };
+        match outcome {
             Ok(result) => jsonrpc_ok(req_id, result),
             Err(err_msg) => jsonrpc_ok(req_id, tool_error_result(err_msg)),
         }
@@ -272,11 +350,7 @@ impl McpServer {
                     .map_err(|e| e.to_string())?;
 
                 self.selected_profile_id = Some(opened.profile_id.clone());
-                if opened.owned_by_connection && !opened.keep_open {
-                    self.owned_profiles.insert(opened.profile_id.clone());
-                } else {
-                    self.owned_profiles.remove(&opened.profile_id);
-                }
+                self.update_ownership_after_open(&opened);
 
                 // Drop stale session if ws_url changed.
                 let needs_reset = self
@@ -314,6 +388,13 @@ impl McpServer {
                     ));
                 }
                 let ws_url = status.ws_url.clone().unwrap_or_default();
+                let session_is_stale = self
+                    .sessions
+                    .get(&status.profile_id)
+                    .is_some_and(|s| ws_url.is_empty() || s.ws_url() != ws_url);
+                if session_is_stale {
+                    self.forget_session(&status.profile_id).await;
+                }
                 self.selected_profile_id = Some(status.profile_id.clone());
                 self.profile_meta.insert(
                     status.profile_id.clone(),
@@ -346,7 +427,8 @@ impl McpServer {
                 } else {
                     None
                 };
-                let owned: Vec<String> = self.owned_profiles.iter().cloned().collect();
+                let mut owned: Vec<String> = self.owned_profiles.keys().cloned().collect();
+                owned.sort();
                 Ok(tool_json_result(&json!({
                     "selected_profile_id": self.selected_profile_id,
                     "owned_profiles": owned,
@@ -362,16 +444,15 @@ impl McpServer {
                         .ok_or_else(|| "no active profile selected; provide 'profile_id'".to_owned())?,
                 };
 
-                if let Some(mut sess) = self.sessions.remove(&profile_id) {
-                    sess.disconnect().await;
-                }
-                self.owned_profiles.remove(&profile_id);
+                self.forget_session(&profile_id).await;
 
+                // Ownership is released only after a successful close, so `shutdown()` can retry.
                 let closed = self
                     .bridge
                     .close_profile(&profile_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                self.owned_profiles.remove(&profile_id);
 
                 if closed.closed {
                     self.profile_meta.remove(&profile_id);
@@ -382,105 +463,145 @@ impl McpServer {
 
                 Ok(tool_json_result(&json!(closed)))
             }
+            other => Err(format!("Unknown tool: {other}")),
+        }
+    }
+
+    /// Runs a `browser_*` tool. When the CDP socket turned out to be dead (profile restarted or
+    /// stopped), drops the session, reconnects through a fresh `profile_status`, and repeats the
+    /// call once if it is safe to repeat.
+    async fn call_browser_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let err = match self.run_browser_tool(name, args).await {
+            Ok(value) => return Ok(value),
+            Err(err) if err.is_connection_lost() => err,
+            Err(err) => return Err(err.into_message()),
+        };
+
+        let Some(profile_id) = self.selected_profile_id.clone() else {
+            return Err(err.into_message());
+        };
+        tracing::info!(%profile_id, error = %err.into_message(), "CDP connection lost; reconnecting");
+        self.forget_session(&profile_id).await;
+        // Cached ws_url may belong to the previous browser instance.
+        self.profile_meta.remove(&profile_id);
+
+        if is_safe_to_repeat(name, args) {
+            return self
+                .run_browser_tool(name, args)
+                .await
+                .map_err(BrowserToolError::into_message);
+        }
+
+        self.active_cdp_session().await?;
+        Err(format!(
+            "CDP connection to profile '{profile_id}' was lost (browser restarted?); the session \
+             was reconnected but '{name}' was not repeated automatically: check the page state \
+             and retry"
+        ))
+    }
+
+    async fn run_browser_tool(&mut self, name: &str, args: &Value) -> Result<Value, BrowserToolError> {
+        match name {
             "browser_tabs" => {
-                let action = req_str(&args, "action")?;
-                let url = opt_str(&args, "url").map(str::to_owned);
+                let action = req_str(args, "action")?;
+                let url = opt_str(args, "url").map(str::to_owned);
                 let index = args
                     .get("index")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                let target_id = opt_str(&args, "target_id").map(str::to_owned);
+                let target_id = opt_str(args, "target_id").map(str::to_owned);
 
                 let session = self.active_cdp_session().await?;
                 let out = match action {
                     "list" => {
-                        let tabs = session.list_tabs().await.map_err(|e| e.to_string())?;
+                        let tabs = session.list_tabs().await?;
                         json!({ "tabs": tabs })
                     }
                     "new" => {
                         let tab = session
                             .new_tab(url.as_deref())
                             .await
-                            .map_err(|e| e.to_string())?;
+                            ?;
                         json!({ "tab": tab })
                     }
                     "select" => {
                         let tab = session
                             .select_tab(index, target_id.as_deref())
                             .await
-                            .map_err(|e| e.to_string())?;
+                            ?;
                         json!({ "tab": tab })
                     }
                     "close" => {
                         let closed_id = session
                             .close_tab(index, target_id.as_deref())
                             .await
-                            .map_err(|e| e.to_string())?;
+                            ?;
                         json!({ "closed_target_id": closed_id })
                     }
                     other => {
                         return Err(format!(
                             "invalid browser_tabs action '{other}'; expected list|new|select|close"
-                        ))
+                        )
+                        .into())
                     }
                 };
                 Ok(tool_json_result(&out))
             }
             "browser_navigate" => {
-                let url = req_str(&args, "url")?.to_owned();
+                let url = req_str(args, "url")?.to_owned();
                 let session = self.active_cdp_session().await?;
                 let res = session
                     .navigate(&url, None)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&json!(res)))
             }
             "browser_navigate_back" => {
                 let session = self.active_cdp_session().await?;
-                let res = session.navigate_back().await.map_err(|e| e.to_string())?;
+                let res = session.navigate_back().await?;
                 Ok(tool_json_result(&json!(res)))
             }
             "browser_snapshot" => {
                 let session = self.active_cdp_session().await?;
-                let snap = session.snapshot().await.map_err(|e| e.to_string())?;
+                let snap = session.snapshot().await?;
                 Ok(tool_text_result(snap.text))
             }
             "browser_click" => {
-                let ref_id = opt_str(&args, "ref").map(str::to_owned);
-                let selector = opt_str(&args, "selector").map(str::to_owned);
+                let ref_id = opt_str(args, "ref").map(str::to_owned);
+                let selector = opt_str(args, "selector").map(str::to_owned);
                 let session = self.active_cdp_session().await?;
                 let res = session
                     .click(ref_id.as_deref(), selector.as_deref())
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&res))
             }
             "browser_type" => {
-                let ref_id = opt_str(&args, "ref").map(str::to_owned);
-                let selector = opt_str(&args, "selector").map(str::to_owned);
-                let text = req_str_allow_empty(&args, "text")?.to_owned();
+                let ref_id = opt_str(args, "ref").map(str::to_owned);
+                let selector = opt_str(args, "selector").map(str::to_owned);
+                let text = req_str_allow_empty(args, "text")?.to_owned();
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
                 let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
                 let session = self.active_cdp_session().await?;
                 let res = session
                     .type_text(ref_id.as_deref(), selector.as_deref(), &text, clear, submit)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&res))
             }
             "browser_press_key" => {
-                let key = req_str(&args, "key")?.to_owned();
+                let key = req_str(args, "key")?.to_owned();
                 let session = self.active_cdp_session().await?;
-                let res = session.press_key(&key).await.map_err(|e| e.to_string())?;
+                let res = session.press_key(&key).await?;
                 Ok(tool_json_result(&res))
             }
             "browser_evaluate" => {
-                let expression = req_str(&args, "expression")?.to_owned();
+                let expression = req_str(args, "expression")?.to_owned();
                 let session = self.active_cdp_session().await?;
                 let val = session
                     .evaluate(&expression)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&json!({ "value": val })))
             }
             "browser_take_screenshot" => {
@@ -488,22 +609,22 @@ impl McpServer {
                     .get("full_page")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let save_path = opt_str(&args, "path").map(PathBuf::from);
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let save_path = match opt_str(args, "path") {
+                    Some(requested) => Some(resolve_screenshot_path(
+                        &self.bridge.data_dir().join(SCREENSHOTS_DIR),
+                        requested,
+                    )?),
+                    None => None,
+                };
                 let session = self.active_cdp_session().await?;
-                let shot = session
-                    .take_screenshot(full_page)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let shot = session.take_screenshot(full_page).await?;
 
                 if let Some(ref path) = save_path {
-                    if let Some(parent) = path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| format!("failed to create screenshot dir: {e}"))?;
-                        }
-                    }
-                    fs::write(path, &shot.png_bytes)
-                        .map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))?;
+                    write_screenshot_file(path, &shot.png_bytes, overwrite)?;
                 }
 
                 let meta = json!({
@@ -529,8 +650,8 @@ impl McpServer {
                 }))
             }
             "browser_wait_for" => {
-                let selector = opt_str(&args, "selector").map(str::to_owned);
-                let text = opt_str(&args, "text").map(str::to_owned);
+                let selector = opt_str(args, "selector").map(str::to_owned);
+                let text = opt_str(args, "text").map(str::to_owned);
                 let timeout_ms = args
                     .get("timeout_ms")
                     .and_then(Value::as_u64)
@@ -539,7 +660,7 @@ impl McpServer {
                 let res = session
                     .wait_for(selector.as_deref(), text.as_deref(), timeout_ms)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&res))
             }
             "browser_console_messages" => {
@@ -548,10 +669,38 @@ impl McpServer {
                 let messages = session
                     .console_messages(clear)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 Ok(tool_json_result(&json!({ "messages": messages })))
             }
-            other => Err(format!("Unknown tool: {other}")),
+            other => Err(format!("Unknown tool: {other}").into()),
+        }
+    }
+
+    /// Records ownership after `antidebrowser_browser_open`: only a non-`keep_open` instance this
+    /// connection launched (or re-attached to, with the same `started_at`) stays owned.
+    fn update_ownership_after_open(&mut self, opened: &OpenProfileResponse) {
+        let still_owned = match opened.started_at {
+            Some(started_at) if !opened.keep_open => {
+                opened.owned_by_connection
+                    || (opened.already_open
+                        && self.owned_profiles.get(&opened.profile_id) == Some(&started_at))
+            }
+            _ => false,
+        };
+        match opened.started_at {
+            Some(started_at) if still_owned => {
+                self.owned_profiles
+                    .insert(opened.profile_id.clone(), started_at);
+            }
+            _ => {
+                self.owned_profiles.remove(&opened.profile_id);
+            }
+        }
+    }
+
+    async fn forget_session(&mut self, profile_id: &str) {
+        if let Some(mut session) = self.sessions.remove(profile_id) {
+            session.disconnect().await;
         }
     }
 
@@ -660,6 +809,99 @@ fn req_str_allow_empty<'a>(args: &'a Value, key: &str) -> Result<&'a str, String
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing required string argument '{key}'"))
+}
+
+/// `browser_*` tools that can be repeated after a reconnect without side effects on the page.
+fn is_safe_to_repeat(name: &str, args: &Value) -> bool {
+    match name {
+        "browser_navigate" | "browser_snapshot" | "browser_take_screenshot" | "browser_wait_for"
+        | "browser_console_messages" => true,
+        "browser_tabs" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "select")
+        ),
+        _ => false,
+    }
+}
+
+/// Resolves a requested screenshot path strictly inside `screenshots_root`.
+///
+/// Accepts a relative path (joined to the root) or an absolute path inside the root. Rejects
+/// `..`, paths outside the root, and directories that resolve outside it through symlinks.
+fn resolve_screenshot_path(screenshots_root: &Path, requested: &str) -> Result<PathBuf, String> {
+    let requested_path = Path::new(requested);
+    let relative = if requested_path.is_absolute() {
+        requested_path.strip_prefix(screenshots_root).map_err(|_| {
+            format!(
+                "screenshot path must be a file name or a path inside {}",
+                screenshots_root.display()
+            )
+        })?
+    } else {
+        requested_path
+    };
+
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!(
+            "invalid screenshot path '{requested}': use a plain file name inside {}",
+            screenshots_root.display()
+        ));
+    }
+
+    let target = screenshots_root.join(relative);
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("invalid screenshot path '{requested}'"))?;
+    fs::create_dir_all(parent).map_err(|e| format!("failed to create screenshot dir: {e}"))?;
+
+    let canonical_root = screenshots_root
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve screenshot dir: {e}"))?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve screenshot dir: {e}"))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(format!(
+            "screenshot path '{requested}' escapes {}",
+            screenshots_root.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// Writes PNG bytes without ever following a symlink at `path`; an existing file is replaced
+/// only when `overwrite` is set.
+fn write_screenshot_file(path: &Path, png: &[u8], overwrite: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "refusing to write screenshot over non-regular file {}",
+                path.display()
+            ));
+        }
+        Ok(_) if !overwrite => {
+            return Err(format!(
+                "screenshot file {} already exists; pass overwrite=true to replace it",
+                path.display()
+            ));
+        }
+        Ok(_) => fs::remove_file(path)
+            .map_err(|e| format!("failed to replace screenshot {}: {e}", path.display()))?,
+        Err(_) => {}
+    }
+
+    // `create_new` refuses to follow a symlink planted between the check and the open.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))?;
+    file.write_all(png)
+        .map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))
 }
 
 fn copy_opt_field(src: &Value, dst: &mut Value, key: &str) {
@@ -887,7 +1129,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "full_page": { "type": "boolean", "description": "Capture beyond viewport (default false)." },
-                    "path": { "type": "string", "description": "Optional file path to save the PNG." }
+                    "path": { "type": "string", "description": "Optional file name (or path inside <data_dir>/screenshots/) to save the PNG. Paths outside that folder are rejected." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing file with the same name (default false)." }
                 },
                 "additionalProperties": false
             }
@@ -1050,5 +1293,346 @@ mod tests {
         let bad_json = srv.handle_line("{not valid json").await.expect("parse error");
         let parsed_err: Value = serde_json::from_str(&bad_json).expect("valid error json");
         assert_eq!(parsed_err["error"]["code"], -32700);
+    }
+
+    use crate::test_support::{
+        close_response, open_response, status_response, FakeCdp, FakeCdpOptions, FakeLocalApi,
+        FakeReply,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const P1: &str = "p1";
+
+    fn server_for(fake: &FakeLocalApi) -> McpServer {
+        McpServer::new(LocalApiBridge::new(fake.data_dir.clone(), true))
+    }
+
+    async fn call_tool(srv: &mut McpServer, name: &str, arguments: Value) -> Value {
+        let resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .await
+            .expect("tools/call response");
+        resp["result"].clone()
+    }
+
+    fn result_json(result: &Value) -> Value {
+        assert_eq!(result["isError"], false, "tool failed: {result}");
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).expect("tool json")
+    }
+
+    async fn owned_profiles(srv: &mut McpServer) -> Vec<String> {
+        let status = result_json(&call_tool(srv, "antidebrowser_browser_status", json!({})).await);
+        serde_json::from_value(status["owned_profiles"].clone()).expect("owned list")
+    }
+
+    fn close_requests(fake: &FakeLocalApi) -> Vec<Value> {
+        fake.requests()
+            .into_iter()
+            .filter(|(route, _)| route == "POST /v1/profiles/p1/close")
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    /// Fake API whose n-th `open` returns `opens[n]` as (owned_by_connection, already_open, started_at).
+    async fn fake_api_with_opens(opens: Vec<(bool, bool, i64)>, close_status: u16) -> FakeLocalApi {
+        let opens_done = Arc::new(AtomicUsize::new(0));
+        FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => {
+                let n = opens_done.fetch_add(1, Ordering::SeqCst);
+                let (owned, already, started) = opens[n.min(opens.len() - 1)];
+                FakeReply::Json(200, open_response(P1, "ws://127.0.0.1:1/x", owned, already, started))
+            }
+            "POST /v1/profiles/p1/close" if close_status != 200 => FakeReply::Json(
+                close_status,
+                json!({ "error": "boom", "code": "launcher_error" }),
+            ),
+            "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+            "GET /v1/profiles/p1/status" => {
+                FakeReply::Json(200, status_response(P1, Some("ws://127.0.0.1:1/x")))
+            }
+            _ => FakeReply::Json(404, json!({ "error": "nope", "code": "not_found" })),
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn reopening_owned_profile_keeps_ownership_and_shutdown_guards_instance() {
+        let fake = fake_api_with_opens(vec![(true, false, 100), (false, true, 100)], 200).await;
+        let mut srv = server_for(&fake);
+
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        assert_eq!(owned_profiles(&mut srv).await, vec![P1.to_owned()]);
+
+        srv.shutdown().await;
+        let closes = close_requests(&fake);
+        assert_eq!(closes.len(), 1, "shutdown must close the owned instance once");
+        assert_eq!(closes[0]["expected_started_at"], 100);
+    }
+
+    #[tokio::test]
+    async fn relaunch_by_someone_else_drops_ownership() {
+        let fake = fake_api_with_opens(vec![(true, false, 100), (false, true, 200)], 200).await;
+        let mut srv = server_for(&fake);
+
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        assert!(owned_profiles(&mut srv).await.is_empty());
+
+        srv.shutdown().await;
+        assert!(close_requests(&fake).is_empty(), "foreign instance must never be closed");
+    }
+
+    #[tokio::test]
+    async fn failed_close_keeps_ownership_for_shutdown() {
+        let fake = fake_api_with_opens(vec![(true, false, 100)], 500).await;
+        let mut srv = server_for(&fake);
+
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        let closed = call_tool(&mut srv, "antidebrowser_browser_close", json!({ "profile_id": P1 })).await;
+        assert_eq!(closed["isError"], true);
+        assert_eq!(owned_profiles(&mut srv).await, vec![P1.to_owned()]);
+
+        srv.shutdown().await;
+        let closes = close_requests(&fake);
+        assert_eq!(closes.len(), 2, "shutdown must retry closing the still-owned profile");
+        assert_eq!(closes[1]["expected_started_at"], 100);
+    }
+
+    #[tokio::test]
+    async fn successful_close_releases_ownership() {
+        let fake = fake_api_with_opens(vec![(true, false, 100)], 200).await;
+        let mut srv = server_for(&fake);
+
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_close", json!({ "profile_id": P1 })).await);
+        assert!(owned_profiles(&mut srv).await.is_empty());
+
+        srv.shutdown().await;
+        assert_eq!(close_requests(&fake).len(), 1, "no second close on shutdown");
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_batch_returns_array_and_empty_batch_is_invalid() {
+        let mut srv = test_server();
+        let reply = srv
+            .handle_line(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#)
+            .await
+            .expect("batch reply");
+        let parsed: Value = serde_json::from_str(&reply).expect("batch json");
+        let items = parsed.as_array().expect("batch reply must be an array");
+        assert_eq!(items.len(), 2, "notifications get no reply");
+        assert_eq!(items[0]["id"], 1);
+        assert_eq!(items[0]["result"], json!({}));
+        assert_eq!(items[1]["error"]["code"], -32601);
+
+        let empty = srv.handle_line("[]").await.expect("empty batch reply");
+        let parsed_empty: Value = serde_json::from_str(&empty).expect("json");
+        assert_eq!(parsed_empty["error"]["code"], -32600);
+
+        let only_notifications = srv
+            .handle_line(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#)
+            .await;
+        assert!(only_notifications.is_none());
+    }
+
+    /// Fake API pointing profile `p1` at a CDP endpoint that tests can swap (simulated restart).
+    async fn fake_api_with_cdp(current_ws: Arc<Mutex<Option<String>>>) -> FakeLocalApi {
+        FakeLocalApi::start(move |route, _| {
+            let ws = current_ws.lock().unwrap().clone();
+            match route {
+                "POST /v1/profiles/p1/open" => FakeReply::Json(
+                    200,
+                    open_response(P1, ws.as_deref().unwrap_or(""), true, false, 1),
+                ),
+                "GET /v1/profiles/p1/status" => FakeReply::Json(200, status_response(P1, ws.as_deref())),
+                "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+                _ => FakeReply::Json(404, json!({ "error": "nope", "code": "not_found" })),
+            }
+        })
+        .await
+    }
+
+    async fn open_with_cdp(options: FakeCdpOptions) -> (FakeCdp, Arc<Mutex<Option<String>>>, FakeLocalApi, McpServer) {
+        let cdp = FakeCdp::start(options).await;
+        let current_ws = Arc::new(Mutex::new(Some(cdp.ws_url.clone())));
+        let fake = fake_api_with_cdp(current_ws.clone()).await;
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        (cdp, current_ws, fake, srv)
+    }
+
+    #[tokio::test]
+    async fn dead_cdp_socket_is_replaced_and_idempotent_tool_retried() {
+        let (old_cdp, current_ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(old_cdp.connections(), 1);
+
+        // Profile restarts: old socket dies, the API now reports a new endpoint.
+        let new_cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        *current_ws.lock().unwrap() = Some(new_cdp.ws_url.clone());
+        old_cdp.drop_connections();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let tabs = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(tabs["tabs"][0]["target_id"], "T1");
+        assert_eq!(new_cdp.connections(), 1, "must reconnect to the fresh ws_url");
+
+        // Non-idempotent actions are not repeated blindly, but the next call works again.
+        new_cdp.drop_connections();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let click = call_tool(&mut srv, "browser_click", json!({ "selector": "#b" })).await;
+        assert_eq!(click["isError"], true);
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dead_cdp_socket_of_stopped_profile_reports_clean_error() {
+        let (cdp, current_ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        *current_ws.lock().unwrap() = None;
+        cdp.drop_connections();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let res = call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await;
+        assert_eq!(res["isError"], true);
+        let text = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("not running"), "unexpected error text: {text}");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn browser_select_replaces_session_when_ws_url_changed() {
+        let (old_cdp, current_ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+
+        let new_cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        *current_ws.lock().unwrap() = Some(new_cdp.ws_url.clone());
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_select", json!({ "profile_id": P1 })).await);
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+
+        assert_eq!(new_cdp.connections(), 1, "select must switch to the new ws_url");
+        assert_eq!(old_cdp.methods().len(), 1, "old socket must not be used after select");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_domain_is_enabled_only_while_reading_console() {
+        let (cdp, _ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_evaluate", json!({ "expression": "1" })).await);
+        assert!(cdp.methods().contains(&"Target.attachToTarget".to_owned()));
+        assert!(
+            !cdp.methods().contains(&"Runtime.enable".to_owned()),
+            "attach must not enable Runtime on user tabs: {:?}",
+            cdp.methods()
+        );
+
+        let console = result_json(&call_tool(&mut srv, "browser_console_messages", json!({})).await);
+        let texts: Vec<&str> = console["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|m| m["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["REPLAYED"], "console replay must be reported exactly once");
+        let methods = cdp.methods();
+        let enable = methods.iter().rposition(|m| m == "Runtime.enable").expect("Runtime.enable");
+        let disable = methods.iter().rposition(|m| m == "Runtime.disable").expect("Runtime.disable");
+        assert!(disable > enable, "Runtime must be disabled again: {methods:?}");
+
+        let again = result_json(&call_tool(&mut srv, "browser_console_messages", json!({})).await);
+        assert_eq!(again["messages"].as_array().map(Vec::len), Some(1), "no duplicates on re-read");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_load_event_does_not_finish_next_navigation() {
+        let options = FakeCdpOptions {
+            stale_load_event_on_page_enable: true,
+            navigation_delay_ms: 400,
+            ..FakeCdpOptions::default()
+        };
+        let (_cdp, _ws, _fake, mut srv) = open_with_cdp(options).await;
+        let nav = result_json(&call_tool(&mut srv, "browser_navigate", json!({ "url": "https://fake.test/next" })).await);
+        assert_eq!(nav["title"], "New", "navigate returned before the new page loaded");
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_respects_short_timeout_when_page_hangs() {
+        let options = FakeCdpOptions {
+            hang_wait_checks: true,
+            ..FakeCdpOptions::default()
+        };
+        let (_cdp, _ws, _fake, mut srv) = open_with_cdp(options).await;
+        let started = Instant::now();
+        let res = call_tool(&mut srv, "browser_wait_for", json!({ "selector": "#x", "timeout_ms": 300 })).await;
+        assert_eq!(res["isError"], true);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "wait_for(300ms) took {:?}",
+            started.elapsed()
+        );
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn screenshot_path_is_confined_to_screenshots_dir() {
+        let (_cdp, _ws, fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        let shots_dir = fake.data_dir.join("screenshots");
+
+        // Plain file name lands inside <data_dir>/screenshots.
+        let ok = call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png" })).await;
+        assert_eq!(ok["isError"], false, "plain name must be accepted: {ok}");
+        assert_eq!(std::fs::read(shots_dir.join("shot.png")).expect("saved"), b"PNGDATA");
+
+        // Existing file is not overwritten unless asked explicitly.
+        let again = call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png" })).await;
+        assert_eq!(again["isError"], true);
+        let forced = call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png", "overwrite": true })).await;
+        assert_eq!(forced["isError"], false, "{forced}");
+
+        // Outside paths, traversal and symlinks are rejected without touching the target.
+        let outside_dir = std::env::temp_dir().join(format!("adb-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let victim = outside_dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, shots_dir.join("link.png")).unwrap();
+
+        for bad in [
+            victim.to_string_lossy().into_owned(),
+            "../escape.png".to_owned(),
+            "sub/../../escape.png".to_owned(),
+            "link.png".to_owned(),
+        ] {
+            for overwrite in [false, true] {
+                let res = call_tool(
+                    &mut srv,
+                    "browser_take_screenshot",
+                    json!({ "path": bad, "overwrite": overwrite }),
+                )
+                .await;
+                assert_eq!(res["isError"], true, "path {bad:?} must be rejected: {res}");
+            }
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(!fake.data_dir.join("escape.png").exists());
+
+        // Absolute path strictly inside the screenshots dir is fine.
+        let inside = shots_dir.join("nested").join("abs.png");
+        let abs = call_tool(&mut srv, "browser_take_screenshot", json!({ "path": inside.to_string_lossy() })).await;
+        assert_eq!(abs["isError"], false, "{abs}");
+        assert!(inside.is_file());
+
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        srv.shutdown().await;
     }
 }
