@@ -37,7 +37,10 @@ use crate::models::{
     ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxySpec,
     ProxyStatus, RuntimeInfo, WebRtcPolicy,
 };
-use crate::prefs::{clean_post_stop_caches, has_restorable_session, prepare_profile_preferences};
+use crate::prefs::{
+    apply_close_cleanup_policy, clean_post_stop_caches, has_restorable_session,
+    prepare_profile_preferences,
+};
 use crate::process_macos::{
     canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner, ProcessInfo,
 };
@@ -1272,6 +1275,9 @@ impl Launcher {
             }
         });
         futures_util::future::join_all(stops).await;
+
+        let waits = ids.iter().map(|id| self.wait_for_cache_clear(id));
+        futures_util::future::join_all(waits).await;
     }
 
     /// Returns current runtime status views for all running profiles (including `needs_restart`).
@@ -1901,6 +1907,7 @@ impl Launcher {
             .map(|barrier| barrier.done)
         });
         let clears_ref = self.cache_clears.clone();
+        let store = self.store.clone();
         tokio::spawn(async move {
             // Cleanups of the same profile run one after another, never concurrently.
             if let Some(mut prev) = previous {
@@ -1910,8 +1917,20 @@ impl Launcher {
                     }
                 }
             }
-            let _ =
-                tokio::task::spawn_blocking(move || clean_post_stop_caches(&user_data_dir)).await;
+            let cleanup_profile_id = profile_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                clean_post_stop_caches(&user_data_dir);
+                let cleanup_policy = store
+                    .get_profile(&cleanup_profile_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.close_cleanup)
+                    .unwrap_or_default();
+                if cleanup_policy.is_any_enabled() {
+                    apply_close_cleanup_policy(&user_data_dir, &cleanup_policy);
+                }
+            })
+            .await;
             let _ = tx.send(true);
             finish_cache_clear(&clears_ref, &profile_id, generation);
         });

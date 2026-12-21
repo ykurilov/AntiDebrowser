@@ -3,6 +3,7 @@ import type {
   BootstrapPayload,
   CaptureFingerprintResult,
   CloneMode,
+  CloseCleanupPolicy,
   ExtensionRecord,
   FingerprintConfig,
   GroupRecord,
@@ -241,6 +242,13 @@ let mockSettings: AppSettings = {
   data_dir: "~/Library/Application Support/com.antidebrowser.desktop",
 };
 
+const DEFAULT_CLOSE_CLEANUP: CloseCleanupPolicy = {
+  clear_history: false,
+  clear_tabs: false,
+  clear_cookies: false,
+  clear_site_storage: false,
+};
+
 const agentFp = makeFingerprint("macos", 482910441, "Asia/Singapore", "en-SG");
 const berlinFp = makeFingerprint("macos", 901274512, "Europe/Berlin", "de-DE");
 berlinFp.geolocation = {
@@ -334,6 +342,7 @@ let mockProfiles: Profile[] = [
     },
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: true,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-cookie-editor", "ext-stealth-guard"],
     trashed_at: 0,
     created_at: NOW - 86400 * 12,
@@ -390,6 +399,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-cookie-editor", "ext-stealth-guard", "ext-ublock-lite"],
     trashed_at: 0,
     created_at: NOW - 86400 * 9,
@@ -433,6 +443,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-stealth-guard"],
     trashed_at: 0,
     created_at: NOW - 86400 * 7,
@@ -475,6 +486,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: [],
     trashed_at: 0,
     created_at: NOW - 86400 * 4,
@@ -498,6 +510,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "default_public_interface_only",
     keep_open: false,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: ["ext-stealth-guard"],
     trashed_at: 0,
     created_at: NOW - 86400 * 2,
@@ -521,6 +534,7 @@ let mockProfiles: Profile[] = [
     fp_verdict: null,
     webrtc_policy: "disable_non_proxied_udp",
     keep_open: false,
+    close_cleanup: { ...DEFAULT_CLOSE_CLEANUP },
     extensions: [],
     trashed_at: NOW - 86400,
     created_at: NOW - 86400 * 30,
@@ -657,6 +671,9 @@ export const mockApi = {
       fp_verdict: null,
       webrtc_policy: input.webrtc_policy ?? mockSettings.default_webrtc_policy,
       keep_open: Boolean(input.keep_open),
+      close_cleanup: input.close_cleanup
+        ? { ...input.close_cleanup }
+        : { ...DEFAULT_CLOSE_CLEANUP },
       extensions: input.extensions ?? ["ext-stealth-guard"],
       trashed_at: 0,
       created_at: now,
@@ -702,6 +719,10 @@ export const mockApi = {
         patch.keep_open !== undefined && patch.keep_open !== null
           ? patch.keep_open
           : current.keep_open,
+      close_cleanup:
+        patch.close_cleanup !== undefined && patch.close_cleanup !== null
+          ? { ...patch.close_cleanup }
+          : current.close_cleanup,
       extensions:
         patch.extensions !== undefined && patch.extensions !== null
           ? patch.extensions

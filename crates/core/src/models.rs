@@ -425,6 +425,30 @@ pub struct FingerprintVerdict {
 // Profiles, Groups, Launches, Extensions, Runtimes, Settings
 // ============================================================================
 
+/// Per-profile policy controlling which browser data is deleted after a confirmed stop.
+/// By default every flag is `false` so all session data is preserved.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloseCleanupPolicy {
+    #[serde(default)]
+    pub clear_history: bool,
+    #[serde(default)]
+    pub clear_tabs: bool,
+    #[serde(default)]
+    pub clear_cookies: bool,
+    #[serde(default)]
+    pub clear_site_storage: bool,
+}
+
+impl CloseCleanupPolicy {
+    /// Returns `true` when at least one post-close cleanup category is enabled.
+    pub fn is_any_enabled(&self) -> bool {
+        self.clear_history
+            || self.clear_tabs
+            || self.clear_cookies
+            || self.clear_site_storage
+    }
+}
+
 /// Full persisted browser profile record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -444,6 +468,8 @@ pub struct Profile {
     pub fp_verdict: Option<FingerprintVerdict>,
     pub webrtc_policy: WebRtcPolicy,
     pub keep_open: bool,
+    #[serde(default)]
+    pub close_cleanup: CloseCleanupPolicy,
     pub extensions: Vec<String>,
     pub trashed_at: i64,
     pub created_at: i64,
@@ -475,6 +501,8 @@ pub struct ProfileCreateInput {
     pub webrtc_policy: Option<WebRtcPolicy>,
     #[serde(default)]
     pub keep_open: bool,
+    #[serde(default)]
+    pub close_cleanup: Option<CloseCleanupPolicy>,
     #[serde(default)]
     pub extensions: Vec<String>,
     /// Proxy check result already performed for `proxy` (saved atomically with the new profile).
@@ -512,6 +540,8 @@ pub struct ProfileUpdateInput {
     pub webrtc_policy: Option<WebRtcPolicy>,
     #[serde(default)]
     pub keep_open: Option<bool>,
+    #[serde(default)]
+    pub close_cleanup: Option<CloseCleanupPolicy>,
     #[serde(default)]
     pub extensions: Option<Vec<String>>,
     /// Proxy check result for the resulting proxy; saved after proxy changes in the same transaction.
@@ -880,6 +910,12 @@ mod tests {
             }),
             webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
             keep_open: true,
+            close_cleanup: CloseCleanupPolicy {
+                clear_history: true,
+                clear_tabs: false,
+                clear_cookies: false,
+                clear_site_storage: false,
+            },
             extensions: vec!["ext_stealth".to_string()],
             trashed_at: 0,
             created_at: 1_760_000_000,

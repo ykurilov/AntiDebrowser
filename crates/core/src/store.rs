@@ -11,9 +11,9 @@ use thiserror::Error;
 
 use crate::fingerprint::{fnv1a_32, generate_fingerprint, regenerate_fingerprint_with_seed};
 use crate::models::{
-    AppSettings, CloneMode, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
-    LaunchRecord, ObservedFingerprint, Profile, ProfileCreateInput, ProfileUpdateInput,
-    ProxyCheckResult, ProxySpec, WebRtcPolicy,
+    AppSettings, CloneMode, CloseCleanupPolicy, ExtensionRecord, FingerprintConfig,
+    FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, Profile,
+    ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
@@ -165,6 +165,7 @@ impl Store {
                 fp_verdict_json TEXT,
                 webrtc_policy TEXT NOT NULL DEFAULT 'disable_non_proxied_udp',
                 keep_open INTEGER NOT NULL DEFAULT 0,
+                close_cleanup_json TEXT NOT NULL DEFAULT '{}',
                 extensions_json TEXT NOT NULL DEFAULT '[]',
                 trashed_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
@@ -204,6 +205,25 @@ impl Store {
                 value_json TEXT NOT NULL
             );",
         )?;
+        let has_close_cleanup_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let col_name: String = row.get(1)?;
+                if col_name == "close_cleanup_json" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_close_cleanup_col {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN close_cleanup_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -266,6 +286,8 @@ impl Store {
         let proxy_json = input.proxy.as_ref().map(serde_json::to_string).transpose()?;
         let fp_json = serde_json::to_string(&fingerprint)?;
         let webrtc_str = serialize_webrtc_policy(webrtc_policy)?;
+        let close_cleanup = input.close_cleanup.unwrap_or_default();
+        let close_cleanup_json = serde_json::to_string(&close_cleanup)?;
         let ext_json = serde_json::to_string(&extensions)?;
         let last_proxy_check_json = match (&input.proxy, &input.last_proxy_check) {
             (Some(_), Some(check)) => Some(serde_json::to_string(check)?),
@@ -280,7 +302,7 @@ impl Store {
                 hardware_concurrency, locale, timezone, timezone_manual,
                 stealth_ext_enabled, fingerprint_json,
                 fp_expected_json, fp_observed_json, fp_verdict_json,
-                webrtc_policy, keep_open, extensions_json,
+                webrtc_policy, keep_open, close_cleanup_json, extensions_json,
                 trashed_at, created_at, updated_at, last_open_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
@@ -289,7 +311,7 @@ impl Store {
                 ?12, ?13, ?14, ?15,
                 ?16, ?17,
                 NULL, NULL, NULL,
-                ?18, ?19, ?20,
+                ?18, ?19, ?23, ?20,
                 0, ?21, ?21, NULL
             )",
             params![
@@ -315,6 +337,7 @@ impl Store {
                 &ext_json,
                 now,
                 &last_proxy_check_json,
+                &close_cleanup_json,
             ],
         )?;
 
@@ -512,6 +535,10 @@ impl Store {
             profile.keep_open = keep_open;
         }
 
+        if let Some(close_cleanup) = patch.close_cleanup {
+            profile.close_cleanup = close_cleanup;
+        }
+
         if let Some(extensions) = patch.extensions {
             profile.extensions = clean_string_list(extensions);
         }
@@ -531,6 +558,7 @@ impl Store {
             .transpose()?;
         let fp_json = serde_json::to_string(&profile.fingerprint)?;
         let webrtc_str = serialize_webrtc_policy(profile.webrtc_policy)?;
+        let close_cleanup_json = serde_json::to_string(&profile.close_cleanup)?;
         let ext_json = serde_json::to_string(&profile.extensions)?;
         let fp_expected_json = profile.fp_expected.as_ref().map(serde_json::to_string).transpose()?;
         let fp_observed_json = profile.fp_observed.as_ref().map(serde_json::to_string).transpose()?;
@@ -562,7 +590,8 @@ impl Store {
                 updated_at = ?23,
                 fp_expected_json = ?24,
                 fp_observed_json = ?25,
-                fp_verdict_json = ?26
+                fp_verdict_json = ?26,
+                close_cleanup_json = ?27
             WHERE id = ?1",
             params![
                 &profile.id,
@@ -591,6 +620,7 @@ impl Store {
                 &fp_expected_json,
                 &fp_observed_json,
                 &fp_verdict_json,
+                &close_cleanup_json,
             ],
         )?;
 
@@ -769,6 +799,7 @@ impl Store {
             fingerprint: Some(cloned_fp),
             webrtc_policy: Some(source.webrtc_policy),
             keep_open: false,
+            close_cleanup: Some(source.close_cleanup),
             extensions: source.extensions,
             last_proxy_check: None,
         };
@@ -1327,7 +1358,7 @@ const PROFILE_SELECT_COLS: &str = "
     rowid, id, custom_no, name, group_name, tags_json, notes,
     proxy_json, proxy_error, last_proxy_check_json,
     fingerprint_json, fp_expected_json, fp_observed_json, fp_verdict_json,
-    webrtc_policy, keep_open, extensions_json,
+    webrtc_policy, keep_open, close_cleanup_json, extensions_json,
     trashed_at, created_at, updated_at, last_open_at
 ";
 
@@ -1355,11 +1386,12 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     let fp_verdict_json: Option<String> = row.get(13)?;
     let webrtc_policy_str: String = row.get(14)?;
     let keep_open: i64 = row.get(15)?;
-    let extensions_json: String = row.get(16)?;
-    let trashed_at: i64 = row.get(17)?;
-    let created_at: i64 = row.get(18)?;
-    let updated_at: i64 = row.get(19)?;
-    let last_open_at: Option<i64> = row.get(20)?;
+    let close_cleanup_json: String = row.get(16)?;
+    let extensions_json: String = row.get(17)?;
+    let trashed_at: i64 = row.get(18)?;
+    let created_at: i64 = row.get(19)?;
+    let updated_at: i64 = row.get(20)?;
+    let last_open_at: Option<i64> = row.get(21)?;
 
     let tags: Vec<String> = parse_json_col(&tags_json, 5)?;
     let proxy: Option<ProxySpec> = proxy_json
@@ -1384,7 +1416,8 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         .map(|s| parse_json_col(s, 13))
         .transpose()?;
     let webrtc_policy = deserialize_webrtc_policy(&webrtc_policy_str);
-    let extensions: Vec<String> = parse_json_col(&extensions_json, 16)?;
+    let close_cleanup: CloseCleanupPolicy = parse_json_col(&close_cleanup_json, 16)?;
+    let extensions: Vec<String> = parse_json_col(&extensions_json, 17)?;
 
     Ok(Profile {
         id,
@@ -1403,6 +1436,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         fp_verdict,
         webrtc_policy,
         keep_open: keep_open != 0,
+        close_cleanup,
         extensions,
         trashed_at,
         created_at,
@@ -2506,5 +2540,135 @@ mod tests {
         let listed = store.list_profiles(&ProfileListFilter::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, good.id);
+    }
+
+    #[test]
+    fn migrate_adds_close_cleanup_column_to_legacy_database_idempotently() {
+        let tmp = TempDirGuard::new("store-migrate-close-cleanup");
+        let db_path = tmp.path().join("legacy.sqlite");
+        let fp = generate_fingerprint("legacy_prof", PlatformOs::MacOs, 136, 8, None, None);
+        let fp_json = serde_json::to_string(&fp).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY,
+                    custom_no TEXT,
+                    name TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT '',
+                    proxy_json TEXT,
+                    proxy_error TEXT,
+                    last_proxy_check_json TEXT,
+                    fingerprint_seed INTEGER NOT NULL,
+                    platform_os TEXT NOT NULL,
+                    screen_width INTEGER NOT NULL,
+                    screen_height INTEGER NOT NULL,
+                    hardware_concurrency INTEGER NOT NULL,
+                    locale TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    timezone_manual INTEGER NOT NULL DEFAULT 0,
+                    stealth_ext_enabled INTEGER NOT NULL DEFAULT 1,
+                    fingerprint_json TEXT NOT NULL,
+                    fp_expected_json TEXT,
+                    fp_observed_json TEXT,
+                    fp_verdict_json TEXT,
+                    webrtc_policy TEXT NOT NULL DEFAULT 'disable_non_proxied_udp',
+                    keep_open INTEGER NOT NULL DEFAULT 0,
+                    extensions_json TEXT NOT NULL DEFAULT '[]',
+                    trashed_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_open_at INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO profiles (
+                    id, name, fingerprint_seed, platform_os, screen_width, screen_height,
+                    hardware_concurrency, locale, timezone, fingerprint_json, created_at, updated_at
+                ) VALUES (?1, 'Legacy', ?2, 'macos', 1440, 900, 8, 'en-US', 'UTC', ?3, 1, 1)",
+                params!["legacy_prof", i64::from(fp.seed), &fp_json],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let profile = store.get_profile("legacy_prof").unwrap().unwrap();
+        assert_eq!(profile.close_cleanup, CloseCleanupPolicy::default());
+        assert!(!profile.close_cleanup.is_any_enabled());
+
+        // Re-opening must remain idempotent.
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        let again = reopened.get_profile("legacy_prof").unwrap().unwrap();
+        assert_eq!(again.close_cleanup, CloseCleanupPolicy::default());
+    }
+
+    #[test]
+    fn close_cleanup_policy_round_trips_across_create_update_list_and_clone() {
+        let tmp = TempDirGuard::new("store-close-cleanup-roundtrip");
+        let profiles_root = tmp.path().join("profiles");
+        let store = Store::open_in_memory().unwrap();
+
+        let initial_policy = CloseCleanupPolicy {
+            clear_history: true,
+            clear_tabs: false,
+            clear_cookies: false,
+            clear_site_storage: true,
+        };
+        let created = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Cleanup Profile".to_owned(),
+                    close_cleanup: Some(initial_policy.clone()),
+                    ..ProfileCreateInput::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(created.close_cleanup, initial_policy);
+        assert!(created.close_cleanup.is_any_enabled());
+
+        let updated_policy = CloseCleanupPolicy {
+            clear_history: true,
+            clear_tabs: true,
+            clear_cookies: true,
+            clear_site_storage: false,
+        };
+        let updated = store
+            .update_profile(
+                &created.id,
+                ProfileUpdateInput {
+                    close_cleanup: Some(updated_policy.clone()),
+                    ..ProfileUpdateInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.close_cleanup, updated_policy);
+
+        let listed = store.list_profiles(&ProfileListFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].close_cleanup, updated_policy);
+
+        let cloned = store
+            .clone_profile(
+                &created.id,
+                Some("Cleanup Copy".to_owned()),
+                CloneMode::SettingsOnly,
+                &profiles_root,
+                false,
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(cloned.close_cleanup, updated_policy);
+        assert_eq!(
+            store.get_profile(&cloned.id).unwrap().unwrap().close_cleanup,
+            updated_policy
+        );
     }
 }

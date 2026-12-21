@@ -3,6 +3,7 @@ import {
   AppWindow,
   Clock,
   Copy,
+  Eraser,
   Globe,
   Laptop,
   Loader2,
@@ -17,7 +18,12 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import type { Profile, ProfileRuntimeView, ViewMode } from "../types";
+import type {
+  CloseCleanupPolicy,
+  Profile,
+  ProfileRuntimeView,
+  ViewMode,
+} from "../types";
 import { ConfirmPurgeButton } from "./ConfirmPurgeButton";
 import {
   avatarPaletteFromSeed,
@@ -27,6 +33,27 @@ import {
   profileInitials,
   webrtcShortLabel,
 } from "../utils/format";
+
+function getCloseCleanupBadge(policy?: CloseCleanupPolicy | null): {
+  label: string;
+  title: string;
+} | null {
+  if (!policy) return null;
+  const parts: string[] = [];
+  if (policy.clear_history) parts.push("история");
+  if (policy.clear_tabs) parts.push("вкладки");
+  if (policy.clear_cookies) parts.push("cookies");
+  if (policy.clear_site_storage) parts.push("хранилище");
+  if (parts.length === 0) return null;
+  const label =
+    parts.length === 1
+      ? `Очистка: ${parts[0]}`
+      : `Автоочистка (${parts.length})`;
+  return {
+    label,
+    title: `Очищается при закрытии: ${parts.join(", ")}`,
+  };
+}
 
 interface ProfileListProps {
   profiles: Profile[];
@@ -172,6 +199,7 @@ export function ProfileList({
                 const isSelected = selectedProfileId === profile.id;
                 const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
                 const proxy = getProxyCapsule(profile);
+                const cleanupBadge = getCloseCleanupBadge(profile.close_cleanup);
 
                 return (
                   <tr
@@ -289,6 +317,19 @@ export function ProfileList({
                             {profile.group_name}
                           </span>
                         )}
+                        {cleanupBadge && (
+                          <span
+                            title={cleanupBadge.title}
+                            style={{
+                              backgroundColor: "var(--warning-soft)",
+                              color: "var(--warning-text)",
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium"
+                          >
+                            <Eraser className="w-2.5 h-2.5 shrink-0" />
+                            {cleanupBadge.label}
+                          </span>
+                        )}
                         {profile.tags.slice(0, 2).map((tag) => (
                           <span
                             key={tag}
@@ -345,6 +386,7 @@ export function ProfileList({
         const isSelected = selectedProfileId === profile.id;
         const palette = avatarPaletteFromSeed(profile.fingerprint.seed);
         const proxy = getProxyCapsule(profile);
+        const cleanupBadge = getCloseCleanupBadge(profile.close_cleanup);
 
         return (
           <article
@@ -493,9 +535,23 @@ export function ProfileList({
                     </div>
                   </div>
 
-                  {/* Tags & Note Preview */}
-                  {(profile.tags.length > 0 || profile.notes) && (
+                  {/* Tags, Close Cleanup Badge & Note Preview */}
+                  {(cleanupBadge || profile.tags.length > 0 || profile.notes) && (
                     <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
+                      {cleanupBadge && (
+                        <span
+                          title={cleanupBadge.title}
+                          style={{
+                            backgroundColor: "var(--warning-soft)",
+                            border: "1px solid var(--warning-border)",
+                            color: "var(--warning-text)",
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-[1.5px] rounded-full text-[11px] font-medium"
+                        >
+                          <Eraser className="w-3 h-3 shrink-0" />
+                          {cleanupBadge.label}
+                        </span>
+                      )}
                       {profile.tags.map((tag) => (
                         <span
                           key={tag}

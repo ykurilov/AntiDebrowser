@@ -157,6 +157,13 @@ export interface FingerprintVerdict {
   checked_at: number;
 }
 
+export interface CloseCleanupPolicy {
+  clear_history: boolean;
+  clear_tabs: boolean;
+  clear_cookies: boolean;
+  clear_site_storage: boolean;
+}
+
 export interface Profile {
   id: string;
   serial: number;
@@ -174,6 +181,7 @@ export interface Profile {
   fp_verdict: FingerprintVerdict | null;
   webrtc_policy: WebRtcPolicy;
   keep_open: boolean;
+  close_cleanup: CloseCleanupPolicy;
   extensions: string[];
   trashed_at: number;
   created_at: number;
@@ -195,6 +203,7 @@ export interface ProfileCreateInput {
   fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null;
   keep_open?: boolean;
+  close_cleanup?: CloseCleanupPolicy | null;
   extensions?: string[];
 }
 
@@ -214,6 +223,7 @@ export interface ProfileUpdateInput {
   fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null;
   keep_open?: boolean | null;
+  close_cleanup?: CloseCleanupPolicy | null;
   extensions?: string[] | null;
 }
 

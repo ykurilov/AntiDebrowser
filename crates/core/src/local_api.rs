@@ -989,6 +989,7 @@ async fn handle_create_profile(body: &[u8], state: &LocalApiState) -> HttpRespon
         fingerprint: None,
         webrtc_policy: req.webrtc_policy,
         keep_open: req.keep_open.unwrap_or(false),
+        close_cleanup: None,
         extensions: req.extensions.unwrap_or_default(),
         last_proxy_check: None,
     };

@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::models::WebRtcPolicy;
+use crate::models::{CloseCleanupPolicy, WebRtcPolicy};
 
 /// Stale Chromium singleton lock artifacts removed from `user_data_dir` root before a fresh launch.
 pub const STALE_LOCK_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
@@ -41,6 +41,45 @@ const RESTORABLE_SESSION_PATHS: &[&str] = &[
     "Default/Current Tabs",
     "Default/Last Session",
     "Default/Last Tabs",
+];
+
+const CLOSE_CLEANUP_HISTORY_PATHS: &[&str] = &[
+    "Default/History",
+    "Default/History-journal",
+    "Default/Visited Links",
+    "Default/Top Sites",
+    "Default/Top Sites-journal",
+    "Default/Shortcuts",
+    "Default/Shortcuts-journal",
+    "Default/Favicons",
+    "Default/Favicons-journal",
+    "Default/Network Action Predictor",
+    "Default/Network Action Predictor-journal",
+    "Default/Media History",
+    "Default/Media History-journal",
+];
+
+const CLOSE_CLEANUP_COOKIES_PATHS: &[&str] = &[
+    "Default/Network/Cookies",
+    "Default/Network/Cookies-journal",
+    "Default/Network/TransportSecurity",
+    "Default/Network/Trust Tokens",
+    "Default/Network/Trust Tokens-journal",
+    "Default/Cookies",
+    "Default/Cookies-journal",
+];
+
+const CLOSE_CLEANUP_SITE_STORAGE_PATHS: &[&str] = &[
+    "Default/Local Storage",
+    "Default/Session Storage",
+    "Default/IndexedDB",
+    "Default/Service Worker",
+    "Default/WebStorage",
+    "Default/File System",
+    "Default/databases",
+    "Default/blob_storage",
+    "Default/Shared Dictionary",
+    "Default/Storage",
 ];
 
 /// Atomically writes `bytes` to `path` via a unique temporary file in the same directory,
@@ -228,34 +267,7 @@ pub fn has_restorable_session(user_data_dir: &Path) -> bool {
 /// `Default/IndexedDB`, `Default/Preferences`, `Default/Secure Preferences`, and `Local State`.
 pub fn clean_post_stop_caches(user_data_dir: &Path) {
     for rel in POST_STOP_CACHE_DIRS {
-        let target = user_data_dir.join(rel);
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                let ft = meta.file_type();
-                let res = if ft.is_dir() && !ft.is_symlink() {
-                    fs::remove_dir_all(&target)
-                } else {
-                    fs::remove_file(&target)
-                };
-                if let Err(err) = res {
-                    if err.kind() != io::ErrorKind::NotFound {
-                        tracing::debug!(
-                            path = %target.display(),
-                            error = %err,
-                            "failed to remove rebuildable post-stop cache"
-                        );
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::debug!(
-                    path = %target.display(),
-                    error = %err,
-                    "failed to stat post-stop cache path"
-                );
-            }
-        }
+        remove_path_best_effort(&user_data_dir.join(rel), "rebuildable post-stop cache");
     }
 
     let sw_cache = user_data_dir.join(SERVICE_WORKER_CACHE_DIR);
@@ -266,6 +278,72 @@ pub fn clean_post_stop_caches(user_data_dir: &Path) {
                 path = %sw_cache.display(),
                 error = %err,
                 "failed to remove oversized Service Worker cache"
+            );
+        }
+    }
+}
+
+/// Applies the profile's optional post-close cleanup policy after Chromium has stopped.
+///
+/// Never touches `Default/Preferences`, `Default/Secure Preferences`, `Local State`,
+/// or `_antidebrowser_stealth`.
+pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPolicy) {
+    if !policy.is_any_enabled() {
+        return;
+    }
+
+    if policy.clear_history {
+        for rel in CLOSE_CLEANUP_HISTORY_PATHS {
+            remove_path_best_effort(&user_data_dir.join(rel), "close cleanup history");
+        }
+    }
+
+    if policy.clear_tabs {
+        for rel in RESTORABLE_SESSION_PATHS {
+            remove_path_best_effort(&user_data_dir.join(rel), "close cleanup tabs");
+        }
+    }
+
+    if policy.clear_cookies {
+        for rel in CLOSE_CLEANUP_COOKIES_PATHS {
+            remove_path_best_effort(&user_data_dir.join(rel), "close cleanup cookies");
+        }
+    }
+
+    if policy.clear_site_storage {
+        for rel in CLOSE_CLEANUP_SITE_STORAGE_PATHS {
+            remove_path_best_effort(&user_data_dir.join(rel), "close cleanup site storage");
+        }
+    }
+}
+
+fn remove_path_best_effort(target: &Path, context: &str) {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            let res = if ft.is_dir() && !ft.is_symlink() {
+                fs::remove_dir_all(target)
+            } else {
+                fs::remove_file(target)
+            };
+            if let Err(err) = res {
+                if err.kind() != io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %target.display(),
+                        context,
+                        error = %err,
+                        "failed to remove path during post-stop cleanup"
+                    );
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::debug!(
+                path = %target.display(),
+                context,
+                error = %err,
+                "failed to stat path during post-stop cleanup"
             );
         }
     }
@@ -566,5 +644,190 @@ mod tests {
         clean_post_stop_caches(root);
         assert!(!root.join(SERVICE_WORKER_CACHE_DIR).exists(), "oversized SW cache must be removed");
         assert!(registration.is_file(), "SW registrations must survive oversized cache cleanup");
+    }
+
+    fn seed_full_profile_fixture(root: &Path) {
+        let files = [
+            // Protected files that must NEVER be removed
+            "Local State",
+            "Default/Preferences",
+            "Default/Secure Preferences",
+            "_antidebrowser_stealth/manifest.json",
+            // History artifacts
+            "Default/History",
+            "Default/History-journal",
+            "Default/Visited Links",
+            "Default/Top Sites",
+            "Default/Top Sites-journal",
+            "Default/Shortcuts",
+            "Default/Shortcuts-journal",
+            "Default/Favicons",
+            "Default/Favicons-journal",
+            "Default/Network Action Predictor",
+            "Default/Network Action Predictor-journal",
+            "Default/Media History",
+            "Default/Media History-journal",
+            // Tab/session artifacts
+            "Default/Sessions/Session_1",
+            "Default/Current Session",
+            "Default/Current Tabs",
+            "Default/Last Session",
+            "Default/Last Tabs",
+            // Cookies & auth artifacts
+            "Default/Network/Cookies",
+            "Default/Network/Cookies-journal",
+            "Default/Network/TransportSecurity",
+            "Default/Network/Trust Tokens",
+            "Default/Network/Trust Tokens-journal",
+            "Default/Cookies",
+            "Default/Cookies-journal",
+            // Site storage artifacts
+            "Default/Local Storage/leveldb/000001.ldb",
+            "Default/Session Storage/000001.ldb",
+            "Default/IndexedDB/https_example.com_0.indexeddb.leveldb/CURRENT",
+            "Default/Service Worker/Database/CURRENT",
+            "Default/WebStorage/QuotaManager",
+            "Default/File System/Origins/CURRENT",
+            "Default/databases/Databases.db",
+            "Default/blob_storage/abc",
+            "Default/Shared Dictionary/db",
+            "Default/Storage/ext/data",
+        ];
+
+        for rel in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"fixture").unwrap();
+        }
+    }
+
+    fn assert_protected_files_intact(root: &Path) {
+        for rel in [
+            "Local State",
+            "Default/Preferences",
+            "Default/Secure Preferences",
+            "_antidebrowser_stealth/manifest.json",
+        ] {
+            assert!(
+                root.join(rel).is_file(),
+                "protected file '{rel}' must NEVER be deleted"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_noop_when_all_flags_disabled() {
+        let tmp = TempDirGuard::new("cleanup-noop");
+        let root = tmp.path();
+        seed_full_profile_fixture(root);
+
+        apply_close_cleanup_policy(root, &CloseCleanupPolicy::default());
+
+        assert_protected_files_intact(root);
+        assert!(root.join("Default/History").is_file());
+        assert!(has_restorable_session(root));
+        assert!(root.join("Default/Network/Cookies").is_file());
+        assert!(root.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_clear_history_only() {
+        let tmp = TempDirGuard::new("cleanup-history");
+        let root = tmp.path();
+        seed_full_profile_fixture(root);
+
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_history: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+
+        for rel in CLOSE_CLEANUP_HISTORY_PATHS {
+            assert!(
+                !root.join(rel).exists(),
+                "history artifact '{rel}' should be deleted"
+            );
+        }
+        assert_protected_files_intact(root);
+        assert!(has_restorable_session(root), "sessions must remain intact");
+        assert!(root.join("Default/Network/Cookies").is_file(), "cookies must remain intact");
+        assert!(root.join("Default/Cookies").is_file(), "legacy cookies must remain intact");
+        assert!(
+            root.join("Default/Local Storage/leveldb/000001.ldb").is_file(),
+            "site storage must remain intact"
+        );
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_clear_tabs_only() {
+        let tmp = TempDirGuard::new("cleanup-tabs");
+        let root = tmp.path();
+        seed_full_profile_fixture(root);
+        assert!(has_restorable_session(root));
+
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_tabs: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+
+        assert!(!has_restorable_session(root), "restorable session must be cleared");
+        for rel in RESTORABLE_SESSION_PATHS {
+            assert!(!root.join(rel).exists(), "tab artifact '{rel}' should be deleted");
+        }
+        assert_protected_files_intact(root);
+        assert!(root.join("Default/History").is_file());
+        assert!(root.join("Default/Network/Cookies").is_file());
+        assert!(root.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_clear_cookies_only() {
+        let tmp = TempDirGuard::new("cleanup-cookies");
+        let root = tmp.path();
+        seed_full_profile_fixture(root);
+
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_cookies: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+
+        for rel in CLOSE_CLEANUP_COOKIES_PATHS {
+            assert!(!root.join(rel).exists(), "cookie artifact '{rel}' should be deleted");
+        }
+        assert_protected_files_intact(root);
+        assert!(root.join("Default/History").is_file());
+        assert!(has_restorable_session(root));
+        assert!(root.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+    }
+
+    #[test]
+    fn apply_close_cleanup_policy_clear_site_storage_only() {
+        let tmp = TempDirGuard::new("cleanup-storage");
+        let root = tmp.path();
+        seed_full_profile_fixture(root);
+
+        apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy {
+                clear_site_storage: true,
+                ..CloseCleanupPolicy::default()
+            },
+        );
+
+        for rel in CLOSE_CLEANUP_SITE_STORAGE_PATHS {
+            assert!(!root.join(rel).exists(), "site storage '{rel}' should be deleted");
+        }
+        assert_protected_files_intact(root);
+        assert!(root.join("Default/History").is_file());
+        assert!(has_restorable_session(root));
+        assert!(root.join("Default/Network/Cookies").is_file());
     }
 }

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Eraser,
   Fingerprint,
   Globe,
   Laptop,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import { api, formatError } from "../api/client";
 import type {
+  CloseCleanupPolicy,
   ExtensionRecord,
   FingerprintConfig,
   GroupRecord,
@@ -68,6 +70,23 @@ export interface ProfileFormModalProps {
   ) => Promise<void>;
 }
 
+const DEFAULT_CLOSE_CLEANUP: CloseCleanupPolicy = {
+  clear_history: false,
+  clear_tabs: false,
+  clear_cookies: false,
+  clear_site_storage: false,
+};
+
+const CLOSE_CLEANUP_ITEMS: Array<{
+  key: keyof CloseCleanupPolicy;
+  label: string;
+}> = [
+  { key: "clear_history", label: "История" },
+  { key: "clear_tabs", label: "Вкладки" },
+  { key: "clear_cookies", label: "Cookies и входы" },
+  { key: "clear_site_storage", label: "Хранилище сайтов" },
+];
+
 function stringArraysEqual(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
   return a.every((v, idx) => v === b[idx]);
@@ -99,6 +118,10 @@ export function ProfileFormModal({
   const [keepOpen, setKeepOpen] = useState(
     () => editingProfile?.keep_open ?? false,
   );
+  const [closeCleanup, setCloseCleanup] = useState<CloseCleanupPolicy>(() => ({
+    ...DEFAULT_CLOSE_CLEANUP,
+    ...(editingProfile?.close_cleanup ?? {}),
+  }));
   const [selectedExtensions, setSelectedExtensions] = useState<string[]>(() =>
     editingProfile ? [...editingProfile.extensions] : [],
   );
@@ -332,6 +355,10 @@ export function ProfileFormModal({
     );
   };
 
+  const handleToggleCloseCleanup = (key: keyof CloseCleanupPolicy) => {
+    setCloseCleanup((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (loadingFp) return;
@@ -367,6 +394,7 @@ export function ProfileFormModal({
           notes: notes.trim(),
           webrtc_policy: webrtcPolicy,
           keep_open: keepOpen,
+          close_cleanup: closeCleanup,
           extensions: selectedExtensions,
         };
 
@@ -423,6 +451,7 @@ export function ProfileFormModal({
           fingerprint,
           webrtc_policy: webrtcPolicy,
           keep_open: keepOpen,
+          close_cleanup: closeCleanup,
           extensions: selectedExtensions,
         });
         onClose();
@@ -452,6 +481,7 @@ export function ProfileFormModal({
     platformOs,
     webrtcPolicy,
     keepOpen,
+    closeCleanup,
     selectedExtensions,
     tagsText,
     notes,
@@ -845,6 +875,69 @@ export function ProfileFormModal({
                 onChange={setKeepOpen}
                 ariaLabel="Постоянный профиль"
               />
+            </div>
+          </div>
+
+          {/* 5b. Close Cleanup Policy */}
+          <div
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-hairline)",
+            }}
+            className="rounded-[12px] p-3 space-y-2"
+          >
+            <div className="space-y-0.5">
+              <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <Eraser className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Очистка при закрытии
+              </span>
+              <p className="text-[11px] text-[var(--text-tertiary)]">
+                По умолчанию всё сохраняется. Отметьте, что удалять при закрытии профиля:
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {CLOSE_CLEANUP_ITEMS.map((item) => {
+                const active = closeCleanup[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleToggleCloseCleanup(item.key)}
+                    style={{
+                      backgroundColor: active
+                        ? "var(--accent-soft)"
+                        : "var(--bg-card)",
+                      border: `1px solid ${
+                        active
+                          ? "var(--accent-border)"
+                          : "var(--border-hairline)"
+                      }`,
+                      color: active
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[12px] font-medium hover:border-[var(--border-strong)] active:scale-[0.97] hig-transition cursor-pointer"
+                  >
+                    <span
+                      style={{
+                        backgroundColor: active
+                          ? "var(--accent)"
+                          : "transparent",
+                        border: active
+                          ? "1px solid var(--accent)"
+                          : "1px solid var(--border-strong)",
+                      }}
+                      className="w-3.5 h-3.5 rounded-[4px] inline-flex items-center justify-center shrink-0"
+                    >
+                      {active && (
+                        <Check className="w-2.5 h-2.5 text-white stroke-[3]" />
+                      )}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

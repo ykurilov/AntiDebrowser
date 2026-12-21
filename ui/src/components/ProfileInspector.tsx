@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Eraser,
   Eye,
   EyeOff,
   Fingerprint,
@@ -31,6 +32,7 @@ import {
 } from "lucide-react";
 import { api, formatError } from "../api/client";
 import type {
+  CloseCleanupPolicy,
   ExtensionRecord,
   GroupRecord,
   InspectorTab,
@@ -515,6 +517,28 @@ export function ProfileInspector({
       {
         fingerprint: {
           ...profile.fingerprint,
+          [key]: val,
+        },
+      },
+      true,
+    );
+  };
+
+  const handleToggleCloseCleanup = async (
+    key: keyof CloseCleanupPolicy,
+    val: boolean,
+  ) => {
+    const current: CloseCleanupPolicy = {
+      clear_history: profile.close_cleanup?.clear_history ?? false,
+      clear_tabs: profile.close_cleanup?.clear_tabs ?? false,
+      clear_cookies: profile.close_cleanup?.clear_cookies ?? false,
+      clear_site_storage: profile.close_cleanup?.clear_site_storage ?? false,
+    };
+    await onUpdateProfile(
+      profile.id,
+      {
+        close_cleanup: {
+          ...current,
           [key]: val,
         },
       },
@@ -1598,6 +1622,66 @@ export function ProfileInspector({
               )}
             </div>
 
+            {/* Close cleanup policy */}
+            <div
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                border: "1px solid var(--border-hairline)",
+              }}
+              className="rounded-[12px] p-3.5 space-y-3"
+            >
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                  <Eraser
+                    className="w-3.5 h-3.5"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  Очистка при закрытии профиля
+                </div>
+                <p className="text-[11px] text-[var(--text-tertiary)]">
+                  По умолчанию всё сохраняется. Выбранные данные удаляются после закрытия браузера.
+                </p>
+              </div>
+              <div className="space-y-2.5">
+                <CleanupToggleRow
+                  label="История посещений"
+                  hint="Удалять историю, посещённые ссылки и подсказки"
+                  checked={Boolean(profile.close_cleanup?.clear_history)}
+                  disabled={isTrashed}
+                  onChange={(next) =>
+                    void handleToggleCloseCleanup("clear_history", next)
+                  }
+                />
+                <CleanupToggleRow
+                  label="Открытые вкладки"
+                  hint="Не восстанавливать вкладки при следующем запуске"
+                  checked={Boolean(profile.close_cleanup?.clear_tabs)}
+                  disabled={isTrashed}
+                  onChange={(next) =>
+                    void handleToggleCloseCleanup("clear_tabs", next)
+                  }
+                />
+                <CleanupToggleRow
+                  label="Cookies и входы"
+                  hint="Сбрасывать авторизацию и cookies сайтов"
+                  checked={Boolean(profile.close_cleanup?.clear_cookies)}
+                  disabled={isTrashed}
+                  onChange={(next) =>
+                    void handleToggleCloseCleanup("clear_cookies", next)
+                  }
+                />
+                <CleanupToggleRow
+                  label="Хранилище сайтов"
+                  hint="Очищать Local Storage, IndexedDB и Service Workers"
+                  checked={Boolean(profile.close_cleanup?.clear_site_storage)}
+                  disabled={isTrashed}
+                  onChange={(next) =>
+                    void handleToggleCloseCleanup("clear_site_storage", next)
+                  }
+                />
+              </div>
+            </div>
+
             {/* Isolation path */}
             <div
               style={{
@@ -1880,6 +1964,39 @@ function ToggleRow({
   return (
     <div className="flex items-center justify-between gap-3">
       <span className="text-[12px] text-[var(--text-primary)]">{label}</span>
+      <AppleSwitch
+        checked={checked}
+        disabled={disabled}
+        ariaLabel={label}
+        onChange={onChange}
+      />
+    </div>
+  );
+}
+
+function CleanupToggleRow({
+  label,
+  hint,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <div className="min-w-0">
+        <div className="text-[12px] font-medium text-[var(--text-primary)] leading-tight">
+          {label}
+        </div>
+        <div className="text-[11px] text-[var(--text-tertiary)] leading-snug">
+          {hint}
+        </div>
+      </div>
       <AppleSwitch
         checked={checked}
         disabled={disabled}
