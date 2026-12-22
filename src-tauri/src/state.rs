@@ -20,6 +20,7 @@ pub struct AppState {
     pub cancel_bg: CancellationToken,
     pub closing: AtomicBool,
     pub confirmed_exit: AtomicBool,
+    pub updating: AtomicBool,
     pub local_api: Mutex<Option<LocalApiHandle>>,
 }
 
@@ -36,6 +37,7 @@ impl AppState {
             cancel_bg: CancellationToken::new(),
             closing: AtomicBool::new(false),
             confirmed_exit: AtomicBool::new(false),
+            updating: AtomicBool::new(false),
             local_api: Mutex::new(None),
         })
     }

@@ -16,7 +16,7 @@ use url::Url;
 
 pub use commands::{
     BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse,
-    ProxyCheckCommandResponse,
+    ProxyCheckCommandResponse, UpdateCheckResult, UpdaterProgressEvent, UpdaterStage,
 };
 pub use mcp_installer::McpClientInstallStatus;
 use state::{default_data_dir, AppState};
@@ -127,6 +127,7 @@ pub fn run() -> i32 {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::ping, commands::get_bootstrap, commands::list_profiles, commands::create_profile,
             commands::update_profile, commands::trash_profile, commands::restore_profile, commands::purge_profile,
@@ -142,6 +143,7 @@ pub fn run() -> i32 {
             commands::create_profile_credential, commands::update_profile_credential,
             commands::delete_profile_credential, commands::get_mcp_clients_status,
             commands::install_mcp_for_client, commands::uninstall_mcp_for_client,
+            commands::check_for_update, commands::install_available_update,
         ])
         .setup(move |app| {
             let data_dir = default_data_dir();
@@ -731,5 +733,96 @@ mod tests {
         let settings_cleared = state.store.get_settings(&state.data_dir_str()).unwrap();
         assert!(settings_cleared.custom_chromium_path.is_none());
         assert_eq!(settings_cleared.pacing.domain_rules.len(), 1);
+    }
+
+    #[test]
+    fn updater_dto_serialization_and_concurrency_guard() {
+        let available = UpdateCheckResult {
+            available: true,
+            current_version: "0.1.0".into(),
+            version: Some("0.2.0".into()),
+            notes: Some("Улучшена стабильность прокси и автообновление".into()),
+            pub_date: Some("2026-12-22T12:00:00Z".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&available).unwrap(),
+            json!({
+                "available": true,
+                "current_version": "0.1.0",
+                "version": "0.2.0",
+                "notes": "Улучшена стабильность прокси и автообновление",
+                "pub_date": "2026-12-22T12:00:00Z"
+            })
+        );
+
+        let up_to_date = UpdateCheckResult {
+            available: false,
+            current_version: "0.1.0".into(),
+            version: None,
+            notes: None,
+            pub_date: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&up_to_date).unwrap(),
+            json!({
+                "available": false,
+                "current_version": "0.1.0",
+                "version": null,
+                "notes": null,
+                "pub_date": null
+            })
+        );
+
+        assert_eq!(
+            serde_json::to_value(&UpdaterProgressEvent {
+                stage: UpdaterStage::Downloading,
+                downloaded_bytes: 512_000,
+                total_bytes: Some(2_048_000),
+            })
+            .unwrap(),
+            json!({
+                "stage": "downloading",
+                "downloaded_bytes": 512_000,
+                "total_bytes": 2_048_000
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&UpdaterProgressEvent {
+                stage: UpdaterStage::ClosingProfiles,
+                downloaded_bytes: 2_048_000,
+                total_bytes: Some(2_048_000),
+            })
+            .unwrap(),
+            json!({
+                "stage": "closing_profiles",
+                "downloaded_bytes": 2_048_000,
+                "total_bytes": 2_048_000
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&UpdaterProgressEvent {
+                stage: UpdaterStage::Installing,
+                downloaded_bytes: 2_048_000,
+                total_bytes: None,
+            })
+            .unwrap(),
+            json!({
+                "stage": "installing",
+                "downloaded_bytes": 2_048_000,
+                "total_bytes": null
+            })
+        );
+
+        let flag = AtomicBool::new(false);
+        {
+            let _guard = commands::UpdatingGuard::try_acquire(&flag).expect("first acquire succeeds");
+            assert!(flag.load(Ordering::Acquire));
+            let err = commands::UpdatingGuard::try_acquire(&flag)
+                .err()
+                .expect("second concurrent acquire must fail");
+            assert!(err.into_string().contains("уже выполняется"));
+        }
+        assert!(!flag.load(Ordering::Acquire));
+        let _reacquired = commands::UpdatingGuard::try_acquire(&flag).expect("acquire after drop succeeds");
     }
 }

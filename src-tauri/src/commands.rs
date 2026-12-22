@@ -1,5 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use antidebrowser_core::extensions::{
     install_extension_from_archive, install_extension_from_dir,
@@ -26,6 +28,7 @@ use antidebrowser_core::store::{ProfileListFilter, StoreError};
 use antidebrowser_core::{health_check, CoreHealth};
 use serde::{Serialize, Serializer};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_updater::UpdaterExt;
 
 use crate::mcp_installer::{self, McpClientInstallStatus};
 use crate::state::{host_cores, AppState};
@@ -179,6 +182,50 @@ pub struct McpStatusPayload {
     pub runtime_file: String,
     pub tools_count: usize,
     pub config_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub available: bool,
+    pub current_version: String,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdaterStage {
+    Downloading,
+    ClosingProfiles,
+    Installing,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdaterProgressEvent {
+    pub stage: UpdaterStage,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+pub(crate) struct UpdatingGuard<'a>(&'a AtomicBool);
+
+impl<'a> UpdatingGuard<'a> {
+    pub(crate) fn try_acquire(flag: &'a AtomicBool) -> Result<Self, CommandError> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CommandError::msg("Обновление уже выполняется"));
+        }
+        Ok(Self(flag))
+    }
+}
+
+impl Drop for UpdatingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 // ============================================================================
@@ -843,4 +890,141 @@ pub fn install_mcp_for_client(client_id: String) -> Result<McpClientInstallStatu
 #[tauri::command]
 pub fn uninstall_mcp_for_client(client_id: String) -> Result<McpClientInstallStatus, CommandError> {
     mcp_installer::uninstall_for_client(&client_id, &user_home_dir()?, &current_mcp_bin())
+}
+
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, CommandError> {
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater()
+        .map_err(|err| CommandError::msg(format!("Не удалось инициализировать проверку обновлений: {err}")))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|err| CommandError::msg(format!("Не удалось проверить обновления: {err}")))?;
+
+    match update {
+        Some(u) => {
+            let pub_date = u
+                .raw_json
+                .get("pub_date")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| u.date.map(|d| d.to_string()));
+            Ok(UpdateCheckResult {
+                available: true,
+                current_version: u.current_version.clone(),
+                version: Some(u.version.clone()),
+                notes: u.body.clone(),
+                pub_date,
+            })
+        }
+        None => Ok(UpdateCheckResult {
+            available: false,
+            current_version,
+            version: None,
+            notes: None,
+            pub_date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn install_available_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let _updating_guard = UpdatingGuard::try_acquire(&state.updating)?;
+
+    let updater = app
+        .updater()
+        .map_err(|err| CommandError::msg(format!("Не удалось инициализировать обновление: {err}")))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|err| CommandError::msg(format!("Не удалось проверить доступность обновления: {err}")))?
+    else {
+        return Err(CommandError::msg("Обновление уже не требуется"));
+    };
+
+    let _ = app.emit(
+        "updater:progress",
+        UpdaterProgressEvent {
+            stage: UpdaterStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    );
+
+    let mut downloaded_bytes: u64 = 0;
+    let mut total_bytes: Option<u64> = None;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    let bytes = update
+        .download(
+            |chunk_len, content_len| {
+                downloaded_bytes = downloaded_bytes.saturating_add(chunk_len as u64);
+                if content_len.is_some() {
+                    total_bytes = content_len;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(80)
+                    || total_bytes.is_some_and(|t| downloaded_bytes >= t)
+                {
+                    last_emit = Instant::now();
+                    let _ = app_for_chunk.emit(
+                        "updater:progress",
+                        UpdaterProgressEvent {
+                            stage: UpdaterStage::Downloading,
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|err| CommandError::msg(format!("Не удалось скачать обновление: {err}")))?;
+
+    let final_downloaded = bytes.len() as u64;
+    let final_total = total_bytes.or(Some(final_downloaded));
+    let _ = app_for_finish.emit(
+        "updater:progress",
+        UpdaterProgressEvent {
+            stage: UpdaterStage::Downloading,
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total,
+        },
+    );
+
+    let _ = app.emit(
+        "updater:progress",
+        UpdaterProgressEvent {
+            stage: UpdaterStage::ClosingProfiles,
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total,
+        },
+    );
+    tracing::info!("Updater stopping all active Chromium profiles gracefully before install");
+    state.launcher.stop_all_graceful().await;
+
+    let _ = app.emit(
+        "updater:progress",
+        UpdaterProgressEvent {
+            stage: UpdaterStage::Installing,
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total,
+        },
+    );
+    update
+        .install(&bytes)
+        .map_err(|err| CommandError::msg(format!("Не удалось установить обновление: {err}")))?;
+
+    tracing::info!(version = %update.version, "Update installed; restarting AntiDebrowser");
+    state.cancel_bg.cancel();
+    state.shutdown_local_api().await;
+    state.confirmed_exit.store(true, Ordering::Release);
+    app.restart();
 }

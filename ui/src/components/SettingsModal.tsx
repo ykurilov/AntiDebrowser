@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
-  Check, Copy, Cpu, Download, FolderOpen, Gauge, HardDrive, Loader2,
-  Monitor, Moon, Plug, Plus, Settings2, Sun, Terminal, Trash2,
+  ArrowDownCircle, Check, Copy, Cpu, Download, FolderOpen, Gauge, HardDrive, Loader2,
+  Monitor, Moon, Plug, Plus, RefreshCw, Settings2, Sun, Terminal, Trash2,
 } from "lucide-react";
 import { api, formatError } from "../api/client";
 import type * as T from "../types";
@@ -14,10 +14,18 @@ interface SettingsModalProps {
   runtimes: T.RuntimeInfo[];
   downloadProgress: T.RuntimeDownloadProgress | null;
   downloadingKind: "patched" | "cft" | null;
+  appVersion: string;
+  availableUpdate: T.UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  updateProgress: T.UpdaterProgressEvent | null;
+  runningProfilesCount: number;
   onClose: () => void;
   onSaveSettings: (patch: Partial<T.AppSettings>) => Promise<boolean>;
   onDownloadRuntime: (kind: "patched" | "cft") => Promise<void>;
   onSetCustomChromiumPath: (path: string | null) => Promise<T.RuntimeInfo | null>;
+  onCheckForUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
   onNotify: (kind: T.ToastMessage["kind"], title: string, description?: string) => void;
 }
 
@@ -28,6 +36,12 @@ const STAGES: Record<string, string> = {
   extracting: isMacPlatform() ? "Распаковка архива (ditto)…" : "Распаковка архива…",
   verifying: "Проверка SHA-256 бинарника…",
   ready: "Готово",
+};
+
+const UPDATER_STAGES: Record<T.UpdaterStage, string> = {
+  downloading: "Скачивание…",
+  closing_profiles: "Закрываем профили…",
+  installing: "Установка и перезапуск…",
 };
 
 const TABS: Array<{ id: T.SettingsTab; label: string; icon: typeof Cpu }> = [
@@ -53,7 +67,8 @@ const FALLBACK_MCP_BIN_WIN = "%LOCALAPPDATA%\\AntiDebrowser\\antidebrowser-mcp.e
 
 export function SettingsModal({
   initialTab = "runtime", settings, runtimes, downloadProgress, downloadingKind,
-  onClose, onSaveSettings, onDownloadRuntime, onSetCustomChromiumPath, onNotify,
+  appVersion, availableUpdate, checkingUpdate, installingUpdate, updateProgress, runningProfilesCount,
+  onClose, onSaveSettings, onDownloadRuntime, onSetCustomChromiumPath, onCheckForUpdate, onInstallUpdate, onNotify,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<T.SettingsTab>(initialTab);
   const [copiedKey, setCopiedKey] = useState<"dir" | "bin" | "json" | null>(null);
@@ -187,6 +202,10 @@ export function SettingsModal({
 
   const progressPct = downloadProgress?.total_bytes
     ? Math.min(100, Math.round((downloadProgress.downloaded_bytes / downloadProgress.total_bytes) * 100))
+    : null;
+  const currentAppVersion = availableUpdate?.current_version || appVersion || "0.1.0";
+  const updateProgressPct = updateProgress?.total_bytes
+    ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
     : null;
 
   return (
@@ -518,6 +537,111 @@ export function SettingsModal({
 
       {tab === "general" && (
         <div className="space-y-4">
+          <div className="lg-card-muted rounded-[12px] p-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    <ArrowDownCircle className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    Обновления приложения
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular font-medium bg-[var(--bg-segmented)] text-[var(--text-secondary)]">
+                    AntiDebrowser v{currentAppVersion}
+                  </span>
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {installingUpdate ? (
+                    <span className="text-[var(--accent-text)] font-medium">
+                      {updateProgress ? UPDATER_STAGES[updateProgress.stage] : UPDATER_STAGES.downloading}
+                    </span>
+                  ) : availableUpdate?.available && availableUpdate.version ? (
+                    <span>
+                      Доступна новая версия{" "}
+                      <strong className="font-semibold font-mono-tabular text-[var(--text-primary)]">
+                        v{availableUpdate.version}
+                      </strong>
+                      {runningProfilesCount > 0 ? " · запущенные профили будут бережно закрыты" : ""}
+                    </span>
+                  ) : availableUpdate && !availableUpdate.available ? (
+                    <span className="inline-flex items-center gap-1.5 text-[var(--success-text)] font-medium">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      Установлена последняя версия
+                    </span>
+                  ) : (
+                    <span>Проверка новых версий AntiDebrowser с криптографической подписью</span>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={checkingUpdate || installingUpdate}
+                onClick={() => void onCheckForUpdate()}
+                className="lg-btn shrink-0"
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                )}
+                Проверить обновления
+              </button>
+            </div>
+
+            {availableUpdate?.available && availableUpdate.notes && !installingUpdate && (
+              <div className="rounded-[9px] px-3 py-2 text-[11.5px] text-[var(--text-secondary)] bg-[var(--bg-card)] border border-[var(--border-hairline)] whitespace-pre-line leading-relaxed max-h-[96px] overflow-y-auto mac-scroll">
+                {availableUpdate.notes}
+              </div>
+            )}
+
+            {installingUpdate && (
+              <div className="lg-tone-accent rounded-[10px] p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-[11.5px]">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {updateProgress ? UPDATER_STAGES[updateProgress.stage] : UPDATER_STAGES.downloading}
+                  </span>
+                  <span className="font-mono-tabular font-semibold text-[var(--accent)]">
+                    {updateProgress?.stage === "downloading"
+                      ? updateProgressPct !== null
+                        ? `${updateProgressPct}%`
+                        : formatBytes(updateProgress.downloaded_bytes)
+                      : "100%"}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full overflow-hidden bg-[var(--bg-card)]">
+                  <div
+                    style={{
+                      width:
+                        updateProgress?.stage === "downloading"
+                          ? `${updateProgressPct ?? 25}%`
+                          : "100%",
+                    }}
+                    className="h-full rounded-full bg-[var(--accent)] hig-transition"
+                  />
+                </div>
+                {updateProgress?.stage === "downloading" && updateProgress.downloaded_bytes > 0 && (
+                  <div className="text-[10.5px] font-mono-tabular text-[var(--text-secondary)]">
+                    {formatBytes(updateProgress.downloaded_bytes)}
+                    {updateProgress.total_bytes ? ` / ${formatBytes(updateProgress.total_bytes)}` : ""}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {availableUpdate?.available && availableUpdate.version && !installingUpdate && (
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => void onInstallUpdate()}
+                  className="lg-btn-primary lg-btn-md"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Обновить до v{availableUpdate.version} и перезапустить
+                </button>
+              </div>
+            )}
+          </div>
+
           <div className="space-y-1.5">
             <label className="text-[12px] font-semibold text-[var(--text-secondary)]">Оформление</label>
             <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[34px]">

@@ -32,6 +32,7 @@ export const api = {
       runtimes: ((raw.runtimes ?? raw.chromium_runtimes) as T.RuntimeInfo[] | undefined) ?? [],
       runtime_views: runtime_views ?? (await invoke<T.ProfileRuntimeView[]>("get_runtime_views")),
       settings: (raw.settings as T.AppSettings | undefined) ?? (await invoke<T.AppSettings>("get_settings")),
+      core: raw.core as T.CoreHealth | undefined,
     };
   },
 
@@ -162,6 +163,9 @@ export const api = {
   uninstallMcpForClient: (clientId: T.McpClientId) =>
     call<T.McpClientInstallStatus>("uninstall_mcp_for_client", { clientId }, () => mockApi.uninstallMcpForClient(clientId)),
 
+  checkForUpdate: () => call<T.UpdateCheckResult>("check_for_update", undefined, () => mockApi.checkForUpdate()),
+  installAvailableUpdate: () => call<void>("install_available_update", undefined, () => mockApi.installAvailableUpdate()),
+
   async pickFile(options: { title: string; directory?: boolean; extensions?: string[]; filterName?: string }): Promise<string | null> {
     if (!isTauriRuntime()) {
       const sample = options.directory
@@ -190,4 +194,6 @@ export const api = {
     isTauriRuntime() ? listen("profiles:changed", () => handler()) : Promise.resolve(() => {}),
   onRuntimeDownloadProgress: (handler: (progress: T.RuntimeDownloadProgress) => void): Promise<UnlistenFn> =>
     isTauriRuntime() ? listen<T.RuntimeDownloadProgress>("runtime:download-progress", (e) => handler(e.payload)) : Promise.resolve(mockApi.subscribeDownloadProgress(handler)),
+  onUpdaterProgress: (handler: (progress: T.UpdaterProgressEvent) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<T.UpdaterProgressEvent>("updater:progress", (e) => handler(e.payload)) : Promise.resolve(() => {}),
 };

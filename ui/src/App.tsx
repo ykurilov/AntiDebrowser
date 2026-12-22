@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { ArrowDownCircle, Loader2 } from "lucide-react";
 import { api, formatError, isTauriRuntime } from "./api/client";
 import { CloneProfileModal } from "./components/CloneProfileModal";
 import { ExtensionsWorkspace } from "./components/ExtensionsWorkspace";
@@ -10,6 +10,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import type * as T from "./types";
+import { formatBytes } from "./utils/format";
 import { proxiesEqual } from "./utils/proxy";
 
 const DEFAULT_SETTINGS: T.AppSettings = {
@@ -20,6 +21,12 @@ const DEFAULT_SETTINGS: T.AppSettings = {
 };
 
 const FOCUS_SYNC_THROTTLE_MS = 2000;
+const AUTO_UPDATE_CHECK_DELAY_MS = 4000;
+const UPDATER_STAGE_LABELS: Record<T.UpdaterStage, string> = {
+  downloading: "Скачивание…",
+  closing_profiles: "Закрываем профили…",
+  installing: "Установка и перезапуск…",
+};
 const SECTION_TITLES: Record<T.NavSection, string> = {
   all: "Все профили", running: "Запущенные", keep_open: "Постоянные", extensions: "Расширения", trash: "Корзина",
 };
@@ -60,6 +67,12 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
   const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
   const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [availableUpdate, setAvailableUpdate] = useState<T.UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<T.UpdaterProgressEvent | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [toasts, setToasts] = useState<T.ToastMessage[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -69,6 +82,8 @@ export function App() {
   const runtimeClockRef = useRef(0);
   const runtimeTouchedAtRef = useRef<Record<string, number>>({});
   const bootstrappedRef = useRef(false);
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const updateCheckedOnBootRef = useRef(false);
   const lastSyncRef = useRef(0);
   const syncEpochRef = useRef(0);
   const pendingSettingsSavesRef = useRef(0);
@@ -133,14 +148,55 @@ export function App() {
     void api.getBootstrap()
       .then((d) => {
         bootstrappedRef.current = true;
+        setBootstrapped(true);
         if (syncEpochRef.current !== bootEpoch) return;
         setProfiles(d.profiles); setGroups(d.groups); setExtensions(d.extensions);
         setRuntimes(d.runtimes); setSettings(d.settings);
+        if (d.core?.version) setAppVersion(d.core.version);
         applyRuntimeSnapshot(d.runtime_views, requestedAt);
       })
       .catch((err) => notify("error", "Ошибка загрузки данных", formatError(err)))
       .finally(() => setLoading(false));
   }, [notify, applyRuntimeSnapshot]);
+
+  const handleCheckForUpdate = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    setCheckingUpdate(true);
+    try {
+      const result = await api.checkForUpdate();
+      setAvailableUpdate(result);
+      if (result.current_version) setAppVersion(result.current_version);
+      if (result.available && !silent) setUpdateDismissed(false);
+    } catch (err) {
+      if (!silent) {
+        notify("error", "Не удалось проверить обновления", formatError(err));
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [notify]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateProgress({ stage: "downloading", downloaded_bytes: 0, total_bytes: null });
+    try {
+      await api.installAvailableUpdate();
+    } catch (err) {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      notify("error", "Не удалось установить обновление", formatError(err));
+    }
+  }, [installingUpdate, notify]);
+
+  useEffect(() => {
+    if (!bootstrapped || updateCheckedOnBootRef.current) return;
+    updateCheckedOnBootRef.current = true;
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdate({ silent: true });
+    }, AUTO_UPDATE_CHECK_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapped, handleCheckForUpdate]);
 
   const syncFromBackend = useCallback(async () => {
     if (!bootstrappedRef.current) return;
@@ -177,6 +233,7 @@ export function App() {
       }
     }));
     register(api.onProfilesChanged(() => void syncFromBackend()));
+    register(api.onUpdaterProgress((p) => setUpdateProgress(p)));
 
     const onFocus = () => { if (Date.now() - lastSyncRef.current >= FOCUS_SYNC_THROTTLE_MS) void syncFromBackend(); };
     window.addEventListener("focus", onFocus);
@@ -489,6 +546,15 @@ export function App() {
   }, [enqueueProfileExtensionUpdate, notify]);
 
   const hasActiveFilters = Boolean(searchQuery.trim() || selectedGroup || selectedTag || activeSection !== "all");
+  const runningProfilesCount = useMemo(
+    () => Object.values(runtimeById).filter((v) => v.state === "running" || v.state === "starting").length,
+    [runtimeById],
+  );
+  const showUpdateBanner = Boolean(availableUpdate?.available && availableUpdate.version && (!updateDismissed || installingUpdate));
+  const updateProgressPct = updateProgress?.total_bytes
+    ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
+    : null;
+  const updateStageLabel = updateProgress ? UPDATER_STAGE_LABELS[updateProgress.stage] : UPDATER_STAGE_LABELS.downloading;
 
   return (
     <div className="lg-canvas h-screen w-screen flex overflow-hidden text-[var(--text-primary)]">
@@ -541,6 +607,95 @@ export function App() {
           onNewProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
           onOpenSettings={() => { setSettingsTab("general"); setSettingsOpen(true); }}
         />
+
+        {showUpdateBanner && availableUpdate?.version && (
+          <div className="px-5 pb-2.5 shrink-0 animate-fade-in">
+            <div className="lg-glass-surface rounded-[14px] px-3.5 py-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                    {installingUpdate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ArrowDownCircle className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap text-[12.5px] leading-snug text-[var(--text-primary)]">
+                      <span>
+                        Доступна версия <strong className="font-semibold font-mono-tabular">v{availableUpdate.version}</strong>
+                      </span>
+                      {installingUpdate && (
+                        <span className="text-[11.5px] font-medium text-[var(--accent-text)]">
+                          {updateStageLabel}
+                        </span>
+                      )}
+                    </div>
+                    {!installingUpdate && runningProfilesCount > 0 && (
+                      <div className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
+                        Запущенные профили будут бережно закрыты
+                      </div>
+                    )}
+                    {!installingUpdate && runningProfilesCount === 0 && availableUpdate.notes && (
+                      <div className="text-[11.5px] text-[var(--text-secondary)] truncate max-w-[520px]">
+                        {availableUpdate.notes.split("\n")[0]}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {installingUpdate ? (
+                  <div className="text-[11.5px] font-mono-tabular font-semibold text-[var(--accent)] shrink-0">
+                    {updateProgress?.stage === "downloading"
+                      ? updateProgressPct !== null
+                        ? `${updateProgressPct}%`
+                        : formatBytes(updateProgress.downloaded_bytes)
+                      : "100%"}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleInstallUpdate()}
+                      className="lg-btn-primary"
+                    >
+                      Обновить
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUpdateDismissed(true)}
+                      className="lg-btn"
+                    >
+                      Позже
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {installingUpdate && (
+                <div className="space-y-1">
+                  <div className="h-1.5 rounded-full overflow-hidden bg-[var(--bg-segmented)]">
+                    <div
+                      style={{
+                        width:
+                          updateProgress?.stage === "downloading"
+                            ? `${updateProgressPct ?? 25}%`
+                            : "100%",
+                      }}
+                      className="h-full rounded-full bg-[var(--accent)] hig-transition"
+                    />
+                  </div>
+                  {updateProgress?.stage === "downloading" && updateProgress.downloaded_bytes > 0 && (
+                    <div className="text-[10.5px] font-mono-tabular text-[var(--text-tertiary)]">
+                      {formatBytes(updateProgress.downloaded_bytes)}
+                      {updateProgress.total_bytes ? ` / ${formatBytes(updateProgress.total_bytes)}` : ""}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {loading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
@@ -664,10 +819,18 @@ export function App() {
           runtimes={runtimes}
           downloadProgress={downloadProgress}
           downloadingKind={downloadingKind}
+          appVersion={appVersion}
+          availableUpdate={availableUpdate}
+          checkingUpdate={checkingUpdate}
+          installingUpdate={installingUpdate}
+          updateProgress={updateProgress}
+          runningProfilesCount={runningProfilesCount}
           onClose={() => setSettingsOpen(false)}
           onSaveSettings={handleSaveSettings}
           onDownloadRuntime={handleDownloadRuntime}
           onSetCustomChromiumPath={handleSetCustomChromiumPath}
+          onCheckForUpdate={() => handleCheckForUpdate({ silent: false })}
+          onInstallUpdate={handleInstallUpdate}
           onNotify={notify}
         />
       )}

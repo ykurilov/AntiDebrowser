@@ -182,6 +182,7 @@ export interface PingResponse { ok: boolean; appName: string; core: CoreHealth; 
 export interface BootstrapPayload {
   profiles: Profile[]; groups: GroupRecord[]; extensions: ExtensionRecord[];
   runtimes: RuntimeInfo[]; runtime_views: ProfileRuntimeView[]; settings: AppSettings;
+  core?: CoreHealth;
 }
 
 export interface CaptureFingerprintResult {
@@ -191,6 +192,22 @@ export interface CaptureFingerprintResult {
 export interface McpStatusPayload {
   ready: boolean; port: number | null; binary_path: string;
   runtime_file: string; tools_count: number; config_json: string;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  notes: string | null;
+  pub_date: string | null;
+}
+
+export type UpdaterStage = "downloading" | "closing_profiles" | "installing";
+
+export interface UpdaterProgressEvent {
+  stage: UpdaterStage;
+  downloaded_bytes: number;
+  total_bytes: number | null;
 }
 
 export type NavSection = "all" | "running" | "keep_open" | "extensions" | "trash";
