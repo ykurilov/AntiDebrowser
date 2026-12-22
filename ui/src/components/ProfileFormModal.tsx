@@ -8,7 +8,7 @@ import {
 import { api, formatError } from "../api/client";
 import type * as T from "../types";
 import {
-  countryCodeToFlag, formatSerial, formatTimestamp, languagesForLocale,
+  countryCodeToFlag, formatSerial, formatTimestamp, isMacPlatform, languagesForLocale,
   platformLabel, proxyFailureBadge, webrtcFullLabel,
 } from "../utils/format";
 import { proxiesEqual, proxyCheckPersistence, proxyInputKey, serializeProxyForInput } from "../utils/proxy";
@@ -90,11 +90,13 @@ export function ProfileFormModal({
   onClose, onCreate, onUpdate, onProfileReplaced, onProxyCheckPersisted, onOpenExtensionsWorkspace, onNotify,
 }: ProfileFormModalProps) {
   const isEdit = Boolean(editingProfile);
+  const isMac = isMacPlatform();
+  const defaultOs: T.PlatformOs = isMac ? "macos" : "windows";
   const [activeTab, setActiveTab] = useState<T.ProfileModalTab>("general");
 
   const [name, setName] = useState(() => editingProfile?.name ?? "");
   const [groupName, setGroupName] = useState(() => editingProfile?.group_name ?? defaultGroupName);
-  const [platformOs, setPlatformOs] = useState<T.PlatformOs>(() => editingProfile?.fingerprint.platform_os ?? "macos");
+  const [platformOs, setPlatformOs] = useState<T.PlatformOs>(() => editingProfile?.fingerprint.platform_os ?? defaultOs);
   const [tags, setTags] = useState<string[]>(() => (editingProfile ? [...editingProfile.tags] : []));
   const [tagInput, setTagInput] = useState("");
   const [notes, setNotes] = useState(() => editingProfile?.notes ?? "");
@@ -245,7 +247,7 @@ export function ProfileFormModal({
     }
   };
 
-  useEffect(() => { if (!editingProfile) void loadFingerprint("macos"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  useEffect(() => { if (!editingProfile) void loadFingerprint(defaultOs); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
 
   useEffect(() => {
     if (!fingerprint) return setMismatchWarning(null);
@@ -683,7 +685,13 @@ export function ProfileFormModal({
     ? `${activeObserved?.hardware_concurrency ?? fingerprint.hardware_concurrency} ядер · ${activeObserved?.device_memory ?? fingerprint.device_memory} ГБ RAM`
     : "—";
   const displayTzLocale = `${activeObserved?.timezone || fingerprint?.timezone || "—"} · ${activeObserved?.languages[0] || activeObserved?.language || fingerprint?.locale || "—"}`;
-  const isolationPath = editingProfile ? `${(dataDir || "~/Library/Application Support/com.antidebrowser.desktop").replace(/\/$/, "")}/profiles/${editingProfile.id}` : "";
+  const defaultDataDirHint = isMac
+    ? "~/Library/Application Support/com.antidebrowser.desktop"
+    : "%APPDATA%\\com.antidebrowser.desktop";
+  const pathSep = !isMac || dataDir.includes("\\") ? "\\" : "/";
+  const isolationPath = editingProfile
+    ? `${(dataDir || defaultDataDirHint).replace(/[\\/]+$/, "")}${pathSep}profiles${pathSep}${editingProfile.id}`
+    : "";
 
   const formSnapshot = JSON.stringify({
     name, groupName, platformOs, tags, tagInput, notes, selectedExts, proxyRaw, defaultScheme,

@@ -31,8 +31,18 @@ use crate::mcp_installer::{self, McpClientInstallStatus};
 use crate::state::{host_cores, AppState};
 
 pub const MCP_TOOLS_COUNT: usize = 29;
-pub const FALLBACK_MCP_BINARY_PATH: &str =
+
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MACOS_MCP_BINARY_PATH: &str =
     "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+
+#[cfg(target_os = "macos")]
+pub const FALLBACK_MCP_BINARY_PATH: &str = DEFAULT_MACOS_MCP_BINARY_PATH;
+
+#[cfg(target_os = "windows")]
+pub const MCP_BINARY_NAME: &str = "antidebrowser-mcp.exe";
+#[cfg(not(target_os = "windows"))]
+pub const MCP_BINARY_NAME: &str = "antidebrowser-mcp";
 
 /// IPC error serialized as a plain human-readable string for the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,13 +545,32 @@ pub(crate) async fn set_custom_chromium_path_impl(
     Ok(Some(info))
 }
 
+pub(crate) fn fallback_mcp_binary_path() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        DEFAULT_MACOS_MCP_BINARY_PATH.to_owned()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs::data_local_dir()
+            .map(|d| d.join("AntiDebrowser").join(MCP_BINARY_NAME))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\AntiDebrowser").join(MCP_BINARY_NAME))
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        MCP_BINARY_NAME.to_owned()
+    }
+}
+
 pub(crate) fn resolve_mcp_binary_path_from(current_exe: Option<&Path>) -> String {
     current_exe
         .and_then(Path::parent)
-        .map(|d| d.join("antidebrowser-mcp"))
+        .map(|d| d.join(MCP_BINARY_NAME))
         .filter(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| FALLBACK_MCP_BINARY_PATH.to_owned())
+        .unwrap_or_else(fallback_mcp_binary_path)
 }
 
 fn current_mcp_bin() -> String {

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Folder, FolderPlus, Layers, Pencil, Pin, PlayCircle, Puzzle, Tag, Trash2, X } from "lucide-react";
 import type { GroupRecord, NavSection, RuntimeInfo } from "../types";
+import { isMacPlatform } from "../utils/format";
 import { BrandLogo } from "./BrandLogo";
 
 interface SidebarProps {
@@ -74,9 +75,14 @@ export function Sidebar({
     </div>
   );
 
+  const isMac = isMacPlatform();
+
   return (
     <aside style={{ width: 236 }} className="lg-sidebar m-2 mr-0 rounded-[16px] shrink-0 h-[calc(100%-16px)] flex flex-col select-none overflow-hidden">
-      <div data-tauri-drag-region className="pt-[42px] px-3.5 pb-3 flex items-center gap-2.5 shrink-0">
+      <div
+        data-tauri-drag-region={isMac ? "" : undefined}
+        className={`${isMac ? "pt-[42px]" : "pt-4"} px-3.5 pb-3 flex items-center gap-2.5 shrink-0`}
+      >
         <BrandLogo size={28} className="shrink-0 pointer-events-none" />
         <div className="min-w-0 flex-1 pointer-events-none">
           <div className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">AntiDebrowser</div>

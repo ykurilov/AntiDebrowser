@@ -30,6 +30,7 @@ pub fn is_allowed_app_url(url: &Url) -> bool {
 fn is_allowed_app_url_in_mode(url: &Url, allow_dev_origins: bool) -> bool {
     match url.scheme() {
         "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" if url.host_str() == Some("tauri.localhost") && url.port().is_none() => true,
         "http" if allow_dev_origins => match url.host_str() {
             Some("localhost") => url.port() == Some(1420),
             Some("127.0.0.1") => true,
@@ -240,17 +241,24 @@ mod tests {
         assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("com.antidebrowser.desktop"));
         #[cfg(target_os = "macos")]
         assert!(dir.to_string_lossy().contains("Library/Application Support/com.antidebrowser.desktop"));
+        #[cfg(target_os = "windows")]
+        assert!(dir.to_string_lossy().ends_with("com.antidebrowser.desktop"));
         assert!(state::host_cores() >= 1);
         assert!(include_str!("lib.rs").contains("traffic_light_position(tauri::LogicalPosition::new(18.0, 27.0))"));
 
         for (raw, expected) in [
-            ("tauri://localhost", true), ("tauri://localhost/index.html", true), ("http://localhost:1420/", true),
-            ("http://127.0.0.1:1420/settings", true), ("http://localhost:3000/", false), ("https://example.com", false),
+            ("tauri://localhost", true), ("tauri://localhost/index.html", true),
+            ("http://tauri.localhost/", true), ("https://tauri.localhost/index.html", true),
+            ("http://tauri.localhost.evil.com/", false),
+            ("http://localhost:1420/", true), ("http://127.0.0.1:1420/settings", true),
+            ("http://localhost:3000/", false), ("https://example.com", false),
             ("http://evil.example.com", false), ("file:///etc/passwd", false),
         ] {
             assert_eq!(is_allowed_app_url(&Url::parse(raw).unwrap()), expected, "url={raw}");
         }
         assert!(is_allowed_app_url_in_mode(&Url::parse("tauri://localhost/index.html").unwrap(), false));
+        assert!(is_allowed_app_url_in_mode(&Url::parse("http://tauri.localhost/index.html").unwrap(), false));
+        assert!(is_allowed_app_url_in_mode(&Url::parse("https://tauri.localhost/").unwrap(), false));
         assert!(!is_allowed_app_url_in_mode(&Url::parse("http://localhost:1420/").unwrap(), false));
         assert!(!is_allowed_app_url_in_mode(&Url::parse("http://127.0.0.1:1420/").unwrap(), false));
         assert!(is_allowed_app_url_in_mode(&Url::parse("http://localhost:1420/").unwrap(), true));
@@ -404,16 +412,16 @@ mod tests {
         let state = tmp.open_state();
 
         let initial = commands::get_mcp_status_impl(&state);
-        assert!(!initial.ready && initial.port.is_none() && initial.tools_count == 29 && initial.binary_path.ends_with("antidebrowser-mcp"));
+        assert!(!initial.ready && initial.port.is_none() && initial.tools_count == 29 && initial.binary_path.ends_with(commands::MCP_BINARY_NAME));
         assert_eq!(initial.runtime_file, runtime_descriptor_path(&state.data_dir).to_string_lossy());
 
-        let fake_dir = tmp.0.join("AntiDebrowser.app/Contents/MacOS");
+        let fake_dir = tmp.0.join("AntiDebrowserInstall");
         std::fs::create_dir_all(&fake_dir).unwrap();
-        let (fake_exe, fake_mcp) = (fake_dir.join("antidebrowser"), fake_dir.join("antidebrowser-mcp"));
+        let (fake_exe, fake_mcp) = (fake_dir.join("antidebrowser"), fake_dir.join(commands::MCP_BINARY_NAME));
         std::fs::write(&fake_exe, b"").unwrap();
         std::fs::write(&fake_mcp, b"").unwrap();
         assert_eq!(commands::resolve_mcp_binary_path_from(Some(&fake_exe)), fake_mcp.to_string_lossy());
-        assert_eq!(commands::resolve_mcp_binary_path_from(Some(&tmp.0.join("none/antidebrowser"))), commands::FALLBACK_MCP_BINARY_PATH);
+        assert_eq!(commands::resolve_mcp_binary_path_from(Some(&tmp.0.join("none/antidebrowser"))), commands::fallback_mcp_binary_path());
 
         let port = state.start_local_api("0.1.0-test".into()).await.unwrap();
         let desc_path = runtime_descriptor_path(&state.data_dir);
@@ -660,54 +668,63 @@ mod tests {
         assert_eq!(activated.pacing.domain_rules.len(), 1);
         assert_eq!(activated.pacing.domain_rules[0].domain, "instagram.com");
 
-        // Create a valid fake Chromium binary and a symlink pointing to it
-        let real_bin = tmp.0.join("fake-chromium-real");
-        std::fs::write(&real_bin, b"#!/bin/sh\necho \"Chromium 155.0.8059.85\"\n").unwrap();
+        // Create a valid fake Chromium binary and a symlink pointing to it (Unix-only shell script + symlink)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+
+            let real_bin = tmp.0.join("fake-chromium-real");
+            std::fs::write(&real_bin, b"#!/bin/sh\necho \"Chromium 155.0.8059.85\"\n").unwrap();
             let mut perms = std::fs::metadata(&real_bin).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&real_bin, perms).unwrap();
-        }
-        let symlink_bin = tmp.0.join("chromium-symlink");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_bin, &symlink_bin).unwrap();
+            let symlink_bin = tmp.0.join("chromium-symlink");
+            std::os::unix::fs::symlink(&real_bin, &symlink_bin).unwrap();
 
-        let info = commands::set_custom_chromium_path_impl(
-            &state,
-            Some(symlink_bin.to_string_lossy().into_owned()),
-        )
-        .await
-        .unwrap()
-        .expect("expected validated RuntimeInfo");
-        let canon_real = std::fs::canonicalize(&real_bin).unwrap();
-        assert_eq!(info.id, "custom");
-        assert_eq!(PathBuf::from(&info.executable_path), canon_real);
-        let settings_after = state.store.get_settings(&state.data_dir_str()).unwrap();
-        assert_eq!(settings_after.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
-        assert_eq!(settings_after.pacing.domain_rules.len(), 1);
-        assert_eq!(settings_after.pacing.domain_rules[0].domain, "instagram.com");
+            let info = commands::set_custom_chromium_path_impl(
+                &state,
+                Some(symlink_bin.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap()
+            .expect("expected validated RuntimeInfo");
+            let canon_real = std::fs::canonicalize(&real_bin).unwrap();
+            assert_eq!(info.id, "custom");
+            assert_eq!(PathBuf::from(&info.executable_path), canon_real);
+            let settings_after = state.store.get_settings(&state.data_dir_str()).unwrap();
+            assert_eq!(settings_after.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
+            assert_eq!(settings_after.pacing.domain_rules.len(), 1);
+            assert_eq!(settings_after.pacing.domain_rules[0].domain, "instagram.com");
 
-        // Invalid binary must be rejected without clobbering the previously valid custom_chromium_path
-        let bad_bin = tmp.0.join("not-a-browser");
-        std::fs::write(&bad_bin, b"#!/bin/sh\necho \"hello world\"\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+            // Invalid binary must be rejected without clobbering the previously valid custom_chromium_path
+            let bad_bin = tmp.0.join("not-a-browser");
+            std::fs::write(&bad_bin, b"#!/bin/sh\necho \"hello world\"\n").unwrap();
             let mut perms = std::fs::metadata(&bad_bin).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&bad_bin, perms).unwrap();
+            let err = commands::set_custom_chromium_path_impl(
+                &state,
+                Some(bad_bin.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.into_string().contains("Chromium"));
+            let settings_unchanged = state.store.get_settings(&state.data_dir_str()).unwrap();
+            assert_eq!(settings_unchanged.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
         }
-        let err = commands::set_custom_chromium_path_impl(
-            &state,
-            Some(bad_bin.to_string_lossy().into_owned()),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.into_string().contains("Chromium"));
-        let settings_unchanged = state.store.get_settings(&state.data_dir_str()).unwrap();
-        assert_eq!(settings_unchanged.custom_chromium_path.as_deref(), Some(info.executable_path.as_str()));
+
+        #[cfg(not(unix))]
+        {
+            let bad_file = tmp.0.join("not-a-browser.txt");
+            std::fs::write(&bad_file, b"hello world\n").unwrap();
+            let err = commands::set_custom_chromium_path_impl(
+                &state,
+                Some(bad_file.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.into_string().contains("Chromium"));
+        }
 
         // Clearing custom path succeeds and preserves pacing
         assert!(commands::set_custom_chromium_path_impl(&state, None).await.unwrap().is_none());

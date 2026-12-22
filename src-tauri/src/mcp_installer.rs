@@ -279,8 +279,15 @@ fn inspect_codex_toml(raw: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
+fn toml_basic_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    })
+}
+
 fn upsert_codex_section(content: &str, bin: &str) -> Result<String, CommandError> {
-    let escaped = serde_json::to_string(bin).unwrap_or_else(|_| format!("\"{bin}\""));
+    let escaped = toml_basic_string(bin);
     let args_val = format!("[\"{SERVE_ARG}\"]");
     let block = format!("[mcp_servers.{SERVER_KEY}]\ncommand = {escaped}\nargs = {args_val}\n");
     if content.trim().is_empty() { return Ok(block); }
@@ -734,7 +741,7 @@ fn format_toml_key_segs(segs: &[String]) -> String {
             if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
                 seg.clone()
             } else {
-                serde_json::to_string(seg).unwrap_or_else(|_| format!("\"{seg}\""))
+                toml_basic_string(seg)
             }
         })
         .collect::<Vec<_>>()
@@ -1011,6 +1018,34 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf, CommandError> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn replace_file_via_backup(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let pid = std::process::id();
+    let suffix: u64 = rand::random();
+    let backup_path = target.with_file_name(format!(".{file_name}.bak.{pid}.{suffix:016x}"));
+    fs::rename(target, &backup_path)?;
+    match fs::rename(tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup_path, target);
+            Err(err)
+        }
+    }
+}
+
+fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp_path, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if target.exists() => replace_file_via_backup(tmp_path, target),
+        Err(err) => Err(err),
+    }
+}
+
 /// Atomically writes `bytes` to `path` (following symlinks to preserve dotfiles links)
 /// with the target Unix mode applied BEFORE `rename` (no `0644` window).
 fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<u32>) -> Result<(), CommandError> {
@@ -1071,7 +1106,7 @@ fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<
         return Err(CommandError::msg(format!("Не удалось безопасно сохранить конфиг {}: {e}", target.display())));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, target) {
+    if let Err(e) = replace_file_atomic(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(CommandError::msg(format!("Не удалось обновить конфиг {}: {e}", target.display())));
     }
@@ -1452,5 +1487,60 @@ args = [\"serve\"]
         let uninst = uninstall_for_client("codex", &home.0, TEST_BIN).unwrap();
         assert!(!uninst.installed);
         assert_eq!(fs::read_to_string(&cfg).unwrap(), "mcp_servers = { aliasmode.command = \"/a\" }\n");
+    }
+
+    #[test]
+    fn windows_paths_are_escaped_in_toml_and_json_and_backup_replace_works() {
+        const WIN_BIN: &str = r"C:\Users\Yuri\AppData\Local\AntiDebrowser\antidebrowser-mcp.exe";
+        const WIN_BIN_ESCAPED: &str = r#""C:\\Users\\Yuri\\AppData\\Local\\AntiDebrowser\\antidebrowser-mcp.exe""#;
+
+        assert_eq!(toml_basic_string(WIN_BIN), WIN_BIN_ESCAPED);
+
+        let home = TempHome::new("windows-paths");
+
+        // 1. JSON clients (Claude Code & Antigravity) escape backslashes and round-trip cleanly
+        for (id, rel) in [("claude", ".claude.json"), ("antigravity", ".gemini/config/mcp_config.json")] {
+            let st = install_for_client(id, &home.0, WIN_BIN).unwrap();
+            assert!(st.config_exists && st.installed && st.command_matches);
+            assert_eq!(st.current_command.as_deref(), Some(WIN_BIN));
+            let raw = fs::read_to_string(home.0.join(rel)).unwrap();
+            assert!(raw.contains(WIN_BIN_ESCAPED), "raw JSON for {id} must escape backslashes:\n{raw}");
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["mcpServers"]["antidebrowser"]["command"], json!(WIN_BIN));
+        }
+
+        // 2. Codex TOML escapes backslashes in fresh section, update, dotted keys and inline table
+        let codex_cfg = home.0.join(".codex/config.toml");
+        let st = install_for_client("codex", &home.0, WIN_BIN).unwrap();
+        assert!(st.config_exists && st.installed && st.command_matches);
+        assert_eq!(st.current_command.as_deref(), Some(WIN_BIN));
+        let raw = fs::read_to_string(&codex_cfg).unwrap();
+        assert!(validate_toml_document(&raw).is_ok(), "TOML must validate:\n{raw}");
+        assert!(raw.contains(&format!("command = {WIN_BIN_ESCAPED}")), "got:\n{raw}");
+
+        // Re-running install updates existing section cleanly (overwriting existing file)
+        let st2 = install_for_client("codex", &home.0, WIN_BIN).unwrap();
+        assert!(st2.installed && st2.command_matches && st2.current_command.as_deref() == Some(WIN_BIN));
+
+        // Inline table round-trip with Windows backslashes
+        fs::write(&codex_cfg, "mcp_servers.antidebrowser = { command = \"C:\\\\Old\\\\bin.exe\", timeout = 20 }\n").unwrap();
+        let st_inline = install_for_client("codex", &home.0, WIN_BIN).unwrap();
+        assert!(st_inline.installed && st_inline.command_matches && st_inline.current_command.as_deref() == Some(WIN_BIN));
+        let raw_inline = fs::read_to_string(&codex_cfg).unwrap();
+        assert!(raw_inline.contains(&format!("command = {WIN_BIN_ESCAPED}")), "got:\n{raw_inline}");
+        assert!(raw_inline.contains("timeout = 20"));
+
+        // 3. Explicit backup-based replacement path works and rolls back on failure
+        let target = home.0.join("replace-target.json");
+        let tmp_ok = home.0.join("replace-tmp-ok.json");
+        fs::write(&target, b"old-content").unwrap();
+        fs::write(&tmp_ok, b"new-content").unwrap();
+        replace_file_via_backup(&tmp_ok, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new-content");
+        assert!(!tmp_ok.exists());
+
+        let missing_tmp = home.0.join("does-not-exist.tmp");
+        assert!(replace_file_via_backup(&missing_tmp, &target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new-content");
     }
 }

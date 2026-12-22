@@ -3,7 +3,7 @@ name = "antidebrowser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "AntiDebrowser macOS desktop shell (Tauri v2)"
+description = "AntiDebrowser desktop shell (Tauri v2)"
 
 [lib]
 name = "antidebrowser_lib"
