@@ -207,6 +207,11 @@ impl LocalApiBridge {
         let mut cmd = {
             let mut c = Command::new(&app_path);
             c.arg("--background");
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
             c
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -373,20 +378,67 @@ fn encode_path_segment(seg: &str) -> String {
 
 fn find_app_bundle() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("ANTIDEBROWSER_APP_PATH") {
-        let p = PathBuf::from(explicit.trim());
-        if p.exists() { return Some(p); }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("AntiDebrowser.app")) {
-                return Some(anc.to_path_buf());
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
             }
-            let sibling = anc.join("AntiDebrowser.app");
-            if sibling.exists() { return Some(sibling); }
         }
     }
-    [Some(PathBuf::from("/Applications/AntiDebrowser.app")), dirs::home_dir().map(|h| h.join("Applications/AntiDebrowser.app"))]
-        .into_iter().flatten().find(|p| p.exists())
+    #[cfg(target_os = "windows")]
+    {
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir);
+        let program_files = std::env::var_os("ProgramFiles")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(r"C:\Program Files")));
+        windows_app_bundle_candidates(
+            exe_dir.as_deref(),
+            local_app_data.as_deref(),
+            program_files.as_deref(),
+        )
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            for anc in exe.ancestors() {
+                if anc.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("AntiDebrowser.app")) {
+                    return Some(anc.to_path_buf());
+                }
+                let sibling = anc.join("AntiDebrowser.app");
+                if sibling.exists() { return Some(sibling); }
+            }
+        }
+        [Some(PathBuf::from("/Applications/AntiDebrowser.app")), dirs::home_dir().map(|h| h.join("Applications/AntiDebrowser.app"))]
+            .into_iter().flatten().find(|p| p.exists())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_app_bundle_candidates(
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(4);
+    if let Some(dir) = exe_dir {
+        out.push(dir.join("AntiDebrowser.exe"));
+        out.push(dir.join("antidebrowser.exe"));
+    }
+    if let Some(local) = local_app_data {
+        out.push(local.join("AntiDebrowser").join("AntiDebrowser.exe"));
+    }
+    if let Some(pf) = program_files {
+        out.push(pf.join("AntiDebrowser").join("AntiDebrowser.exe"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -457,5 +509,19 @@ mod tests {
         assert_eq!((creds.profile_id.as_str(), creds.credentials[0].id.as_str()), ("p_ru_canonical", "cred_1"));
         let filled = bridge.fill_credential("default", "cred_1", Some("T_ACTIVE"), None, None, true).await.unwrap();
         assert!(filled.filled && filled.password_filled && filled.submitted && filled.origin == "https://suno.com/login");
+    }
+
+    #[test]
+    fn windows_app_bundle_candidates_follow_expected_priority() {
+        let cands = windows_app_bundle_candidates(
+            Some(Path::new(r"C:\Tools\mcp")),
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+        );
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[0], PathBuf::from(r"C:\Tools\mcp").join("AntiDebrowser.exe"));
+        assert_eq!(cands[1], PathBuf::from(r"C:\Tools\mcp").join("antidebrowser.exe"));
+        assert_eq!(cands[2], PathBuf::from(r"C:\Users\Alice\AppData\Local").join("AntiDebrowser").join("AntiDebrowser.exe"));
+        assert_eq!(cands[3], PathBuf::from(r"C:\Program Files").join("AntiDebrowser").join("AntiDebrowser.exe"));
     }
 }

@@ -1604,7 +1604,7 @@ where
 {
     let holders = match scan_holders().await {
         Ok(list) => list,
-        Err(err) if cfg!(not(target_os = "macos")) && err.kind() == io::ErrorKind::Unsupported => return Ok(()),
+        Err(err) if cfg!(not(any(target_os = "macos", target_os = "windows"))) && err.kind() == io::ErrorKind::Unsupported => return Ok(()),
         Err(err) => {
             tracing::warn!(dir = %user_data_dir.display(), error = %err, "failed to scan orphan profile holders");
             return Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into()));
@@ -1880,7 +1880,7 @@ mod tests {
         }, 136, 8).unwrap();
         let pl = launcher.start_profile(&pp.id, headless_opts()).await.unwrap();
         let (pid, dp, rp) = (pl.runtime.pid.unwrap(), pl.runtime.debug_port.unwrap(), pl.runtime.relay_port.unwrap());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let pi = inspect_process(pid).unwrap();
             assert!(pi.argv.iter().any(|a| a == &format!("--proxy-server=http://127.0.0.1:{rp}")));
@@ -2134,7 +2134,11 @@ mod tests {
         std::fs::create_dir_all(cookies_run.parent().unwrap()).unwrap();
         std::fs::write(&cookies_run, b"cookie-2").unwrap();
         let mut dead_h = fake_handle(&p_dead_run, 999_997, 9412, &d_run, true);
-        dead_h.child = Some(Command::new("/usr/bin/true").spawn().unwrap());
+        #[cfg(unix)]
+        let exited_child = Command::new("/usr/bin/true").spawn().unwrap();
+        #[cfg(windows)]
+        let exited_child = Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap();
+        dead_h.child = Some(exited_child);
         tokio::time::sleep(Duration::from_millis(50)).await;
         launcher.inner.running.write().await.insert(p_dead_run.id.clone(), dead_h);
         assert!(launcher.check_existing_running(&p_dead_run, LaunchOptions::default()).await.unwrap().is_none());
@@ -2193,10 +2197,15 @@ mod tests {
 
         // Item 7: stop_all_graceful immediately cancels start_profile waiting inside wait_for_cdp_ready
         let tmp_sd = TempDirGuard::new("audit2-fast-sd");
-        let fake_chrome = tmp_sd.path().join("fake-chromium");
-        std::fs::write(&fake_chrome, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nsleep 60\n").unwrap();
+        let fake_chrome = tmp_sd.path().join(if cfg!(windows) { "fake-chromium.cmd" } else { "fake-chromium" });
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        {
+            std::fs::write(&fake_chrome, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nsleep 60\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(&fake_chrome, "@if \"%~1\"==\"--version\" (echo Chromium 136.0.0.1 & exit /b 0)\r\n@ping -n 61 127.0.0.1 >nul\r\n").unwrap();
         let store_sd = Arc::new(Store::open_in_memory().unwrap());
         store_sd.save_settings(&AppSettings {
             active_runtime_id: Some("custom".into()),
@@ -2571,17 +2580,23 @@ mod tests {
         )
         .unwrap();
         // Configure a fast-failing fake custom runtime so start_profile gets past pending cleanup without launching real Chromium
-        let fast_fail_bin = tmp.path().join("fast-fail-chromium");
-        std::fs::write(
-            &fast_fail_bin,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nexit 1\n",
-        )
-        .unwrap();
+        let fast_fail_bin = tmp.path().join(if cfg!(windows) { "fast-fail-chromium.cmd" } else { "fast-fail-chromium" });
         #[cfg(unix)]
         {
+            std::fs::write(
+                &fast_fail_bin,
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nexit 1\n",
+            )
+            .unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fast_fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        #[cfg(windows)]
+        std::fs::write(
+            &fast_fail_bin,
+            "@if \"%~1\"==\"--version\" (echo Chromium 136.0.0.1 & exit /b 0)\r\n@exit /b 1\r\n",
+        )
+        .unwrap();
         store
             .save_settings(&AppSettings {
                 active_runtime_id: Some("custom".into()),

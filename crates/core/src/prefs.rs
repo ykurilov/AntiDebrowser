@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::models::{CloseCleanupPolicy, WebRtcPolicy};
 
-pub const STALE_LOCK_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
+pub const STALE_LOCK_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"];
 
 /// Rebuildable Chromium cache directories removed after confirmed browser stop.
 /// Never includes `Default/Network`, `Default/Cookies`, `Default/Local Storage`,
@@ -430,6 +430,7 @@ mod tests {
         std::os::unix::fs::symlink("iMac.local-99999", tmp.path().join("SingletonLock")).unwrap();
         touch(tmp.path(), "SingletonSocket", b"");
         touch(tmp.path(), "SingletonCookie", b"1234");
+        touch(tmp.path(), "lockfile", b"");
         let secure_raw = r#"{"profile":{"exit_type":"Crashed"},"hmac":"do-not-touch"}"#;
         fs::write(&secure, secure_raw).unwrap();
         fs::write(&target, br#"{"extensions":{"settings":{"abc":{}}},"intl":{"selected_languages":"fr"},"profile":{"name":"Work","exit_type":"Crashed","exited_cleanly":false}}"#).unwrap();

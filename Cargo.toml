@@ -40,3 +40,4 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 der = "0.7"
 spki = "0.7"
 prost = "0.13"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }

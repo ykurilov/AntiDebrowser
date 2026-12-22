@@ -72,14 +72,29 @@ pub(crate) fn classify_io_error(err: &io::Error) -> ProxyFailureReason {
         io::ErrorKind::ConnectionRefused => return ProxyFailureReason::ConnectionRefused,
         _ => {}
     }
+    #[cfg(unix)]
     match err.raw_os_error() {
         Some(c) if c == libc::ECONNREFUSED => return ProxyFailureReason::ConnectionRefused,
         Some(c) if c == libc::EHOSTUNREACH || c == libc::ENETUNREACH => return ProxyFailureReason::NetworkUnreachable,
         Some(c) if c == libc::ETIMEDOUT => return ProxyFailureReason::Timeout,
         _ => {}
     }
+    #[cfg(windows)]
+    match err.raw_os_error() {
+        Some(10061) => return ProxyFailureReason::ConnectionRefused, // WSAECONNREFUSED
+        Some(10051 | 10065) => return ProxyFailureReason::NetworkUnreachable, // WSAENETUNREACH | WSAEHOSTUNREACH
+        Some(10060) => return ProxyFailureReason::Timeout, // WSAETIMEDOUT
+        Some(11001 | 11004) => return ProxyFailureReason::DnsFailed, // WSAHOST_NOT_FOUND | WSANO_DATA
+        _ => {}
+    }
     let msg = err.to_string().to_ascii_lowercase();
-    if ["failed to lookup", "nodename nor servname", "name or service not known", "temporary failure in name resolution"]
+    if [
+        "failed to lookup",
+        "nodename nor servname",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "no such host is known",
+    ]
         .iter()
         .any(|n| msg.contains(n))
     {

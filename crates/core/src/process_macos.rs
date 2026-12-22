@@ -1,5 +1,7 @@
-//! Native macOS process inspection via `libSystem` (`proc_listallpids`, `proc_pidpath`,
-//! `sysctl(CTL_KERN, KERN_PROCARGS2, pid)`), safe for spaces and Unicode in paths/args.
+//! Native process inspection & termination:
+//! - macOS: `libSystem` (`proc_listallpids`, `proc_pidpath`, `sysctl(CTL_KERN, KERN_PROCARGS2)`).
+//! - Windows: `sysinfo` (`System::refresh_processes_specifics`, `Process::kill`).
+//! Safe for spaces and Unicode in paths/args.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -22,9 +24,45 @@ pub fn list_processes() -> io::Result<Vec<ProcessInfo>> {
         .collect())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 pub fn list_processes() -> io::Result<Vec<ProcessInfo>> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "macOS process listing only supported on macOS"))
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut sys = System::new();
+    let kind = ProcessRefreshKind::nothing()
+        .with_exe(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::OnlyIfNotSet);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+
+    Ok(sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_)| {
+            let pid_u32 = pid.as_u32();
+            if pid_u32 == 0 {
+                return None;
+            }
+            let exe_path = strip_windows_verbatim_prefix(proc_.exe()?.to_path_buf());
+            if exe_path.as_os_str().is_empty() {
+                return None;
+            }
+            let argv = proc_
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            Some(ProcessInfo {
+                pid: pid_u32,
+                exe_path,
+                argv,
+            })
+        })
+        .collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn list_processes() -> io::Result<Vec<ProcessInfo>> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "process listing only supported on macOS and Windows"))
 }
 
 #[cfg(target_os = "macos")]
@@ -38,7 +76,33 @@ pub fn inspect_process(pid: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { pid, exe_path, argv })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn inspect_process(pid: u32) -> Option<ProcessInfo> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    if pid == 0 {
+        return None;
+    }
+    let spid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let kind = ProcessRefreshKind::nothing()
+        .with_exe(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::OnlyIfNotSet);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, kind);
+    let proc_ = sys.process(spid)?;
+    let exe_path = strip_windows_verbatim_prefix(proc_.exe()?.to_path_buf());
+    if exe_path.as_os_str().is_empty() {
+        return None;
+    }
+    let argv = proc_
+        .cmd()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    Some(ProcessInfo { pid, exe_path, argv })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn inspect_process(_pid: u32) -> Option<ProcessInfo> {
     None
 }
@@ -48,7 +112,10 @@ pub fn find_profile_dir_holders(user_data_dir: &Path) -> io::Result<Vec<ProcessI
     let target = canonicalize_or_abs(user_data_dir);
     Ok(list_processes()?
         .into_iter()
-        .filter(|p| extract_arg_value(&p.argv, "--user-data-dir").is_some_and(|v| canonicalize_or_abs(Path::new(v)) == target))
+        .filter(|p| {
+            extract_arg_value(&p.argv, "--user-data-dir")
+                .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), &target))
+        })
         .collect())
 }
 
@@ -60,9 +127,10 @@ pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &
     let port_str = debug_port.to_string();
     let mut fallback = None;
     for p in list_processes()? {
-        let matched = canonicalize_or_abs(&p.exe_path) == expected_bin
+        let matched = paths_match(&canonicalize_or_abs(&p.exe_path), &expected_bin)
             && extract_arg_value(&p.argv, "--remote-debugging-port") == Some(port_str.as_str())
-            && extract_arg_value(&p.argv, "--user-data-dir").is_some_and(|v| canonicalize_or_abs(Path::new(v)) == expected_dir);
+            && extract_arg_value(&p.argv, "--user-data-dir")
+                .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), &expected_dir));
         if !matched {
             continue;
         }
@@ -87,9 +155,73 @@ pub fn send_sigkill(pid: u32) -> io::Result<()> {
     if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+pub fn send_sigkill(pid: u32) -> io::Result<()> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    if pid == 0 || pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to terminate unsafe pid {pid}"),
+        ));
+    }
+    let spid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, ProcessRefreshKind::nothing());
+    let Some(proc_) = sys.process(spid) else {
+        return Ok(());
+    };
+    if proc_.kill() {
+        return Ok(());
+    }
+    // Process may have exited concurrently between lookup and kill (equivalent to ESRCH).
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, ProcessRefreshKind::nothing());
+    if sys.process(spid).is_none() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("failed to terminate pid {pid}")))
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 pub fn send_sigkill(_pid: u32) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "SIGKILL is only supported on Unix"))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "process termination is only supported on Unix and Windows"))
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`)
+/// so canonicalized paths match standard `C:\...` and `\\server\share\...` CLI flags.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Compares two paths: case-insensitively with slash normalization on Windows, exact on Unix.
+pub fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        paths_match_windows(a, b)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn paths_match_windows(a: &Path, b: &Path) -> bool {
+    let na = strip_windows_verbatim_prefix(a.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
+    let nb = strip_windows_verbatim_prefix(b.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
+    na.trim_end_matches('\\').eq_ignore_ascii_case(nb.trim_end_matches('\\'))
 }
 
 /// Extracts a CLI flag value in either `--flag=value` or `["--flag", "value"]` form.
@@ -115,7 +247,7 @@ pub fn canonicalize_or_abs(path: &Path) -> PathBuf {
         std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
     };
     if let Ok(canon) = std::fs::canonicalize(&abs) {
-        return canon;
+        return strip_windows_verbatim_prefix(canon);
     }
 
     let mut normalized = PathBuf::new();
@@ -136,14 +268,16 @@ pub fn canonicalize_or_abs(path: &Path) -> PathBuf {
         cursor = parent;
     }
     let mut base = if cursor.exists() {
-        std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf())
+        std::fs::canonicalize(cursor)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| strip_windows_verbatim_prefix(cursor.to_path_buf()))
     } else {
-        cursor.to_path_buf()
+        strip_windows_verbatim_prefix(cursor.to_path_buf())
     };
     for seg in missing.into_iter().rev() {
         base.push(seg);
     }
-    base
+    strip_windows_verbatim_prefix(base)
 }
 
 /// Parses raw macOS `KERN_PROCARGS2`: `argc: i32`, `exec_path\0`, NUL padding, and strictly `argc` args (no `envp`).
@@ -290,6 +424,72 @@ mod tests {
         let holders = find_profile_dir_holders(&dir).unwrap();
         let owner = verify_launch_owner(zsh, 9876, &dir).unwrap();
         let wrong_port = verify_launch_owner(zsh, 9877, &dir).unwrap();
+
+        send_sigkill(pid).unwrap();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(holders.iter().any(|p| p.pid == pid));
+        assert_eq!(owner.as_ref().map(|p| p.pid), Some(pid));
+        assert!(wrong_port.is_none());
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_strip_and_case_insensitive_path_matching() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Alice\AppData\Local")),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\profiles\p_1")),
+            PathBuf::from(r"\\server\share\profiles\p_1")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/Users/alice/profiles/p_1")),
+            PathBuf::from("/Users/alice/profiles/p_1")
+        );
+
+        assert!(paths_match_windows(
+            Path::new(r"\\?\C:\Users\Alice\Profiles\p_1"),
+            Path::new(r"c:/users/alice/profiles/p_1/")
+        ));
+        assert!(paths_match_windows(
+            Path::new(r"\\?\UNC\files\share\p_1"),
+            Path::new(r"\\FILES\share\p_1")
+        ));
+        assert!(!paths_match_windows(
+            Path::new(r"C:\Users\Alice\Profiles\p_1"),
+            Path::new(r"C:\Users\Alice\Profiles\p_2")
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_windows_inspect_list_and_kill_with_unicode() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let my_pid = std::process::id();
+        let info = inspect_process(my_pid).unwrap();
+        assert!(paths_match(&canonicalize_or_abs(&info.exe_path), &canonicalize_or_abs(&std::env::current_exe().unwrap())));
+        assert!(!info.argv.is_empty() && list_processes().unwrap().iter().any(|p| p.pid == my_pid));
+        assert!(send_sigkill(0).is_err() && send_sigkill(my_pid).is_err());
+
+        let dir = std::env::temp_dir().join(format!("antidebrowser Мои профили {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd_exe = PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()));
+        let mut child = Command::new(&cmd_exe)
+            .args(["/C", "ping -n 30 127.0.0.1 >nul", &format!("--user-data-dir={}", dir.display()), "--remote-debugging-port=9876"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let holders = find_profile_dir_holders(&dir).unwrap();
+        let owner = verify_launch_owner(&cmd_exe, 9876, &dir).unwrap();
+        let wrong_port = verify_launch_owner(&cmd_exe, 9877, &dir).unwrap();
 
         send_sigkill(pid).unwrap();
         let _ = child.wait();

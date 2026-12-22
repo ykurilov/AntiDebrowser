@@ -32,7 +32,7 @@ const SETTINGS_KEY_PACING: &str = "pacing_json";
 
 /// Lock and rebuildable cache files/directories excluded when cloning with session data.
 pub const CLONE_EXCLUDED_NAMES: &[&str] = &[
-    "SingletonLock", "SingletonSocket", "SingletonCookie",
+    "SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile",
     "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
     "GrShaderCache", "ShaderCache", "GraphiteDawnCache",
     "component_crx_cache", "Code Cache", "Cache",
