@@ -41,6 +41,19 @@ jobs:
           pnpm --dir ui build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build antidebrowser-mcp & stage Tauri sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p antidebrowser-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mcpSrc = "target\release\antidebrowser-mcp.exe"
+          if (-not (Test-Path $mcpSrc)) {
+            throw "Expected MCP binary not found at $mcpSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
+          Copy-Item -Force $mcpSrc "src-tauri\binaries\antidebrowser-mcp-x86_64-pc-windows-msvc.exe"
+
       - name: Run Rust unit tests (workspace)
         shell: pwsh
         run: |
@@ -54,19 +67,6 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo check --workspace --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build antidebrowser-mcp & stage Tauri sidecar
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          cargo build --release -p antidebrowser-mcp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mcpSrc = "target\release\antidebrowser-mcp.exe"
-          if (-not (Test-Path $mcpSrc)) {
-            throw "Expected MCP binary not found at $mcpSrc"
-          }
-          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
-          Copy-Item -Force $mcpSrc "src-tauri\binaries\antidebrowser-mcp-x86_64-pc-windows-msvc.exe"
 
       - name: Smoke-test antidebrowser-mcp.exe (JSON-RPC stdio)
         shell: pwsh
@@ -132,8 +132,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $winConfig = (Resolve-Path "src-tauri\tauri.windows.conf.json").Path
-          pnpm --dir ui exec tauri build --config $winConfig --bundles nsis
+          node ui\node_modules\@tauri-apps\cli\tauri.js build --bundles nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify NSIS installer & embedded antidebrowser-mcp.exe
