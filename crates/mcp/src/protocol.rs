@@ -662,6 +662,7 @@ impl McpServer {
                 return Err(format!("invalid browser_tabs action '{action}'; expected list|new|select|close").into());
             }
             let url = opt_str(args, "url").map(str::to_owned);
+            let new_window = opt_bool(args, "new_window").unwrap_or(false);
             if action == "new" {
                 if let Some(ref u) = url { validate_navigation_url(u, true)?; }
             }
@@ -681,7 +682,7 @@ impl McpServer {
             let session = self.active_cdp_session().await?;
             let out = match action {
                 "list" => json!({ "tabs": session.list_tabs().await? }),
-                "new" => json!({ "tab": session.new_tab(url.as_deref()).await? }),
+                "new" => json!({ "tab": session.new_tab(url.as_deref(), new_window).await?, "new_window": new_window }),
                 "select" => json!({ "tab": session.select_tab(index, tid.as_deref()).await? }),
                 "close" => json!({ "closed_target_id": session.close_tab(index, tid.as_deref()).await? }),
                 _ => unreachable!(),
@@ -1244,6 +1245,7 @@ pub fn tool_definitions() -> Vec<Value> {
               ("persist", bool_prop("Persist domain rule in settings (cannot weaken stricter rule; default false)."))], &["mode"]),
         tool_def("browser_tabs", "List, open (strictly background, owned), select (MCP-internal only), or close tabs in the active profile.",
             &[("action", enum_prop(&["list", "new", "select", "close"], "")), ("url", str_prop("Initial URL for action='new'.")),
+              ("new_window", bool_prop("For action='new', open a separate background window behind the user's active window (default false). Use when a site requires a visible tab (document.visibilityState === 'visible'), e.g. VK/YouTube video uploads, without raw CDP.")),
               ("index", int_prop(Some(0), None, "0-based tab index for select/close.")), ("tab_id", str_prop("CDP targetId for select/close.")), ("target_id", str_prop("Alias for tab_id."))], &["action"]),
         tool_def("browser_navigate", "Navigate the active tab (or create an isolated background tab) to a URL without stealing OS focus.", &[("url", str_prop("Destination URL.")), tab()], &["url"]),
         tool_def("browser_navigate_back", "Navigate back one entry in the active tab's history.", &[tab()], &[]),
@@ -2374,5 +2376,59 @@ mod tests {
         assert!(fill_def["inputSchema"]["properties"].as_object().unwrap().contains_key("target_id"), "browser_fill_credential schema missing 'target_id'");
         let fill_desc = fill_def["description"].as_str().unwrap();
         assert!(!fill_desc.contains("passwords never enter MCP"), "browser_fill_credential description must not overclaim absolute guarantee: {fill_desc}");
+    }
+
+    #[tokio::test]
+    async fn browser_tabs_new_window_schema_cdp_params_ownership_and_shutdown_cleanup() {
+        let defs = tool_definitions();
+        let tabs_def = defs.iter().find(|d| d["name"] == "browser_tabs").unwrap();
+        let new_win_prop = tabs_def["inputSchema"]["properties"]["new_window"].clone();
+        assert_eq!(new_win_prop["type"], json!("boolean"));
+        assert!(new_win_prop["description"].as_str().unwrap_or("").contains("visibilityState"));
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let fake = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p_keep/open" => FakeReply::Json(200, json!({
+                "profile_id": "p_keep", "name": "Keep", "debug_port": null, "ws_url": ws,
+                "already_open": true, "owned_by_connection": false, "keep_open": true, "headless": false, "started_at": 900
+            })),
+            "GET /v1/profiles/p_keep/status" => FakeReply::Json(200, json!({
+                "profile_id": "p_keep", "name": "Keep", "state": "running", "debug_port": null,
+                "ws_url": ws, "keep_open": true, "pid": 1, "headless": false, "started_at": 900
+            })),
+            "POST /v1/profiles/p_keep/close" => FakeReply::Json(200, json!({
+                "profile_id": "p_keep", "closed": false, "kept_open": true, "keep_open": true, "instance_changed": false
+            })),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": "p_keep" })).await);
+
+        let created = result_json(&call_tool(&mut srv, "browser_tabs", json!({
+            "action": "new",
+            "url": "https://vk.com/video",
+            "new_window": true
+        })).await);
+        assert_eq!(created["new_window"], json!(true));
+        let tid = created["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(created["tab"]["owned"], json!(true));
+        assert_eq!(created["tab"]["selected"], json!(true));
+
+        let create_cmd = cdp
+            .commands()
+            .into_iter()
+            .find(|c| c["method"] == "Target.createTarget")
+            .expect("Target.createTarget must be sent");
+        assert_eq!(create_cmd["params"]["url"], json!("https://vk.com/video"));
+        assert_eq!(create_cmd["params"]["newWindow"], json!(true));
+        assert_eq!(create_cmd["params"]["background"], json!(true));
+
+        let status = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await);
+        assert_eq!(status["owned_tabs"], json!([tid.clone()]));
+        assert_eq!(status["active_tab_id"], json!(tid.clone()));
+
+        srv.shutdown().await;
+        assert_eq!(cdp.closed_targets(), vec![tid], "new_window tab must be closed automatically on shutdown");
     }
 }

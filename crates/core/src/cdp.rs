@@ -123,6 +123,25 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
     }
 }
 
+/// Ensures a Chromium instance launched with `--no-startup-window` has at least one
+/// background page window (`newWindow: true, background: true`) without stealing OS focus.
+pub async fn ensure_background_window_via_cdp(debug_port: u16, timeout: Duration) -> Result<(), CdpError> {
+    let deadline = Instant::now() + timeout;
+    let mut conn = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline).await?;
+    let targets = conn.call("Target.getTargets", json!({}), None, deadline).await?;
+    if pick_page_target_id(&targets).is_some() {
+        return Ok(());
+    }
+    conn.call(
+        "Target.createTarget",
+        json!({ "url": "about:blank", "newWindow": true, "background": true }),
+        None,
+        deadline,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Brings a profile's window to the foreground, recreating `chrome://newtab` when 0 pages exist.
 pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(), CdpError> {
     let timeout = Duration::from_secs(5);

@@ -21,8 +21,9 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{
-    capture_fingerprint_via_cdp, fetch_cdp_version, graceful_browser_close,
-    raise_browser_window, spawn_window_fit_watcher, wait_for_cdp_ready, CdpError,
+    capture_fingerprint_via_cdp, ensure_background_window_via_cdp, fetch_cdp_version,
+    graceful_browser_close, raise_browser_window, spawn_window_fit_watcher, wait_for_cdp_ready,
+    CdpError,
 };
 use crate::extensions::resolve_extension_load_dirs;
 use crate::fingerprint::{
@@ -125,6 +126,7 @@ pub struct ChromiumCommandSpec {
     pub args: Vec<String>,
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    pub needs_background_window_init: bool,
 }
 
 fn is_loopback_proxy_host(host: &str) -> bool {
@@ -162,6 +164,7 @@ pub fn build_chromium_command_spec(
     has_session: bool,
     _exit_ip: Option<&str>,
     host_cores: u32,
+    background_launch: bool,
 ) -> ChromiumCommandSpec {
     let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
     let locale_utf8 = locale::posix_utf8_locale(&effective_locale).to_owned();
@@ -212,6 +215,16 @@ pub fn build_chromium_command_spec(
         args.push("--headless=new".into());
         args.push("--disable-renderer-backgrounding".into());
     }
+    let program = PathBuf::from(&runtime.executable_path);
+    let mut needs_background_window_init = false;
+    if background_launch && !headless {
+        // Defer initial window creation so Chromium never activates itself on startup (even under `open -g`
+        // on macOS, creating a startup window calls NSApp activateIgnoringOtherApps). Immediately after
+        // CDP is ready, `ensure_background_window_via_cdp` creates an inactive window (`newWindow: true,
+        // background: true`) strictly behind the user's active window with 0 focus switches on macOS & Windows.
+        args.push("--no-startup-window".into());
+        needs_background_window_init = true;
+    }
     if runtime.capabilities.supports_native_fingerprint_flags {
         let clamped_cores = profile.fingerprint.hardware_concurrency.clamp(1, host_cores.max(1));
         args.extend([
@@ -230,7 +243,13 @@ pub fn build_chromium_command_spec(
             args.push(format!("--aliasmode-window-label={}", profile.name.trim()));
         }
     }
-    ChromiumCommandSpec { program: PathBuf::from(&runtime.executable_path), args, env_set, env_remove }
+    ChromiumCommandSpec {
+        program,
+        args,
+        env_set,
+        env_remove,
+        needs_background_window_init,
+    }
 }
 
 struct RunningProfileHandle {
@@ -430,9 +449,11 @@ impl Launcher {
         let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, Some(&builtin_ext_dir));
 
         let debug_port = self.allocate_debug_port()?;
+        let background_launch = options.automation_client && !effective_headless;
         let spec = build_chromium_command_spec(
             &runtime, &profile, &user_data_dir, debug_port, relay_port, &extension_dirs,
             effective_headless, has_restorable_session(&user_data_dir), exit_ip.as_deref(), host_logical_cores(),
+            background_launch,
         );
 
         let binary_sha256 = runtime.sha256.clone().or_else(|| compute_file_sha256(&spec.program).ok()).unwrap_or_default();
@@ -498,6 +519,12 @@ impl Launcher {
                 return Err(err);
             }
         };
+
+        if spec.needs_background_window_init {
+            if let Err(err) = ensure_background_window_via_cdp(debug_port, Duration::from_secs(5)).await {
+                tracing::warn!(profile_id, debug_port, error = %err, "failed to create initial background window via CDP");
+            }
+        }
 
         let _ = self.inner.store.upsert_launch(&LaunchRecord { pid, ws_url: cdp_info.web_socket_debugger_url.clone(), ..provisional });
         let _ = self.inner.store.touch_last_open(profile_id);
@@ -1749,7 +1776,7 @@ mod tests {
         }, 136, 8).unwrap();
         let (stock_rt, patched_rt, user_dir, ext_dirs) = (test_runtime(false), test_runtime(true), PathBuf::from("/tmp/antidebrowser/profiles/p_spec_test01"), vec![PathBuf::from("/tmp/antidebrowser/ext1")]);
 
-        let spec = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, false, true, None, 8);
+        let spec = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, false, true, None, 8, false);
         assert!(spec.env_set.iter().any(|(k, v)| k == "GOOGLE_API_KEY" && v == "no"));
         assert!(spec.env_set.iter().any(|(k, v)| k == "TZ" && v == &profile.fingerprint.timezone));
         assert!(spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_ID".into()) && spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_SECRET".into()));
@@ -1759,17 +1786,19 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a.contains("secret_user") || a.contains("super_secret_password_999")));
         assert!(spec.args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()));
         assert!(spec.args.contains(&"--restore-last-session".into()) && spec.args.contains(&"--load-extension=/tmp/antidebrowser/ext1".into()) && spec.args.contains(&"--disable-extensions-except=/tmp/antidebrowser/ext1".into()));
-        assert!(!spec.args.iter().any(|a| a.starts_with("--headless") || a == "--disable-blink-features=AutomationControlled" || a == "--disable-renderer-backgrounding"));
+        assert!(!spec.args.iter().any(|a| a.starts_with("--headless") || a == "--disable-blink-features=AutomationControlled" || a == "--disable-renderer-backgrounding" || a == "--no-startup-window"));
+        assert!(!spec.needs_background_window_init);
         for bad in ["--enable-automation", "--no-sandbox", "--disable-background-timer-throttling", "--disable-window-occlusion", "--remote-debugging-port=0"] {
             assert!(!spec.args.iter().any(|a| a == bad), "{bad}");
         }
 
-        let stock_hl = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, true, false, None, 8);
+        let stock_hl = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, true, false, None, 8, true);
         assert!(stock_hl.args.contains(&"--headless=new".into()) && stock_hl.args.contains(&"--disable-renderer-backgrounding".into()) && stock_hl.args.contains(&"--disable-blink-features=AutomationControlled".into()));
+        assert!(!stock_hl.args.contains(&"--no-startup-window".into()) && !stock_hl.needs_background_window_init);
 
         let mut hc = profile.clone();
         hc.fingerprint.hardware_concurrency = 16;
-        let ph = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, Some(51234), &ext_dirs, true, false, Some("203.0.113.42"), 4);
+        let ph = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, Some(51234), &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
         assert!(ph.args.contains(&"--headless=new".into()) && ph.args.contains(&"--disable-renderer-backgrounding".into()) && ph.args.contains(&"--fingerprint-noise".into()));
         assert!(!ph.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !ph.args.contains(&"--restore-last-session".into()));
         assert!(!ph.args.iter().any(|a| a.starts_with("--fingerprint-webrtc-ip=")));
@@ -1782,14 +1811,50 @@ mod tests {
             let mut p = hc.clone();
             p.fingerprint.locale = raw_loc.into();
             p.fingerprint.languages = raw_langs.into_iter().map(str::to_owned).collect();
-            let s = build_chromium_command_spec(&patched_rt, &p, &user_dir, 9458, None, &ext_dirs, false, false, None, 8);
+            let s = build_chromium_command_spec(&patched_rt, &p, &user_dir, 9458, None, &ext_dirs, false, false, None, 8, false);
             assert!(s.args.contains(&format!("--lang={exp_loc}")) && s.args.contains(&format!("--fingerprint-locale={exp_loc}")));
             assert!(s.env_set.iter().any(|(k, v)| k == "LANG" && v == exp_posix) && s.env_set.iter().any(|(k, v)| k == "LC_ALL" && v == exp_posix));
             assert_eq!(effective_launch_languages(&locale::normalize_chromium_locale(&p.fingerprint.locale), &p.fingerprint.languages), exp_langs);
         }
 
-        let pw = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9457, None, &ext_dirs, false, false, None, 8);
+        let pw = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9457, None, &ext_dirs, false, false, None, 8, false);
         assert!(!pw.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !pw.args.contains(&"--disable-renderer-backgrounding".into()) && pw.args.contains(&"--fingerprint-hardware-concurrency=8".into()));
+    }
+
+    #[test]
+    fn background_launch_no_focus_steal_rules_for_automation_vs_manual() {
+        let store = Store::open_in_memory().unwrap();
+        let profile = test_profile(&store, "p_bg_focus01");
+        let user_dir = PathBuf::from("/tmp/antidebrowser/profiles/p_bg_focus01");
+        let rt = test_runtime(true);
+
+        // 1. Manual launch (automation_client=false -> background_launch=false) stays normal foreground launch.
+        let manual_new = build_chromium_command_spec(&rt, &profile, &user_dir, 9460, None, &[], false, false, None, 8, false);
+        assert!(!manual_new.needs_background_window_init);
+        assert!(!manual_new.args.contains(&"--no-startup-window".into()));
+
+        let manual_sess = build_chromium_command_spec(&rt, &profile, &user_dir, 9461, None, &[], false, true, None, 8, false);
+        assert!(!manual_sess.needs_background_window_init);
+        assert!(!manual_sess.args.contains(&"--no-startup-window".into()));
+        assert!(manual_sess.args.contains(&"--restore-last-session".into()));
+
+        // 2. Automation windowed launch (automation_client=true && !headless) always defers initial window
+        // via --no-startup-window and creates an inactive background window via CDP on all platforms.
+        let bg_new = build_chromium_command_spec(&rt, &profile, &user_dir, 9462, None, &[], false, false, None, 8, true);
+        assert!(bg_new.needs_background_window_init);
+        assert!(bg_new.args.contains(&"--no-startup-window".into()));
+        assert!(!bg_new.args.contains(&"--restore-last-session".into()));
+
+        let bg_sess = build_chromium_command_spec(&rt, &profile, &user_dir, 9463, None, &[], false, true, None, 8, true);
+        assert!(bg_sess.needs_background_window_init);
+        assert!(bg_sess.args.contains(&"--no-startup-window".into()));
+        assert!(bg_sess.args.contains(&"--restore-last-session".into()));
+
+        // 3. Automation headless launch never passes --no-startup-window or initializes a GUI window.
+        let bg_hl = build_chromium_command_spec(&rt, &profile, &user_dir, 9464, None, &[], true, false, None, 8, true);
+        assert!(!bg_hl.needs_background_window_init);
+        assert!(!bg_hl.args.contains(&"--no-startup-window".into()));
+        assert!(bg_hl.args.contains(&"--headless=new".into()));
     }
 
     #[tokio::test]

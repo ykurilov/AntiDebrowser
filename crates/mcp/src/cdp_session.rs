@@ -444,7 +444,7 @@ impl CdpBrowserSession {
         }).collect())
     }
 
-    pub async fn new_tab(&mut self, url: Option<&str>) -> Result<TabInfo, CdpSessionError> {
+    pub async fn new_tab(&mut self, url: Option<&str>, new_window: bool) -> Result<TabInfo, CdpSessionError> {
         let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => validate_navigation_url(u, true)?,
             None => "about:blank".to_owned(),
@@ -454,7 +454,11 @@ impl CdpBrowserSession {
             let cur = self.st.active_target_id.as_deref().and_then(|t| self.st.target_urls.get(t)).cloned();
             self.pace_before_urls(cur.as_deref(), Some(&target_url)).await;
         }
-        let created = self.browser_cmd("Target.createTarget", json!({ "url": target_url, "background": true })).await?;
+        let mut params = json!({ "url": target_url, "background": true });
+        if new_window {
+            params["newWindow"] = Value::Bool(true);
+        }
+        let created = self.browser_cmd("Target.createTarget", params).await?;
         let target_id = created.get("targetId").and_then(Value::as_str)
             .ok_or_else(|| proto_err("Target.createTarget", "missing targetId"))?.to_owned();
 
@@ -506,7 +510,7 @@ impl CdpBrowserSession {
         let cur = self.st.active_target_id.as_deref().and_then(|t| self.st.target_urls.get(t)).cloned();
         self.pace_before_urls(cur.as_deref(), Some(&target_url)).await;
         if self.st.active_target_id.is_none() {
-            let _ = self.new_tab(Some("about:blank")).await?;
+            let _ = self.new_tab(Some("about:blank"), false).await?;
         }
         let (target_id, sid) = self.ensure_active_session().await?;
         let nav_timeout = timeout.unwrap_or(DEFAULT_NAV_TIMEOUT);
@@ -1177,7 +1181,7 @@ impl CdpBrowserSession {
                 self.st.active_target_id = Some(first.target_id.clone());
                 first.target_id
             } else {
-                self.new_tab(Some("about:blank")).await?.target_id
+                self.new_tab(Some("about:blank"), false).await?.target_id
             }
         };
         let sid = match self.st.attached_sessions.get(&target_id).cloned() {
@@ -2498,12 +2502,12 @@ mod tests {
 
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "chrome://settings", "view-source:https://example.com"] {
             assert!(session.navigate(bad, Some(Duration::from_secs(2))).await.is_err(), "navigate must reject {bad}");
-            assert!(session.new_tab(Some(bad)).await.is_err(), "new_tab must reject {bad}");
+            assert!(session.new_tab(Some(bad), false).await.is_err(), "new_tab must reject {bad}");
         }
         assert!(session.navigate("https://example.com", Some(Duration::from_secs(2))).await.is_ok());
         assert!(session.navigate("about:blank", Some(Duration::from_secs(2))).await.is_ok());
-        assert!(session.new_tab(Some("about:blank")).await.is_ok());
-        assert!(session.new_tab(Some("chrome://newtab")).await.is_ok());
+        assert!(session.new_tab(Some("about:blank"), false).await.is_ok());
+        assert!(session.new_tab(Some("chrome://newtab"), false).await.is_ok());
         session.disconnect().await;
     }
 
@@ -2580,7 +2584,7 @@ mod tests {
         use crate::test_support::{FakeCdp, FakeCdpOptions};
         let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
         let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
-        let t2 = session.new_tab(Some("about:blank")).await.unwrap().target_id;
+        let t2 = session.new_tab(Some("about:blank"), false).await.unwrap().target_id;
         assert_eq!(session.active_target_id(), Some(t2.as_str()));
         assert!(session.owned_tab_ids().contains(&t2));
 
@@ -2593,7 +2597,7 @@ mod tests {
         // Subsequent commands recover cleanly without getting stuck on dead T2.
         let tabs = session.list_tabs().await.unwrap();
         assert_eq!(tabs.len(), 1);
-        let t3 = session.new_tab(Some("about:blank")).await.unwrap().target_id;
+        let t3 = session.new_tab(Some("about:blank"), false).await.unwrap().target_id;
         assert_ne!(t3, t2);
         assert!(session.evaluate("1+1").await.is_ok());
         session.disconnect().await;
@@ -2867,7 +2871,7 @@ mod tests {
         assert!(cdp.closed_targets().is_empty(), "must not close user's T1");
 
         // Open T2 (now active), then T2 disappears externally while T1 remains.
-        let t2 = session.new_tab(Some("about:blank")).await.unwrap().target_id;
+        let t2 = session.new_tab(Some("about:blank"), false).await.unwrap().target_id;
         assert_eq!(t2, "T2");
         cdp.kill_target_with_error("T2", "Target closed");
         let err2 = session.close_tab(None, None).await.unwrap_err();
@@ -3130,5 +3134,39 @@ mod tests {
                 "must allow normal Windows path {allowed}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn new_tab_with_new_window_sends_background_new_window_and_tracks_ownership() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+
+        let tab_regular = session.new_tab(Some("about:blank"), false).await.unwrap();
+        let tab_window = session.new_tab(Some("https://example.com/upload"), true).await.unwrap();
+        assert_eq!(session.active_target_id(), Some(tab_window.target_id.as_str()));
+        assert!(session.owned_tab_ids().contains(&tab_regular.target_id));
+        assert!(session.owned_tab_ids().contains(&tab_window.target_id));
+        assert!(tab_window.owned && tab_window.selected);
+
+        let create_cmds: Vec<Value> = cdp
+            .commands()
+            .into_iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .collect();
+        assert_eq!(create_cmds.len(), 2);
+        assert_eq!(create_cmds[0]["params"]["background"], json!(true));
+        assert!(create_cmds[0]["params"].get("newWindow").is_none());
+        assert_eq!(create_cmds[1]["params"]["url"], json!("https://example.com/upload"));
+        assert_eq!(create_cmds[1]["params"]["background"], json!(true));
+        assert_eq!(create_cmds[1]["params"]["newWindow"], json!(true));
+
+        let remaining = session.close_owned_tabs().await;
+        assert!(remaining.is_empty());
+        let closed = cdp.closed_targets();
+        assert!(closed.contains(&tab_regular.target_id) && closed.contains(&tab_window.target_id));
+        session.disconnect().await;
     }
 }
