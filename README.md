@@ -54,6 +54,22 @@ cargo build --release -p antidebrowser-mcp
 
 На Windows используйте `pnpm --dir ui exec tauri build` для сборки установщика NSIS (`.exe`).
 
+## Автообновление и выпуск новых версий
+
+AntiDebrowser проверяет наличие обновлений автоматически (подписанные пакеты Tauri Updater публикуются на `antidebrowser.kurilov.cloud/downloads/latest.json` с резервным зеркалом в GitHub Releases). Проверить обновления вручную можно в разделе **«Настройки»**.
+
+Выпуск новой версии полностью автоматизирован через GitHub Actions (`.github/workflows/release.yml`):
+
+```bash
+# Поднять версию во всех файлах, обновить Cargo.lock, сделать коммит и тег v0.1.1
+./scripts/release.sh 0.1.1
+
+# Отправить ветку и тег (или сразу передать --push скрипту выше)
+git push origin main v0.1.1
+```
+
+После отправки тега `v*` GitHub Actions собирает подписанные пакеты для macOS (Apple Silicon) и Windows (x64), формирует `latest.json` и `SHA256SUMS.txt`, публикует GitHub Release и автоматически обновляет сайт [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud).
+
 ## Лицензия
 
 MIT

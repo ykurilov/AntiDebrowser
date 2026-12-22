@@ -97,8 +97,8 @@
     <!-- Hero Section -->
     <section class="hero container">
       <div class="hero-copy">
-        <div class="hero-badge" data-i18n="hero.badge">
-          Open Source · v0.1.0 · macOS &amp; Windows
+        <div class="hero-badge">
+          Open Source · <span data-release-version="prefixed">v0.1.0</span> · macOS &amp; Windows
         </div>
 
         <h1 class="hero-title">
@@ -116,6 +116,7 @@
             class="btn-capsule btn-primary"
             id="btn-macos"
             href="/downloads/AntiDebrowser_0.1.0_aarch64.dmg"
+            download="AntiDebrowser_0.1.0_aarch64.dmg"
             data-os="macos"
           >
             <svg class="btn-os-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
@@ -128,6 +129,7 @@
             class="btn-capsule btn-glass"
             id="btn-windows"
             href="/downloads/AntiDebrowser_0.1.0_x64-setup.exe"
+            download="AntiDebrowser_0.1.0_x64-setup.exe"
             data-os="windows"
           >
             <svg class="btn-os-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
@@ -408,7 +410,7 @@
           </div>
 
           <p class="start-text" data-i18n="start.winBody1">
-            Запустите установщик <code>AntiDebrowser_0.1.0_x64-setup.exe</code>. Если Windows SmartScreen покажет предупреждение для новой открытой программы, нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>.
+            Запустите установщик <code data-release-version="windows-filename">AntiDebrowser_0.1.0_x64-setup.exe</code>. Если Windows SmartScreen покажет предупреждение для новой открытой программы, нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>.
           </p>
 
           <div class="start-note">
@@ -430,7 +432,7 @@
     <div class="footer-inner">
       <div class="footer-left">
         <img class="footer-icon" src="./assets/logo.svg" alt="" width="20" height="20" />
-        <span class="footer-brand">AntiDebrowser · v0.1.0</span>
+        <span class="footer-brand">AntiDebrowser · <span data-release-version="prefixed">v0.1.0</span></span>
         <span class="footer-sep" aria-hidden="true">·</span>
         <span class="footer-meta" data-i18n="footer.meta">Открытый исходный код · macOS &amp; Windows</span>
       </div>
