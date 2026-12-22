@@ -105,12 +105,12 @@ let settings: T.AppSettings = {
 let credentials: T.CredentialSummary[] = [
   {
     id: "c_suno", profile_id: "prof-agents-sg", label: "Suno", origin_pattern: "suno.com",
-    username: "studio@kurilov.cloud", notes: "Рабочий аккаунт",
+    username: "studio@example.com", notes: "Рабочий аккаунт",
     created_at: (NOW - 86400 * 5) * 1000, updated_at: (NOW - 86400 * 2) * 1000,
   },
   {
     id: "c_github", profile_id: "prof-agents-sg", label: "GitHub", origin_pattern: "github.com",
-    username: "ykurilov", notes: "",
+    username: "demo-user", notes: "",
     created_at: (NOW - 86400 * 3) * 1000, updated_at: (NOW - 86400 * 3) * 1000,
   },
 ];
