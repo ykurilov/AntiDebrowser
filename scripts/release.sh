@@ -179,14 +179,40 @@ PY
 
 # Synchronize Cargo.lock
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+LOCK_SYNCED=false
 if command -v cargo >/dev/null 2>&1; then
   echo "Synchronizing Cargo.lock..."
-  if ! cargo update --workspace --offline; then
-    echo "Fallback: synchronizing Cargo.lock via cargo metadata --offline..."
-    cargo metadata --offline --format-version 1 >/dev/null
+  if cargo update --workspace --offline; then
+    LOCK_SYNCED=true
+  else
+    echo "Offline cargo update failed; trying cargo update --workspace with network..."
+    if cargo update --workspace; then
+      LOCK_SYNCED=true
+    else
+      echo "cargo update --workspace failed; falling back to targeted Cargo.lock version update..."
+    fi
   fi
 else
-  echo "Warning: cargo not found in PATH; verifying Cargo.lock manually..." >&2
+  echo "Warning: cargo not found in PATH; updating workspace package versions in Cargo.lock directly..." >&2
+fi
+
+if [[ "$LOCK_SYNCED" != true ]]; then
+  python3 - "$VERSION" <<'PY'
+import pathlib, re, sys
+
+new_ver = sys.argv[1]
+lock_path = pathlib.Path("Cargo.lock")
+lock_text = lock_path.read_text(encoding="utf-8")
+
+for pkg in ("antidebrowser", "antidebrowser-core", "antidebrowser-mcp"):
+    pattern = rf'(\[\[package\]\]\nname = "{re.escape(pkg)}"\nversion = ")[^"]+(")'
+    lock_text, count = re.subn(pattern, rf'\g<1>{new_ver}\g<2>', lock_text, count=1)
+    if count != 1:
+        raise SystemExit(f"Error: could not update version for '{pkg}' in Cargo.lock")
+
+lock_path.write_text(lock_text, encoding="utf-8")
+print(f"Updated workspace package versions in Cargo.lock to {new_ver} via python3 fallback")
+PY
 fi
 
 # Verify Cargo.lock has the updated workspace package versions
