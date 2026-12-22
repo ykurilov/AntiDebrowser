@@ -31,6 +31,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
 
       - name: Install UI dependencies & build frontend
         shell: pwsh

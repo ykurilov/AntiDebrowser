@@ -1478,9 +1478,23 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         let victim = outside.join("victim.txt");
         fs::write(&victim, b"keep").unwrap();
+        let mut bad_paths = vec![
+            victim.to_string_lossy().into_owned(),
+            "../escape.png".into(),
+            "sub/../../escape.png".into(),
+        ];
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&victim, shots.join("link.png")).unwrap();
-        for bad in [victim.to_string_lossy().into_owned(), "../escape.png".into(), "sub/../../escape.png".into(), "link.png".into()] {
+        {
+            std::os::unix::fs::symlink(&victim, shots.join("link.png")).unwrap();
+            bad_paths.push("link.png".into());
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&victim, shots.join("link.png")).is_ok() {
+                bad_paths.push("link.png".into());
+            }
+        }
+        for bad in bad_paths {
             for overwrite in [false, true] {
                 assert_eq!(call_tool(&mut srv, "browser_take_screenshot", json!({ "path": bad, "overwrite": overwrite })).await["isError"], true);
             }
