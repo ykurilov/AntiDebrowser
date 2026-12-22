@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AntiDebrowser — Локальный антидетект-браузер для людей и ИИ-агентов</title>
+  <meta
+    name="description"
+    content="Автономный open-source антидетект-браузер на базе Patched Chromium 155 с C++ подменой отпечатка, сейфом паролей и 29 MCP-инструментами для Claude Code, Codex и Antigravity."
+  />
+  <meta name="theme-color" content="#f5f5f7" />
+  <meta property="og:title" content="AntiDebrowser — Локальный антидетект-браузер" />
+  <meta
+    property="og:description"
+    content="C++ антидетект на базе Patched Chromium 155, 100% локально и бесплатно, нативное управление через MCP для ИИ-агентов. macOS &amp; Windows."
+  />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://antidebrowser.kurilov.cloud" />
+  <meta property="og:image" content="https://antidebrowser.kurilov.cloud/assets/app-preview.png" />
+
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="128x128" href="./assets/favicon-128.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="128x128" href="./assets/favicon-128.png" />
+
+  <link rel="stylesheet" href="./styles.css" />
+  <script>
+    (() => {
+      try {
+        const savedTheme = localStorage.getItem("adb_theme");
+        if (savedTheme === "dark" || savedTheme === "light") {
+          document.documentElement.setAttribute("data-theme", savedTheme);
+        }
+        const savedLang = localStorage.getItem("adb_lang");
+        if (savedLang === "en" || savedLang === "ru") {
+          document.documentElement.lang = savedLang;
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="ambient-mesh" aria-hidden="true"></div>
+
+  <!-- Sticky Liquid Glass Navigation -->
+  <header class="nav-shell">
+    <nav class="nav-bar container" aria-label="Основная навигация">
+      <a class="brand" href="#top">
+        <img class="brand-icon" src="./assets/logo.svg" alt="" width="28" height="28" />
+        <span class="brand-name">AntiDebrowser</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#features" data-i18n="nav.features">Возможности</a>
+        <a href="#mcp" data-i18n="nav.mcp">ИИ-агенты (MCP)</a>
+        <a href="#start" data-i18n="nav.start">Первый запуск</a>
+      </div>
+
+      <div class="nav-actions">
+        <div class="lang-switch" role="group" aria-label="Выбор языка">
+          <button type="button" class="lang-btn is-active" data-lang="ru" aria-pressed="true">RU</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+
+        <button
+          type="button"
+          class="icon-pill theme-toggle"
+          id="theme-toggle"
+          aria-label="Переключить тему"
+          title="Переключить тему"
+        >
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </button>
+
+        <a
+          class="glass-pill nav-github"
+          href="https://github.com/ykurilov/AntiDebrowser"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.55v-2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.97 10.97 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.15v3.19c0 .31.21.67.8.55A11.5 11.5 0 0 0 12 .5Z" />
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <div class="hero-badge" data-i18n="hero.badge">
+          Open Source · v0.1.0 · macOS &amp; Windows
+        </div>
+
+        <h1 class="hero-title">
+          <span data-i18n="hero.titleLine1">Локальный антидетект-браузер.</span>
+          <span class="hero-title-sub" data-i18n="hero.titleLine2">Создан для людей и ИИ-агентов.</span>
+        </h1>
+
+        <p class="hero-subtitle" data-i18n="hero.subtitle">
+          Автономный браузер на базе Patched Chromium 155 с C++ антидетектом, без облака и подписок — с нативным управлением для Claude Code, Codex и Antigravity.
+        </p>
+
+        <!-- Download Actions (OS-aware) -->
+        <div class="download-actions" id="download-actions">
+          <a
+            class="btn-capsule btn-primary"
+            id="btn-macos"
+            href="/downloads/AntiDebrowser_0.1.0_aarch64.dmg"
+            data-os="macos"
+          >
+            <svg class="btn-os-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.08-.52 2.72-1.3" />
+            </svg>
+            <span data-i18n="hero.downloadMac">Скачать для macOS</span>
+          </a>
+
+          <a
+            class="btn-capsule btn-glass"
+            id="btn-windows"
+            href="/downloads/AntiDebrowser_0.1.0_x64-setup.exe"
+            data-os="windows"
+          >
+            <svg class="btn-os-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <path d="M3 5.55 10.35 4.5v7.1H3V5.55Zm8.3-1.18L21 3v8.6h-9.7V4.37ZM3 12.4h7.35v7.1L3 18.45V12.4Zm8.3 0H21V21l-9.7-1.37V12.4Z" />
+            </svg>
+            <span data-i18n="hero.downloadWin">Скачать для Windows</span>
+          </a>
+
+          <a
+            class="btn-capsule btn-glass btn-github-hero"
+            href="https://github.com/ykurilov/AntiDebrowser"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg class="btn-os-icon" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.55v-2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.97 10.97 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.15v3.19c0 .31.21.67.8.55A11.5 11.5 0 0 0 12 .5Z" />
+            </svg>
+            <span data-i18n="hero.openGithub">Открыть на GitHub</span>
+          </a>
+        </div>
+
+        <div class="download-meta">
+          <div class="download-specs">
+            <span class="spec-item is-highlighted" id="spec-macos" data-i18n="hero.specMac">
+              macOS 14+ · Apple Silicon (M1–M4) · DMG
+            </span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span class="spec-item" id="spec-windows" data-i18n="hero.specWin">
+              Windows 10/11 · 64-bit · Установщик EXE
+            </span>
+          </div>
+          <a
+            class="releases-link"
+            href="https://github.com/ykurilov/AntiDebrowser/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span data-i18n="hero.releases">GitHub Releases &amp; SHA-256</span>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 11 11 5M6 5h5v5" />
+            </svg>
+          </a>
+        </div>
+      </div>
+
+      <!-- Live Retina App Showcase in macOS Tahoe Glass Window -->
+      <div class="showcase-wrap">
+        <div class="window-frame">
+          <div class="window-chrome" aria-hidden="true">
+            <div class="traffic-lights">
+              <span class="dot dot-red"></span>
+              <span class="dot dot-yellow"></span>
+              <span class="dot dot-green"></span>
+            </div>
+            <div class="window-title">AntiDebrowser</div>
+            <div class="window-chrome-spacer"></div>
+          </div>
+          <div class="window-body">
+            <picture>
+              <source srcset="./assets/app-preview.webp" type="image/webp" />
+              <img
+                src="./assets/app-preview.png"
+                alt="Интерфейс AntiDebrowser: список профилей, статусы прокси, отпечатки и теги"
+                data-i18n-alt="hero.previewAlt"
+                width="2560"
+                height="1600"
+                loading="eager"
+                decoding="async"
+              />
+            </picture>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why AntiDebrowser (6 Liquid Glass Cards) -->
+    <section class="section container" id="features">
+      <div class="section-head">
+        <p class="section-eyebrow" data-i18n="features.eyebrow">Возможности</p>
+        <h2 class="section-title" data-i18n="features.title">Почему AntiDebrowser</h2>
+        <p class="section-lead" data-i18n="features.lead">
+          Всё нужное для чистой работы с профилями и ИИ-агентами — без облачных серверов и ежемесячных платежей.
+        </p>
+      </div>
+
+      <div class="features-grid">
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3 5 6v6c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Z" />
+              <path d="m9.5 12 1.7 1.7 3.5-3.7" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f1.title">C++ антидетект (Patched Chromium 155)</h3>
+          <p data-i18n="features.f1.desc">
+            Подмена отпечатка на уровне движка: Canvas, WebGL, шрифты, WebRTC, локаль и часовой пояс без рассинхрона.
+          </p>
+        </article>
+
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2.5" />
+              <path d="M2 19h20" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f2.title">100% локально и бесплатно</h3>
+          <p data-i18n="features.f2.desc">
+            Никаких облаков, аккаунтов и подписок. Все профили, куки и пароли хранятся только на вашем компьютере.
+          </p>
+        </article>
+
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="7" y="7" width="10" height="10" rx="2.5" />
+              <path d="M9.5 4v3M14.5 4v3M9.5 17v3M14.5 17v3M4 9.5h3M4 14.5h3M17 9.5h3M17 14.5h3" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f3.title">29 инструментов MCP для ИИ-агентов</h3>
+          <p data-i18n="features.f3.desc">
+            Подключение в один клик к Claude Code, Codex и Antigravity. Агенты работают в изолированных фоновых вкладках, не перехватывая фокус.
+          </p>
+        </article>
+
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5" y="11" width="14" height="9.5" rx="2.5" />
+              <path d="M8.5 11V7.8a3.5 3.5 0 0 1 7 0V11" />
+              <circle cx="12" cy="15.5" r="1" fill="currentColor" stroke="none" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f4.title">Сейф паролей и приватность</h3>
+          <p data-i18n="features.f4.desc">
+            Подстановка паролей напрямую в изолированный мир браузера, блокировка доступа ИИ к личным профилям в один тумблер, полная очистка следов при закрытии.
+          </p>
+        </article>
+
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="13" r="8" />
+              <path d="M12 13l3.2-3.2M9.5 2.5h5" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f5.title">Человеческий темп действий</h3>
+          <p data-i18n="features.f5.desc">
+            Встроенный регулятор пауз (Быстрый / Обычный / Осторожный) с правилами по доменам, чтобы сайты не ругались на слишком быстрые клики агентов.
+          </p>
+        </article>
+
+        <article class="glass-card feature-card">
+          <div class="feature-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5.5l-3 13" />
+            </svg>
+          </div>
+          <h3 data-i18n="features.f6.title">Открытый исходный код</h3>
+          <p data-i18n="features.f6.desc">
+            Написано на Rust + Tauri v2 + React. Лёгкий вес (~8 МБ установщик Windows), быстрый старт, код открыт на GitHub.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- MCP AI Agents Section -->
+    <section class="section container" id="mcp">
+      <div class="section-head">
+        <p class="section-eyebrow" data-i18n="mcp.eyebrow">ИИ-агенты</p>
+        <h2 class="section-title" data-i18n="mcp.title">Подключение ИИ-агентов (MCP)</h2>
+        <p class="section-lead" data-i18n="mcp.lead">
+          Без ручного редактирования JSON и танцев с путями. Подключите любимого агента за три коротких шага.
+        </p>
+      </div>
+
+      <div class="glass-card mcp-panel">
+        <div class="mcp-steps">
+          <div class="mcp-step">
+            <div class="step-num">1</div>
+            <h3 data-i18n="mcp.s1.title">Откройте «Настройки → MCP»</h3>
+            <p data-i18n="mcp.s1.desc">
+              В AntiDebrowser уже встроен локальный MCP-сервер с 29 инструментами управления вкладками, формами и профилями.
+            </p>
+          </div>
+
+          <div class="mcp-divider" aria-hidden="true"></div>
+
+          <div class="mcp-step">
+            <div class="step-num">2</div>
+            <h3 data-i18n="mcp.s2.title">Нажмите «Подключить»</h3>
+            <p data-i18n="mcp.s2.desc">
+              Выберите Claude Code, Codex или Antigravity — приложение само пропишет рабочий конфиг в нужном формате.
+            </p>
+          </div>
+
+          <div class="mcp-divider" aria-hidden="true"></div>
+
+          <div class="mcp-step">
+            <div class="step-num">3</div>
+            <h3 data-i18n="mcp.s3.title">Готово к работе</h3>
+            <p data-i18n="mcp.s3.desc">
+              Агент видит браузер, открывает изолированные фоновые вкладки в профиле по умолчанию и не мешает вашей работе.
+            </p>
+          </div>
+        </div>
+
+        <div class="mcp-clients-bar">
+          <span class="mcp-clients-label" data-i18n="mcp.supported">Подключение в один клик:</span>
+          <div class="mcp-pills">
+            <span class="client-pill"><span class="status-dot"></span>Claude Code</span>
+            <span class="client-pill"><span class="status-dot"></span>Codex</span>
+            <span class="client-pill"><span class="status-dot"></span>Antigravity</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- First Launch Section -->
+    <section class="section container" id="start">
+      <div class="section-head">
+        <p class="section-eyebrow" data-i18n="start.eyebrow">Установка</p>
+        <h2 class="section-title" data-i18n="start.title">Первый запуск</h2>
+        <p class="section-lead" data-i18n="start.lead">
+          Открытые сборки распространяются без платных сертификатов. Ниже — короткая подсказка для первого открытия.
+        </p>
+      </div>
+
+      <div class="start-grid">
+        <!-- macOS Card -->
+        <article class="glass-card start-card" id="card-macos" data-os-card="macos">
+          <div class="start-card-head">
+            <div class="start-os-title">
+              <div class="os-badge-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                  <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.08-.52 2.72-1.3" />
+                </svg>
+              </div>
+              <div>
+                <h3>macOS</h3>
+                <span class="start-os-sub" data-i18n="start.macSub">Apple Silicon (M1–M4) · macOS 14+</span>
+              </div>
+            </div>
+            <span class="your-os-tag" data-i18n="start.yourOs">Ваша ОС</span>
+          </div>
+
+          <p class="start-text" data-i18n="start.macBody">
+            Откройте <code>.dmg</code> и перетащите <code>AntiDebrowser.app</code> в папку <strong>Программы</strong>. Так как сборка открытая и без платной подписи Apple Developer, при первом запуске выполните в Терминале одну команду:
+          </p>
+
+          <div class="code-box">
+            <code id="mac-cmd">xattr -cr /Applications/AntiDebrowser.app</code>
+            <button type="button" class="copy-btn" id="copy-mac-cmd" data-copy-target="mac-cmd">
+              <svg class="copy-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="12" height="12" rx="2.2" />
+                <path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5" />
+              </svg>
+              <span data-i18n="start.copy">Скопировать</span>
+            </button>
+          </div>
+        </article>
+
+        <!-- Windows Card -->
+        <article class="glass-card start-card" id="card-windows" data-os-card="windows">
+          <div class="start-card-head">
+            <div class="start-os-title">
+              <div class="os-badge-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <path d="M3 5.55 10.35 4.5v7.1H3V5.55Zm8.3-1.18L21 3v8.6h-9.7V4.37ZM3 12.4h7.35v7.1L3 18.45V12.4Zm8.3 0H21V21l-9.7-1.37V12.4Z" />
+                </svg>
+              </div>
+              <div>
+                <h3>Windows</h3>
+                <span class="start-os-sub" data-i18n="start.winSub">Windows 10 / 11 · 64-bit</span>
+              </div>
+            </div>
+            <span class="your-os-tag" data-i18n="start.yourOs">Ваша ОС</span>
+          </div>
+
+          <p class="start-text" data-i18n="start.winBody1">
+            Запустите установщик <code>AntiDebrowser_0.1.0_x64-setup.exe</code>. Если Windows SmartScreen покажет предупреждение для новой открытой программы, нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>.
+          </p>
+
+          <div class="start-note">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 10v6M12 7.5h.01" />
+            </svg>
+            <span data-i18n="start.winBody2">
+              При первом старте AntiDebrowser сам предложит скачать движок Patched Chromium 155.
+            </span>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- Compact Footer -->
+  <footer class="footer container">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <img class="footer-icon" src="./assets/logo.svg" alt="" width="20" height="20" />
+        <span class="footer-brand">AntiDebrowser · v0.1.0</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span class="footer-meta" data-i18n="footer.meta">Открытый исходный код · macOS &amp; Windows</span>
+      </div>
+
+      <div class="footer-links">
+        <a href="https://github.com/ykurilov/AntiDebrowser" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ykurilov/AntiDebrowser/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/ykurilov/AntiDebrowser/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
