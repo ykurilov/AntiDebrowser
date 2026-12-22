@@ -480,12 +480,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cmd_exe = PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()));
         let mut child = Command::new(&cmd_exe)
-            .args(["/C", "ping -n 30 127.0.0.1 >nul", &format!("--user-data-dir={}", dir.display()), "--remote-debugging-port=9876"])
+            .args([
+                "/Q",
+                "/D",
+                "/K",
+                "rem",
+                &format!("--user-data-dir={}", dir.display()),
+                "--remote-debugging-port=9876",
+            ])
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().unwrap();
         let pid = child.id();
         std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(child.try_wait().unwrap().is_none(), "test cmd.exe process exited prematurely");
 
         let holders = find_profile_dir_holders(&dir).unwrap();
         let owner = verify_launch_owner(&cmd_exe, 9876, &dir).unwrap();

@@ -440,7 +440,10 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert_eq!(check_proxy(&http_spec(closed_port), &base_opts(Some("203.0.113.5")), None).await.failure_reason, Some(ProxyFailureReason::ConnectionRefused));
+        let mut opts_refused = base_opts(Some("203.0.113.5"));
+        // Windows loopback TCP SYN retransmits take ~1-2s before returning WSAECONNREFUSED.
+        opts_refused.timeout = Duration::from_secs(5);
+        assert_eq!(check_proxy(&http_spec(closed_port), &opts_refused, None).await.failure_reason, Some(ProxyFailureReason::ConnectionRefused));
 
         let hang_p = spawn_mock_http_proxy(|_, _| (http_json("200 OK", r#"{"ip":"198.51.100.1"}"#), Duration::from_secs(2))).await;
         let mut opts_to = base_opts(Some("203.0.113.5"));
