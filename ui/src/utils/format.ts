@@ -7,6 +7,16 @@ import type {
   WebRtcPolicy,
 } from "../types";
 
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return true;
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ??
+    navigator.platform ??
+    navigator.userAgent ??
+    "";
+  return /mac/i.test(platform) || /macintosh|mac os x/i.test(navigator.userAgent ?? "");
+}
+
 export interface AvatarPalette {
   from: string;
   to: string;

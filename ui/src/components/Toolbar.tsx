@@ -1,6 +1,7 @@
 import type { RefObject } from "react";
 import { LayoutGrid, List, Plus, Search, Settings, X } from "lucide-react";
 import type { ViewMode } from "../types";
+import { isMacPlatform } from "../utils/format";
 
 interface ToolbarProps {
   title: string;
@@ -38,6 +39,7 @@ export function Toolbar({
   newProfileDisabled = false,
   onOpenSettings,
 }: ToolbarProps) {
+  const isMac = isMacPlatform();
   return (
     <header
       data-tauri-drag-region
@@ -69,7 +71,7 @@ export function Toolbar({
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder={searchPlaceholder ?? "Поиск профилей, прокси…"}
-            className="lg-search-input w-full pl-8 pr-11 text-[12.5px]"
+            className={`lg-search-input w-full pl-8 ${isMac ? "pr-11" : "pr-14"} text-[12.5px]`}
           />
           {searchQuery ? (
             <button
@@ -85,7 +87,7 @@ export function Toolbar({
               style={{ backgroundColor: "var(--bg-segmented)", color: "var(--text-tertiary)" }}
               className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-[1px] rounded-full text-[10px] font-medium font-sans"
             >
-              ⌘K
+              {isMac ? "⌘K" : "Ctrl+K"}
             </kbd>
           )}
         </div>
@@ -122,7 +124,7 @@ export function Toolbar({
           type="button"
           disabled={newProfileDisabled}
           onClick={onNewProfile}
-          title="Новый профиль (⌘N)"
+          title={isMac ? "Новый профиль (⌘N)" : "Новый профиль (Ctrl+N)"}
           className="lg-btn-primary lg-btn-md shrink-0"
         >
           <Plus className="w-3.5 h-3.5 stroke-[2.4] shrink-0" />

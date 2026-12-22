@@ -107,12 +107,16 @@ impl AppState {
     }
 }
 
-/// Default persistent application data directory (`~/Library/Application Support/com.antidebrowser.desktop` on macOS).
+/// Default persistent application data directory (`~/Library/Application Support/com.antidebrowser.desktop` on macOS,
+/// `%APPDATA%\com.antidebrowser.desktop` on Windows).
 pub fn default_data_dir() -> PathBuf {
     if let Some(app_support) = dirs::data_dir() {
         return app_support.join(APP_IDENTIFIER);
     }
     if let Some(home) = dirs::home_dir() {
+        #[cfg(target_os = "windows")]
+        return home.join("AppData").join("Roaming").join(APP_IDENTIFIER);
+        #[cfg(not(target_os = "windows"))]
         return home.join("Library/Application Support").join(APP_IDENTIFIER);
     }
     PathBuf::from(".").join(APP_IDENTIFIER)

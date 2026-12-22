@@ -162,20 +162,24 @@ export const api = {
   uninstallMcpForClient: (clientId: T.McpClientId) =>
     call<T.McpClientInstallStatus>("uninstall_mcp_for_client", { clientId }, () => mockApi.uninstallMcpForClient(clientId)),
 
-  async pickFile(options: { title: string; directory?: boolean; extensions?: string[] }): Promise<string | null> {
+  async pickFile(options: { title: string; directory?: boolean; extensions?: string[]; filterName?: string }): Promise<string | null> {
     if (!isTauriRuntime()) {
       const sample = options.directory
         ? "/Users/yury/Extensions/MyCustomExtension"
         : options.extensions?.includes("zip")
           ? "/Users/yury/Downloads/DarkReader-MV3.zip"
-          : "/Applications/Chromium.app/Contents/MacOS/Chromium";
+          : options.extensions?.includes("exe")
+            ? "C:\\Program Files\\Chromium\\chrome.exe"
+            : "/Applications/Chromium.app/Contents/MacOS/Chromium";
       return window.prompt(options.title, sample)?.trim() || null;
     }
     const picked = await openDialog({
       title: options.title,
       directory: Boolean(options.directory),
       multiple: false,
-      filters: !options.directory && options.extensions?.length ? [{ name: "Файлы", extensions: options.extensions }] : undefined,
+      filters: !options.directory && options.extensions?.length
+        ? [{ name: options.filterName ?? "Файлы", extensions: options.extensions }]
+        : undefined,
     });
     return typeof picked === "string" ? picked : null;
   },

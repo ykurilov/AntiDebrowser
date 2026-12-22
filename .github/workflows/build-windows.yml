@@ -1,0 +1,180 @@
+name: Build & Verify Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install UI dependencies & build frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm --dir ui install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir ui build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust unit tests (workspace)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --workspace --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check all Rust workspace targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo check --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build antidebrowser-mcp & stage Tauri sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p antidebrowser-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mcpSrc = "target\release\antidebrowser-mcp.exe"
+          if (-not (Test-Path $mcpSrc)) {
+            throw "Expected MCP binary not found at $mcpSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
+          Copy-Item -Force $mcpSrc "src-tauri\binaries\antidebrowser-mcp-x86_64-pc-windows-msvc.exe"
+
+      - name: Smoke-test antidebrowser-mcp.exe (JSON-RPC stdio)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mcpExe = (Resolve-Path "target\release\antidebrowser-mcp.exe").Path
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $mcpExe
+          $psi.Arguments = "serve"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
+            $initedNotif = '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
+            $toolsReq = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+
+            $proc.StandardInput.WriteLine($initReq)
+            $proc.StandardInput.WriteLine($initedNotif)
+            $proc.StandardInput.WriteLine($toolsReq)
+            $proc.StandardInput.Close()
+
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+
+            if (-not $proc.WaitForExit(15000)) {
+              $proc.Kill()
+              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderr"
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "antidebrowser-mcp.exe exited with code $($proc.ExitCode). stderr:`n$stderr"
+            }
+
+            $lines = @($stdout -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            if ($lines.Count -lt 2) {
+              throw "Expected at least 2 JSON-RPC responses, got $($lines.Count). stdout:`n$stdout`nstderr:`n$stderr"
+            }
+
+            $initResp = $lines[0] | ConvertFrom-Json
+            $toolsResp = $lines[1] | ConvertFrom-Json
+
+            $serverName = $initResp.result.serverInfo.name
+            if ($serverName -ne "antidebrowser-mcp") {
+              throw "Unexpected serverInfo.name: '$serverName'"
+            }
+            $toolCount = @($toolsResp.result.tools).Count
+            if ($toolCount -ne 29) {
+              throw "Expected 29 MCP tools, got $toolCount"
+            }
+            Write-Host "Smoke test passed: serverInfo.name=$serverName, tools=$toolCount, exitCode=$($proc.ExitCode)"
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            $proc.Dispose()
+          }
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $winConfig = (Resolve-Path "src-tauri\tauri.windows.conf.json").Path
+          pnpm --dir ui exec tauri build --config $winConfig --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify NSIS installer & embedded antidebrowser-mcp.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installers = @(Get-ChildItem -Path "target\release\bundle\nsis" -Filter "*.exe" -ErrorAction Stop)
+          if ($installers.Count -eq 0) {
+            throw "No NSIS installer (.exe) found in target\release\bundle\nsis"
+          }
+          foreach ($inst in $installers) {
+            $sizeMb = [math]::Round($inst.Length / 1MB, 2)
+            Write-Host "Found NSIS installer: $($inst.FullName) ($sizeMb MB)"
+            if (Get-Command 7z -ErrorAction SilentlyContinue) {
+              $listing = & 7z l $inst.FullName
+              if ($LASTEXITCODE -ne 0) {
+                throw "7z failed to inspect $($inst.FullName)"
+              }
+              if (-not ($listing | Select-String -Pattern "antidebrowser-mcp\.exe" -Quiet)) {
+                throw "antidebrowser-mcp.exe not found inside $($inst.Name)"
+              }
+              if (-not ($listing | Select-String -Pattern "AntiDebrowser\.exe" -Quiet)) {
+                throw "AntiDebrowser.exe not found inside $($inst.Name)"
+              }
+              Write-Host "Verified AntiDebrowser.exe and antidebrowser-mcp.exe inside $($inst.Name)"
+            } else {
+              $nsiFiles = @(Get-ChildItem -Path "target\release\nsis" -Recurse -Filter "installer.nsi" -ErrorAction SilentlyContinue)
+              $foundInNsi = $nsiFiles | Where-Object { Select-String -Path $_.FullName -Pattern "antidebrowser-mcp\.exe" -Quiet }
+              if (-not $foundInNsi) {
+                throw "antidebrowser-mcp.exe was not found in generated NSIS installer script"
+              }
+              Write-Host "Verified antidebrowser-mcp.exe in generated NSIS script"
+            }
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antidebrowser-windows-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/antidebrowser-mcp.exe

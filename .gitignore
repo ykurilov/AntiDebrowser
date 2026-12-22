@@ -12,6 +12,7 @@ ui/.vite/
 
 # Built app bundles
 build/
+src-tauri/binaries/
 
 # macOS
 .DS_Store

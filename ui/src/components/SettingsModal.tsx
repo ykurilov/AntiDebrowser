@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { api, formatError } from "../api/client";
 import type * as T from "../types";
-import { formatBytes, runtimeKindMeta, webrtcFullLabel } from "../utils/format";
+import { formatBytes, isMacPlatform, runtimeKindMeta, webrtcFullLabel } from "../utils/format";
 import { ModalShell, SwitchRow } from "./ui";
 
 interface SettingsModalProps {
@@ -25,7 +25,7 @@ const STAGES: Record<string, string> = {
   fetching_manifest: "Загрузка манифеста Chrome for Testing…",
   downloading: "Скачивание архива Chromium…",
   verifying_archive: "Проверка SHA-256 архива…",
-  extracting: "Распаковка архива (ditto)…",
+  extracting: isMacPlatform() ? "Распаковка архива (ditto)…" : "Распаковка архива…",
   verifying: "Проверка SHA-256 бинарника…",
   ready: "Готово",
 };
@@ -48,12 +48,8 @@ const PACING_MODES: Array<{ id: T.PacingMode; label: string; description: string
   { id: "careful", label: "Осторожный", description: "Бережный ритм — паузы 2–3 секунды между действиями для сайтов со строгой проверкой." },
 ];
 
-const FALLBACK_MCP_BIN = "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
-const FALLBACK_MCP_JSON = JSON.stringify(
-  { mcpServers: { antidebrowser: { command: FALLBACK_MCP_BIN, args: ["serve"] } } },
-  null,
-  2,
-);
+const FALLBACK_MCP_BIN_MAC = "/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser-mcp";
+const FALLBACK_MCP_BIN_WIN = "%LOCALAPPDATA%\\AntiDebrowser\\antidebrowser-mcp.exe";
 
 export function SettingsModal({
   initialTab = "runtime", settings, runtimes, downloadProgress, downloadingKind,
@@ -98,6 +94,20 @@ export function SettingsModal({
     return () => { cancelled = true; if (timer !== null) window.clearTimeout(timer); };
   }, [tab, onNotify]);
 
+  const isMac = isMacPlatform();
+  const fallbackMcpBin = isMac ? FALLBACK_MCP_BIN_MAC : FALLBACK_MCP_BIN_WIN;
+  const fallbackMcpJson = JSON.stringify(
+    { mcpServers: { antidebrowser: { command: fallbackMcpBin, args: ["serve"] } } },
+    null,
+    2,
+  );
+  const fallbackDataDir = isMac
+    ? "~/Library/Application Support/com.antidebrowser.desktop"
+    : "%APPDATA%\\com.antidebrowser.desktop";
+  const fallbackRuntimeFile = isMac
+    ? "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json"
+    : "%APPDATA%\\com.antidebrowser.desktop\\agent-runtime.json";
+
   const downloading = downloadingKind !== null;
   const activeRuntimeId =
     (settings.active_runtime_id && runtimes.some((r) => r.id === settings.active_runtime_id) && settings.active_runtime_id) ||
@@ -106,7 +116,13 @@ export function SettingsModal({
   const handleDownload = (kind: "patched" | "cft") => onDownloadRuntime(kind);
 
   const handlePickCustomBinary = async () => {
-    const picked = await api.pickFile({ title: "Выберите бинарник Chromium или .app" });
+    const picked = isMac
+      ? await api.pickFile({ title: "Выберите бинарник Chromium или .app" })
+      : await api.pickFile({
+          title: "Выберите исполняемый файл Chromium (.exe)",
+          filterName: "Chromium",
+          extensions: ["exe"],
+        });
     if (!picked) return;
     try {
       const customRt = await onSetCustomChromiumPath(picked);
@@ -466,12 +482,12 @@ export function SettingsModal({
               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
                 <Terminal className="w-3.5 h-3.5 text-[var(--text-secondary)]" />Бинарник MCP-сервера
               </span>
-              <button type="button" disabled={!mcpStatus || mcpLoading} onClick={() => mcpStatus && void copyText("bin", mcpStatus.binary_path, "Путь к antidebrowser-mcp скопирован")} className="lg-btn">
+              <button type="button" disabled={!mcpStatus || mcpLoading} onClick={() => mcpStatus && void copyText("bin", mcpStatus.binary_path, isMac ? "Путь к antidebrowser-mcp скопирован" : "Путь к antidebrowser-mcp.exe скопирован")} className="lg-btn">
                 {copiedKey === "bin" ? <Check className="w-3 h-3 text-[var(--success-text)]" /> : <Copy className="w-3 h-3 text-[var(--text-secondary)]" />}
                 {copiedKey === "bin" ? "Скопировано!" : "Скопировать путь"}
               </button>
             </div>
-            <input type="text" readOnly value={mcpStatus?.binary_path ?? FALLBACK_MCP_BIN} onFocus={(e) => e.currentTarget.select()} className="hig-input w-full rounded-[9px] px-3 py-1.5 text-[11.5px] font-mono-tabular text-[var(--text-secondary)]" />
+            <input type="text" readOnly value={mcpStatus?.binary_path ?? fallbackMcpBin} onFocus={(e) => e.currentTarget.select()} className="hig-input w-full rounded-[9px] px-3 py-1.5 text-[11.5px] font-mono-tabular text-[var(--text-secondary)]" />
           </div>
 
           <div className="lg-card-muted rounded-[12px] p-3.5 space-y-2.5">
@@ -480,11 +496,11 @@ export function SettingsModal({
               <span className="text-[11px] text-[var(--text-tertiary)]">Claude Code · Codex · Antigravity · Paseo</span>
             </div>
             <pre className="rounded-[10px] px-3 py-2.5 text-[11px] font-mono-tabular text-[var(--text-primary)] bg-[var(--bg-card)] border border-[var(--border-hairline)] overflow-x-auto leading-relaxed select-all">
-              {mcpStatus?.config_json ?? FALLBACK_MCP_JSON}
+              {mcpStatus?.config_json ?? fallbackMcpJson}
             </pre>
             <div className="flex items-center justify-between gap-3 pt-0.5">
               <span className="text-[11px] font-mono-tabular text-[var(--text-tertiary)] truncate">
-                {mcpStatus?.runtime_file ?? "~/Library/Application Support/com.antidebrowser.desktop/agent-runtime.json"}
+                {mcpStatus?.runtime_file ?? fallbackRuntimeFile}
               </span>
               <button
                 type="button"
@@ -552,7 +568,7 @@ export function SettingsModal({
               </button>
             </div>
             <p className="text-[11.5px] font-mono-tabular text-[var(--text-secondary)] break-all">
-              {settings.data_dir || "~/Library/Application Support/com.antidebrowser.desktop"}
+              {settings.data_dir || fallbackDataDir}
             </p>
           </div>
         </div>
