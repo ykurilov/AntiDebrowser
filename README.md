@@ -1,10 +1,11 @@
 # AntiDebrowser
 
-> **English summary:** AntiDebrowser is a local, standalone antidetect browser for macOS (Apple Silicon) and Windows (x64) built on Chromium with Tauri v2 and Rust. It runs 100% locally with no cloud sync, subscriptions, or telemetry, and ships with a built-in 29-tool MCP server for AI coding agents (Claude Code, Codex, Antigravity). Download installers at [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud) or [GitHub Releases](https://github.com/ykurilov/AntiDebrowser/releases/latest).
+> **English summary:** AntiDebrowser is a local, standalone antidetect browser for macOS (Apple Silicon) and Windows (x64) built on Chromium with Tauri v2 and Rust. It runs 100% locally with no cloud sync, subscriptions, or telemetry, and ships with a built-in 29-tool MCP server for AI coding agents (Claude Code, Codex, Antigravity). Download installers at [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud), Russian mirror [antidebrowser.gildiya7.ru](https://antidebrowser.gildiya7.ru), or [GitHub Releases](https://github.com/ykurilov/AntiDebrowser/releases/latest).
 
 **AntiDebrowser** — локальный автономный антидетект-браузер для **macOS** и **Windows** на базе Chromium. Все профили, отпечатки, прокси и пароли хранятся только на вашем компьютере: без облака, подписок, аккаунтов и телеметрии.
 
 - **Сайт загрузки:** [https://antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud)
+- **Российское зеркало:** [https://antidebrowser.gildiya7.ru](https://antidebrowser.gildiya7.ru)
 - **Последний релиз:** [https://github.com/ykurilov/AntiDebrowser/releases/latest](https://github.com/ykurilov/AntiDebrowser/releases/latest)
 
 ## Ключевые возможности
@@ -19,7 +20,7 @@
 
 ## Установка и первый запуск
 
-Скачайте установщик для вашей системы со страницы [релизов](https://github.com/ykurilov/AntiDebrowser/releases/latest) или с сайта [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud).
+Скачайте установщик для вашей системы со страницы [релизов](https://github.com/ykurilov/AntiDebrowser/releases/latest), с сайта [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud) или с российского зеркала [antidebrowser.gildiya7.ru](https://antidebrowser.gildiya7.ru).
 
 ### macOS (Apple Silicon, `.dmg`)
 
@@ -56,7 +57,7 @@ cargo build --release -p antidebrowser-mcp
 
 ## Автообновление и выпуск новых версий
 
-AntiDebrowser проверяет наличие обновлений автоматически (подписанные пакеты Tauri Updater публикуются на `antidebrowser.kurilov.cloud/downloads/latest.json` с резервным зеркалом в GitHub Releases). Проверить обновления вручную можно в разделе **«Настройки»**.
+AntiDebrowser проверяет наличие обновлений автоматически (подписанные пакеты Tauri Updater публикуются на `antidebrowser.kurilov.cloud/downloads/latest.json`, на российском зеркале `antidebrowser.gildiya7.ru/downloads/latest.json` и с резервом в GitHub Releases). Проверить обновления вручную можно в разделе **«Настройки»**.
 
 Выпуск новой версии полностью автоматизирован через GitHub Actions (`.github/workflows/release.yml`):
 
@@ -68,7 +69,7 @@ AntiDebrowser проверяет наличие обновлений автом�
 git push origin main v0.1.1
 ```
 
-После отправки тега `v*` GitHub Actions собирает подписанные пакеты для macOS (Apple Silicon) и Windows (x64), формирует `latest.json` и `SHA256SUMS.txt`, публикует GitHub Release и автоматически обновляет сайт [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud).
+После отправки тега `v*` GitHub Actions собирает подписанные пакеты для macOS (Apple Silicon) и Windows (x64), формирует `latest.json` и `SHA256SUMS.txt`, публикует GitHub Release и автоматически обновляет сайт [antidebrowser.kurilov.cloud](https://antidebrowser.kurilov.cloud) и российское зеркало [antidebrowser.gildiya7.ru](https://antidebrowser.gildiya7.ru).
 
 ## Лицензия
 

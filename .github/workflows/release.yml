@@ -710,3 +710,58 @@ jobs:
 
           echo "::error::Live latest.json version mismatch: expected ${RELEASE_VERSION}, got ${LIVE_VERSION}"
           exit 1
+
+      - name: Deploy website & installers to antidebrowser.gildiya7.ru (Moscow mirror)
+        shell: bash
+        env:
+          ANTIDEBROWSER_MOSCOW_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_MOSCOW_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANTIDEBROWSER_MOSCOW_DEPLOY_KEY:-}" ]]; then
+            echo "::notice::ANTIDEBROWSER_MOSCOW_DEPLOY_KEY is not configured; skipping Moscow mirror deployment."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ANTIDEBROWSER_MOSCOW_DEPLOY_KEY" > ~/.ssh/moscow_deploy_key
+          chmod 600 ~/.ssh/moscow_deploy_key
+          trap 'rm -f ~/.ssh/moscow_deploy_key' EXIT
+
+          printf '%s\n' "201.34.136.58 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFtvyBMRjL+T8NB8k6KoySDuE92WtsuhgcP/YjjeAfHw" > ~/.ssh/moscow_known_hosts
+          chmod 644 ~/.ssh/moscow_known_hosts
+
+          echo "Triggering Moscow mirror release deploy for ${RELEASE_TAG}..."
+          ssh -i ~/.ssh/moscow_deploy_key \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/moscow_known_hosts \
+            -o ConnectTimeout=30 \
+            -o ConnectionAttempts=3 \
+            root@201.34.136.58 "${RELEASE_TAG}"
+
+          echo "Verifying live https://antidebrowser.gildiya7.ru/downloads/latest.json ..."
+          LIVE_VERSION=""
+          for attempt in 1 2 3; do
+            curl -fsSI https://antidebrowser.gildiya7.ru/downloads/latest.json
+            LIVE_VERSION=$(curl -fsS https://antidebrowser.gildiya7.ru/downloads/latest.json \
+              | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for plat in ("darwin-aarch64", "windows-x86_64"):
+              url = data["platforms"][plat]["url"]
+              if not url.startswith("https://antidebrowser.gildiya7.ru/downloads/"):
+                  raise SystemExit(f"Unexpected Moscow mirror URL for {plat}: {url}")
+          print(data["version"])
+          ')
+            if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+              echo "Moscow mirror deployment verified: latest.json version=${LIVE_VERSION}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+            sleep 2
+          done
+
+          echo "::error::Moscow mirror latest.json version mismatch: expected ${RELEASE_VERSION}, got ${LIVE_VERSION}"
+          exit 1
