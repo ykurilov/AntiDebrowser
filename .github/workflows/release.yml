@@ -1,0 +1,711 @@
+name: Release AntiDebrowser (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1). Leave empty to use v<tauri.conf.json version>.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid version in src-tauri/tauri.conf.json: ${VERSION}"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${TAG} (expected vX.Y.Z)"
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG#v}"
+          if [[ "$TAG_VERSION" != "$VERSION" ]]; then
+            echo "::error::Tag ${TAG} does not match src-tauri/tauri.conf.json version ${VERSION}"
+            exit 1
+          fi
+
+          echo "Resolved release version=${VERSION}, tag=${TAG}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+
+      - name: Install UI dependencies & build frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui build
+
+      - name: Build antidebrowser-mcp & stage macOS sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p antidebrowser-mcp
+          test -x target/release/antidebrowser-mcp
+          mkdir -p src-tauri/binaries
+          cp target/release/antidebrowser-mcp src-tauri/binaries/antidebrowser-mcp-aarch64-apple-darwin
+          chmod +x src-tauri/binaries/antidebrowser-mcp-aarch64-apple-darwin
+
+      - name: Run Rust unit tests (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --lib --bins
+
+      - name: Build signed macOS updater & DMG bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not configured"
+            exit 1
+          fi
+
+          CONF="$PWD/src-tauri/tauri.macos.conf.json"
+          if [[ -f "$PWD/src-tauri/tauri.macos.release.conf.json" ]]; then
+            CONF="$PWD/src-tauri/tauri.macos.release.conf.json"
+          fi
+          echo "Using macOS Tauri config: ${CONF}"
+
+          pnpm --dir ui exec tauri build --config "$CONF" --bundles app,dmg
+
+      - name: Verify macOS app bundle, sidecar, codesign & stage canonical artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="target/release/bundle/macos/AntiDebrowser.app"
+          MCP_IN_APP="${APP_PATH}/Contents/MacOS/antidebrowser-mcp"
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "::error::Built app bundle not found at ${APP_PATH}"
+            exit 1
+          fi
+
+          if [[ ! -x "$MCP_IN_APP" ]]; then
+            echo "::error::antidebrowser-mcp binary is missing or not executable inside ${APP_PATH}"
+            ls -la "${APP_PATH}/Contents/MacOS" || true
+            exit 1
+          fi
+
+          echo "Verifying codesign on ${APP_PATH}..."
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          shopt -s nullglob
+          TAR_CANDIDATES=(target/release/bundle/macos/*.app.tar.gz)
+          SIG_CANDIDATES=(target/release/bundle/macos/*.app.tar.gz.sig)
+          DMG_CANDIDATES=(target/release/bundle/dmg/*.dmg)
+          shopt -u nullglob
+
+          if [[ ${#TAR_CANDIDATES[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .app.tar.gz in target/release/bundle/macos, found ${#TAR_CANDIDATES[@]}"
+            ls -la target/release/bundle/macos || true
+            exit 1
+          fi
+          if [[ ${#SIG_CANDIDATES[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .app.tar.gz.sig in target/release/bundle/macos, found ${#SIG_CANDIDATES[@]}"
+            ls -la target/release/bundle/macos || true
+            exit 1
+          fi
+          if [[ ${#DMG_CANDIDATES[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .dmg in target/release/bundle/dmg, found ${#DMG_CANDIDATES[@]}"
+            ls -la target/release/bundle/dmg || true
+            exit 1
+          fi
+
+          mkdir -p release-macos
+          DMG_OUT="release-macos/AntiDebrowser_${RELEASE_VERSION}_aarch64.dmg"
+          TAR_OUT="release-macos/AntiDebrowser_${RELEASE_VERSION}_aarch64.app.tar.gz"
+          SIG_OUT="release-macos/AntiDebrowser_${RELEASE_VERSION}_aarch64.app.tar.gz.sig"
+
+          cp "${DMG_CANDIDATES[0]}" "$DMG_OUT"
+          cp "${TAR_CANDIDATES[0]}" "$TAR_OUT"
+          cp "${SIG_CANDIDATES[0]}" "$SIG_OUT"
+
+          for f in "$DMG_OUT" "$TAR_OUT" "$SIG_OUT"; do
+            if [[ ! -s "$f" ]]; then
+              echo "::error::Artifact is missing or empty: ${f}"
+              exit 1
+            fi
+          done
+
+          # Confirm antidebrowser-mcp is packaged inside the updater tarball
+          if ! tar -tzf "$TAR_OUT" | grep -q 'AntiDebrowser\.app/Contents/MacOS/antidebrowser-mcp$'; then
+            echo "::error::antidebrowser-mcp was not found inside ${TAR_OUT}"
+            exit 1
+          fi
+
+          # Validate base64 minisign signature format
+          python3 - "$SIG_OUT" <<'PY'
+          import base64, pathlib, sys
+          sig_path = pathlib.Path(sys.argv[1])
+          raw = sig_path.read_text(encoding="utf-8").strip()
+          if not raw:
+              raise SystemExit(f"Signature file {sig_path} is empty")
+          decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+          lines = [line for line in decoded.splitlines() if line.strip()]
+          if len(lines) < 2 or not lines[0].startswith("untrusted comment:"):
+              raise SystemExit(f"Invalid minisign signature payload in {sig_path}")
+          print(f"Validated minisign signature: {sig_path} ({len(raw)} chars)")
+          PY
+
+          ls -lh release-macos/
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-macos/
+          retention-days: 14
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $conf = Get-Content -Raw "src-tauri\tauri.conf.json" | ConvertFrom-Json
+          $version = [string]$conf.version
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid version in src-tauri/tauri.conf.json: $version"
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$version"
+          }
+
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag format: $tag (expected vX.Y.Z)"
+          }
+
+          $tagVersion = $tag.Substring(1)
+          if ($tagVersion -ne $version) {
+            throw "Tag $tag does not match src-tauri/tauri.conf.json version $version"
+          }
+
+          Write-Host "Resolved release version=$version, tag=$tag"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+
+      - name: Install UI dependencies & build frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm --dir ui install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir ui build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build antidebrowser-mcp & stage Windows sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p antidebrowser-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mcpSrc = "target\release\antidebrowser-mcp.exe"
+          if (-not (Test-Path $mcpSrc)) {
+            throw "Expected MCP binary not found at $mcpSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
+          Copy-Item -Force $mcpSrc "src-tauri\binaries\antidebrowser-mcp-x86_64-pc-windows-msvc.exe"
+
+      - name: Run Rust unit tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --workspace --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test antidebrowser-mcp.exe (JSON-RPC stdio, 29 tools)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mcpExe = (Resolve-Path "target\release\antidebrowser-mcp.exe").Path
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $mcpExe
+          $psi.Arguments = "serve"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
+            $initedNotif = '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
+            $toolsReq = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+
+            $proc.StandardInput.WriteLine($initReq)
+            $proc.StandardInput.WriteLine($initedNotif)
+            $proc.StandardInput.WriteLine($toolsReq)
+            $proc.StandardInput.Close()
+
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+
+            if (-not $proc.WaitForExit(15000)) {
+              $proc.Kill()
+              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderr"
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "antidebrowser-mcp.exe exited with code $($proc.ExitCode). stderr:`n$stderr"
+            }
+
+            $lines = @($stdout -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            if ($lines.Count -lt 2) {
+              throw "Expected at least 2 JSON-RPC responses, got $($lines.Count). stdout:`n$stdout`nstderr:`n$stderr"
+            }
+
+            $initResp = $lines[0] | ConvertFrom-Json
+            $toolsResp = $lines[1] | ConvertFrom-Json
+
+            $serverName = $initResp.result.serverInfo.name
+            if ($serverName -ne "antidebrowser-mcp") {
+              throw "Unexpected serverInfo.name: '$serverName'"
+            }
+            $toolCount = @($toolsResp.result.tools).Count
+            if ($toolCount -ne 29) {
+              throw "Expected 29 MCP tools, got $toolCount"
+            }
+            Write-Host "Smoke test passed: serverInfo.name=$serverName, tools=$toolCount, exitCode=$($proc.ExitCode)"
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            $proc.Dispose()
+          }
+
+      - name: Build signed Windows NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is not configured"
+          }
+          .\ui\node_modules\.bin\tauri.cmd build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify NSIS installer, signature & stage canonical artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $exeName = "AntiDebrowser_${version}_x64-setup.exe"
+          $sigName = "${exeName}.sig"
+          $exePath = Join-Path "target\release\bundle\nsis" $exeName
+          $sigPath = Join-Path "target\release\bundle\nsis" $sigName
+
+          if (-not (Test-Path $exePath)) {
+            Get-ChildItem -Path "target\release\bundle\nsis" -ErrorAction SilentlyContinue | Format-Table Name, Length
+            throw "Expected NSIS installer not found at $exePath"
+          }
+          if (-not (Test-Path $sigPath)) {
+            Get-ChildItem -Path "target\release\bundle\nsis" -ErrorAction SilentlyContinue | Format-Table Name, Length
+            throw "Expected updater signature not found at $sigPath"
+          }
+
+          $exeItem = Get-Item $exePath
+          $sigItem = Get-Item $sigPath
+          if ($exeItem.Length -le 0) { throw "NSIS installer is empty: $exePath" }
+          if ($sigItem.Length -le 0) { throw "Signature file is empty: $sigPath" }
+
+          # Validate base64 minisign signature payload
+          $sigRaw = (Get-Content -Raw -Path $sigPath).Trim()
+          $sigDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($sigRaw))
+          $sigLines = @($sigDecoded -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+          if ($sigLines.Count -lt 2 -or -not $sigLines[0].StartsWith("untrusted comment:")) {
+            throw "Invalid minisign signature payload in $sigPath"
+          }
+          Write-Host "Validated minisign signature: $sigName ($($sigRaw.Length) chars)"
+
+          # Verify both binaries are packaged inside the NSIS installer
+          $listing = & 7z l $exePath
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z failed to inspect $exePath"
+          }
+          if (-not ($listing | Select-String -Pattern "antidebrowser-mcp\.exe" -Quiet)) {
+            throw "antidebrowser-mcp.exe not found inside $exeName"
+          }
+          if (-not ($listing | Select-String -Pattern "AntiDebrowser\.exe" -Quiet)) {
+            throw "AntiDebrowser.exe not found inside $exeName"
+          }
+          Write-Host "Verified AntiDebrowser.exe and antidebrowser-mcp.exe inside $exeName"
+
+          New-Item -ItemType Directory -Force -Path "release-windows" | Out-Null
+          Copy-Item -Force $exePath (Join-Path "release-windows" $exeName)
+          Copy-Item -Force $sigPath (Join-Path "release-windows" $sigName)
+
+          Get-ChildItem -Path "release-windows" | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-windows/
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & Deploy Site
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository (full history for release notes)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: dist-release
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release
+
+      - name: Verify artifacts, generate latest.json & SHA256SUMS.txt
+        shell: bash
+        env:
+          MAC_VERSION: ${{ needs.build-macos.outputs.version }}
+          WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+          MAC_TAG: ${{ needs.build-macos.outputs.tag }}
+          WIN_TAG: ${{ needs.build-windows.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$MAC_VERSION" != "$WIN_VERSION" || "$MAC_TAG" != "$WIN_TAG" ]]; then
+            echo "::error::Version/tag mismatch between macOS (${MAC_VERSION}/${MAC_TAG}) and Windows (${WIN_VERSION}/${WIN_TAG})"
+            exit 1
+          fi
+
+          VERSION="$MAC_VERSION"
+          TAG="$MAC_TAG"
+          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          DMG="AntiDebrowser_${VERSION}_aarch64.dmg"
+          TAR="AntiDebrowser_${VERSION}_aarch64.app.tar.gz"
+          TAR_SIG="${TAR}.sig"
+          EXE="AntiDebrowser_${VERSION}_x64-setup.exe"
+          EXE_SIG="${EXE}.sig"
+
+          for f in "$DMG" "$TAR" "$TAR_SIG" "$EXE" "$EXE_SIG"; do
+            if [[ ! -s "dist-release/${f}" ]]; then
+              echo "::error::Missing or empty artifact in dist-release/: ${f}"
+              ls -la dist-release/
+              exit 1
+            fi
+          done
+
+          # Generate SHA256SUMS.txt for exactly the three downloadable binaries
+          (
+            cd dist-release
+            sha256sum "$DMG" "$TAR" "$EXE" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          # Generate latest.json and release-notes.md with Python (clean JSON escaping)
+          python3 - "$VERSION" "$TAG" <<'PY'
+          import datetime
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          version = sys.argv[1]
+          tag = sys.argv[2]
+          dist = pathlib.Path("dist-release")
+
+          dmg_name = f"AntiDebrowser_{version}_aarch64.dmg"
+          tar_name = f"AntiDebrowser_{version}_aarch64.app.tar.gz"
+          tar_sig_name = f"{tar_name}.sig"
+          exe_name = f"AntiDebrowser_{version}_x64-setup.exe"
+          exe_sig_name = f"{exe_name}.sig"
+
+          dmg_path = dist / dmg_name
+          tar_sig_path = dist / tar_sig_name
+          exe_path = dist / exe_name
+          exe_sig_path = dist / exe_sig_name
+
+          mac_sig = tar_sig_path.read_text(encoding="utf-8").strip()
+          win_sig = exe_sig_path.read_text(encoding="utf-8").strip()
+          if not mac_sig or not win_sig:
+              raise SystemExit("Updater signatures must be non-empty")
+
+          def run_git(*args: str) -> str:
+              res = subprocess.run(
+                  ["git", *args],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+              return res.stdout.strip() if res.returncode == 0 else ""
+
+          tags_raw = run_git("tag", "--merged", "HEAD", "--list", "v*", "--sort=-version:refname")
+          prev_tag = next((t for t in tags_raw.splitlines() if t and t != tag), None)
+
+          commit_lines: list[str] = []
+          if prev_tag:
+              log_out = run_git("log", "--no-merges", "--pretty=format:%s", f"{prev_tag}..HEAD")
+              for line in log_out.splitlines():
+                  subject = line.strip()
+                  if not subject or subject.startswith("chore(release):"):
+                      continue
+                  commit_lines.append(f"- {subject}")
+                  if len(commit_lines) >= 20:
+                      break
+
+          if commit_lines:
+              notes = f"AntiDebrowser {tag}\n\n" + "\n".join(commit_lines)
+          else:
+              notes = f"AntiDebrowser {tag} — локальный антидетект-браузер для macOS и Windows."
+
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          base_url = "https://antidebrowser.kurilov.cloud/downloads"
+
+          latest = {
+              "version": version,
+              "notes": notes,
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": mac_sig,
+                      "url": f"{base_url}/{tar_name}",
+                  },
+                  "windows-x86_64": {
+                      "signature": win_sig,
+                      "url": f"{base_url}/{exe_name}",
+                  },
+              },
+              "installers": {
+                  "macos_arm64": {
+                      "url": f"/downloads/{dmg_name}",
+                      "filename": dmg_name,
+                      "size": dmg_path.stat().st_size,
+                  },
+                  "windows_x64": {
+                      "url": f"/downloads/{exe_name}",
+                      "filename": exe_name,
+                      "size": exe_path.stat().st_size,
+                  },
+              },
+          }
+
+          latest_path = dist / "latest.json"
+          latest_path.write_text(
+              json.dumps(latest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          # Re-parse to guarantee valid JSON
+          parsed = json.loads(latest_path.read_text(encoding="utf-8"))
+          assert parsed["version"] == version
+          assert parsed["installers"]["macos_arm64"]["size"] > 0
+          assert parsed["installers"]["windows_x64"]["size"] > 0
+
+          sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          release_notes_md = (
+              f"## AntiDebrowser {tag}\n\n"
+              f"{notes}\n\n"
+              f"### Загрузки / Downloads\n"
+              f"- **macOS (Apple Silicon):** `{dmg_name}`\n"
+              f"- **Windows (x64):** `{exe_name}`\n"
+              f"- **Сайт:** https://antidebrowser.kurilov.cloud\n\n"
+              f"### SHA-256\n"
+              f"```text\n{sums}\n```\n"
+          )
+          pathlib.Path("release-notes.md").write_text(release_notes_md, encoding="utf-8")
+          print("Generated dist-release/latest.json and release-notes.md successfully.")
+          PY
+
+          ls -lh dist-release/
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          VERSION="${RELEASE_VERSION}"
+
+          ASSETS=(
+            "dist-release/AntiDebrowser_${VERSION}_aarch64.dmg"
+            "dist-release/AntiDebrowser_${VERSION}_aarch64.app.tar.gz"
+            "dist-release/AntiDebrowser_${VERSION}_aarch64.app.tar.gz.sig"
+            "dist-release/AntiDebrowser_${VERSION}_x64-setup.exe"
+            "dist-release/AntiDebrowser_${VERSION}_x64-setup.exe.sig"
+            "dist-release/latest.json"
+            "dist-release/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets and notes..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "AntiDebrowser ${TAG}" --notes-file release-notes.md
+          else
+            echo "Creating GitHub Release ${TAG}..."
+            CREATE_ARGS=(
+              "$TAG"
+              "${ASSETS[@]}"
+              --title "AntiDebrowser ${TAG}"
+              --notes-file release-notes.md
+            )
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              CREATE_ARGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Deploy release to antidebrowser.kurilov.cloud
+        shell: bash
+        env:
+          ANTIDEBROWSER_SITE_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_SITE_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANTIDEBROWSER_SITE_DEPLOY_KEY:-}" ]]; then
+            echo "::notice::ANTIDEBROWSER_SITE_DEPLOY_KEY is not configured; skipping site deployment."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ANTIDEBROWSER_SITE_DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+
+          ssh-keyscan -H 187.77.126.60 >> ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          echo "Triggering remote release deploy for ${RELEASE_TAG}..."
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=30 \
+            yury@187.77.126.60 "${RELEASE_TAG}"
+
+          echo "Verifying live https://antidebrowser.kurilov.cloud/downloads/latest.json ..."
+          LIVE_VERSION=""
+          for attempt in 1 2 3; do
+            curl -fsSI https://antidebrowser.kurilov.cloud/downloads/latest.json
+            LIVE_VERSION=$(curl -fsSL https://antidebrowser.kurilov.cloud/downloads/latest.json \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')
+            if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+              echo "Live deployment verified: latest.json version=${LIVE_VERSION}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+            sleep 2
+          done
+
+          echo "::error::Live latest.json version mismatch: expected ${RELEASE_VERSION}, got ${LIVE_VERSION}"
+          exit 1

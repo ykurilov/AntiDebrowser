@@ -9,7 +9,6 @@
       "nav.features": "Возможности",
       "nav.mcp": "ИИ-агенты (MCP)",
       "nav.start": "Первый запуск",
-      "hero.badge": "Open Source · v0.1.0 · macOS & Windows",
       "hero.titleLine1": "Локальный антидетект-браузер.",
       "hero.titleLine2": "Создан для людей и ИИ-агентов.",
       "hero.subtitle":
@@ -67,7 +66,7 @@
       "start.macBody":
         "Откройте <code>.dmg</code> и перетащите <code>AntiDebrowser.app</code> в папку <strong>Программы</strong>. Так как сборка открытая и без платной подписи Apple Developer, при первом запуске выполните в Терминале одну команду:",
       "start.winBody1":
-        "Запустите установщик <code>AntiDebrowser_0.1.0_x64-setup.exe</code>. Если Windows SmartScreen покажет предупреждение для новой открытой программы, нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>.",
+        'Запустите установщик <code data-release-version="windows-filename">AntiDebrowser_{{VERSION}}_x64-setup.exe</code>. Если Windows SmartScreen покажет предупреждение для новой открытой программы, нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>.',
       "start.winBody2":
         "При первом старте AntiDebrowser сам предложит скачать движок Patched Chromium 155.",
       "start.copy": "Скопировать",
@@ -81,7 +80,6 @@
       "nav.features": "Features",
       "nav.mcp": "AI Agents (MCP)",
       "nav.start": "First Launch",
-      "hero.badge": "Open Source · v0.1.0 · macOS & Windows",
       "hero.titleLine1": "Local antidetect browser.",
       "hero.titleLine2": "Built for people and AI agents.",
       "hero.subtitle":
@@ -139,7 +137,7 @@
       "start.macBody":
         "Open the <code>.dmg</code> and drag <code>AntiDebrowser.app</code> into <strong>Applications</strong>. Since this open-source build is unsigned, run one command in Terminal before the first launch:",
       "start.winBody1":
-        "Run <code>AntiDebrowser_0.1.0_x64-setup.exe</code>. If Windows SmartScreen warns about a new open-source app, click <strong>More info → Run anyway</strong>.",
+        'Run <code data-release-version="windows-filename">AntiDebrowser_{{VERSION}}_x64-setup.exe</code>. If Windows SmartScreen warns about a new open-source app, click <strong>More info → Run anyway</strong>.',
       "start.winBody2":
         "On first start, AntiDebrowser automatically prompts to download the Patched Chromium 155 engine.",
       "start.copy": "Copy",
@@ -150,6 +148,101 @@
 
   const HTML_KEYS = new Set(["start.macBody", "start.winBody1"]);
   let currentLang = document.documentElement.lang === "en" ? "en" : "ru";
+  let releaseInfo = null;
+
+  function readFallbackVersion() {
+    const el = document.querySelector('[data-release-version="prefixed"]');
+    const text = el ? el.textContent.trim() : "";
+    const match = text.match(/v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?)/);
+    return match ? match[1] : "0.1.0";
+  }
+
+  const FALLBACK_VERSION = readFallbackVersion();
+
+  function isSafeDownloadUrl(url) {
+    if (typeof url !== "string" || !url.trim()) return false;
+    const trimmed = url.trim();
+    return trimmed.startsWith("/downloads/") || /^https:\/\//i.test(trimmed);
+  }
+
+  function formatSizeMB(bytes, lang) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+      return null;
+    }
+    const mb = (bytes / (1024 * 1024)).toFixed(1);
+    return lang === "en" ? `${mb} MB` : `${mb} МБ`;
+  }
+
+  function applyReleaseToDOM() {
+    const version = (releaseInfo && releaseInfo.version) || FALLBACK_VERSION;
+    const mac = releaseInfo && releaseInfo.installers && releaseInfo.installers.macos_arm64;
+    const win = releaseInfo && releaseInfo.installers && releaseInfo.installers.windows_x64;
+
+    const macFilename =
+      (mac && typeof mac.filename === "string" && mac.filename.trim()) ||
+      `AntiDebrowser_${version}_aarch64.dmg`;
+    const winFilename =
+      (win && typeof win.filename === "string" && win.filename.trim()) ||
+      `AntiDebrowser_${version}_x64-setup.exe`;
+
+    document.querySelectorAll("[data-release-version]").forEach((el) => {
+      const mode = el.getAttribute("data-release-version") || "raw";
+      if (mode === "prefixed") {
+        el.textContent = `v${version}`;
+      } else if (mode === "windows-filename") {
+        el.textContent = winFilename;
+      } else if (mode === "macos-filename") {
+        el.textContent = macFilename;
+      } else {
+        el.textContent = version;
+      }
+    });
+
+    const btnMac = document.getElementById("btn-macos");
+    if (btnMac && mac && isSafeDownloadUrl(mac.url)) {
+      btnMac.setAttribute("href", mac.url.trim());
+      btnMac.setAttribute("download", macFilename);
+    }
+
+    const btnWin = document.getElementById("btn-windows");
+    if (btnWin && win && isSafeDownloadUrl(win.url)) {
+      btnWin.setAttribute("href", win.url.trim());
+      btnWin.setAttribute("download", winFilename);
+    }
+
+    const dict = I18N[currentLang] || I18N.ru;
+    const specMac = document.getElementById("spec-macos");
+    if (specMac) {
+      const macSize = mac ? formatSizeMB(mac.size, currentLang) : null;
+      specMac.textContent = macSize ? `${dict["hero.specMac"]} · ${macSize}` : dict["hero.specMac"];
+    }
+
+    const specWin = document.getElementById("spec-windows");
+    if (specWin) {
+      const winSize = win ? formatSizeMB(win.size, currentLang) : null;
+      specWin.textContent = winSize ? `${dict["hero.specWin"]} · ${winSize}` : dict["hero.specWin"];
+    }
+  }
+
+  async function loadLatestRelease() {
+    if (window.location.protocol === "file:") return;
+    try {
+      const resp = await fetch("/downloads/latest.json", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data || typeof data !== "object") return;
+      if (typeof data.version !== "string" || !/^[0-9]+\.[0-9]+\.[0-9]+/.test(data.version.trim())) {
+        return;
+      }
+      releaseInfo = {
+        version: data.version.trim(),
+        installers: data.installers && typeof data.installers === "object" ? data.installers : {},
+      };
+      applyReleaseToDOM();
+    } catch (_) {
+      // Offline or local preview: keep default HTML fallback silently.
+    }
+  }
 
   function detectOS() {
     const platform =
@@ -221,11 +314,13 @@
       const key = el.getAttribute("data-i18n");
       if (!key || !(key in dict)) return;
       if (HTML_KEYS.has(key)) {
-        el.innerHTML = dict[key];
+        el.innerHTML = dict[key].replace(/\{\{VERSION\}\}/g, FALLBACK_VERSION);
       } else {
         el.textContent = dict[key];
       }
     });
+
+    applyReleaseToDOM();
 
     document.querySelectorAll("[data-i18n-alt]").forEach((el) => {
       const key = el.getAttribute("data-i18n-alt");
@@ -321,4 +416,5 @@
   initLanguageSwitcher();
   initThemeToggle();
   initCopyButtons();
+  loadLatestRelease();
 })();
