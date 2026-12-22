@@ -1,143 +1,60 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import type {
-  AppSettings,
-  BootstrapPayload,
-  CaptureFingerprintResult,
-  CloneMode,
-  CredentialCreateInput,
-  CredentialSummary,
-  CredentialUpdateInput,
-  ExtensionRecord,
-  FingerprintConfig,
-  FingerprintVerdict,
-  GroupRecord,
-  LaunchOutcome,
-  McpClientId,
-  McpClientInstallStatus,
-  McpStatusPayload,
-  ObservedFingerprint,
-  PingResponse,
-  PlatformOs,
-  Profile,
-  ProfileCreateInput,
-  ProfileListFilter,
-  ProfileRuntimeView,
-  ProfileUpdateInput,
-  ProxyCheckResult,
-  ProxyScheme,
-  ProxySpec,
-  RuntimeDownloadProgress,
-  RuntimeInfo,
-} from "../types";
+import type * as T from "../types";
 import { mockApi } from "./mock";
 
-export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
+export const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === "string") return err;
-  if (err && typeof err === "object" && "message" in err) {
-    return String((err as { message: unknown }).message);
-  }
+  if (err && typeof err === "object" && "message" in err) return String((err as { message: unknown }).message);
   return String(err);
 }
 
-export const api = {
-  async ping(): Promise<PingResponse> {
-    if (!isTauriRuntime()) return mockApi.ping();
-    return invoke<PingResponse>("ping");
-  },
+const call = <R>(cmd: string, args: Record<string, unknown> | undefined, fallback: () => Promise<R>): Promise<R> =>
+  isTauriRuntime() ? invoke<R>(cmd, args) : fallback();
 
-  async getBootstrap(): Promise<BootstrapPayload> {
+export const api = {
+  ping: () => call<T.PingResponse>("ping", undefined, () => mockApi.ping()),
+
+  async getBootstrap(): Promise<T.BootstrapPayload> {
     if (!isTauriRuntime()) return mockApi.getBootstrap();
     const raw = await invoke<Record<string, unknown>>("get_bootstrap");
-    const profiles = (raw.profiles as Profile[] | undefined) ?? [];
-    const groups = (raw.groups as GroupRecord[] | undefined) ?? [];
-    const extensions = (raw.extensions as ExtensionRecord[] | undefined) ?? [];
-    const runtimes =
-      (raw.runtimes as RuntimeInfo[] | undefined) ??
-      (raw.chromium_runtimes as RuntimeInfo[] | undefined) ??
-      [];
-    let runtimeViews =
-      (raw.runtime_views as ProfileRuntimeView[] | undefined) ??
-      (raw.runtimeViews as ProfileRuntimeView[] | undefined) ??
-      (raw.profile_runtimes as ProfileRuntimeView[] | undefined) ??
-      (raw.statuses as ProfileRuntimeView[] | undefined);
-    if (!runtimeViews) {
-      runtimeViews = await invoke<ProfileRuntimeView[]>("get_runtime_views");
-    }
-    const settings =
-      (raw.settings as AppSettings | undefined) ??
-      (await invoke<AppSettings>("get_settings"));
+    const runtime_views =
+      (raw.runtime_views ?? raw.runtimeViews ?? raw.profile_runtimes ?? raw.statuses) as T.ProfileRuntimeView[] | undefined;
     return {
-      profiles,
-      groups,
-      extensions,
-      runtimes,
-      runtime_views: runtimeViews,
-      settings,
+      profiles: (raw.profiles as T.Profile[] | undefined) ?? [],
+      groups: (raw.groups as T.GroupRecord[] | undefined) ?? [],
+      extensions: (raw.extensions as T.ExtensionRecord[] | undefined) ?? [],
+      runtimes: ((raw.runtimes ?? raw.chromium_runtimes) as T.RuntimeInfo[] | undefined) ?? [],
+      runtime_views: runtime_views ?? (await invoke<T.ProfileRuntimeView[]>("get_runtime_views")),
+      settings: (raw.settings as T.AppSettings | undefined) ?? (await invoke<T.AppSettings>("get_settings")),
     };
   },
 
-  async listProfiles(filter?: ProfileListFilter): Promise<Profile[]> {
-    if (!isTauriRuntime()) return mockApi.listProfiles(filter);
-    return invoke<Profile[]>("list_profiles", { filter: filter ?? {} });
-  },
+  listProfiles: (filter?: T.ProfileListFilter) =>
+    call<T.Profile[]>("list_profiles", { filter: filter ?? {} }, () => mockApi.listProfiles(filter)),
+  createProfile: (input: T.ProfileCreateInput) =>
+    call<T.Profile>("create_profile", { input }, () => mockApi.createProfile(input)),
+  updateProfile: (profileId: string, patch: T.ProfileUpdateInput) =>
+    call<T.Profile>("update_profile", { profileId, patch }, () => mockApi.updateProfile(profileId, patch)),
+  trashProfile: (profileId: string) =>
+    call<T.Profile>("trash_profile", { profileId }, () => mockApi.trashProfile(profileId)),
+  restoreProfile: (profileId: string) =>
+    call<T.Profile>("restore_profile", { profileId }, () => mockApi.restoreProfile(profileId)),
+  purgeProfile: (profileId: string) =>
+    call<void>("purge_profile", { profileId }, () => mockApi.purgeProfile(profileId)),
+  cloneProfile: (profileId: string, newName: string, mode: T.CloneMode) =>
+    call<T.Profile>("clone_profile", { profileId, newName, mode }, () => mockApi.cloneProfile(profileId, newName, mode)),
+  setKeepOpen: (profileId: string, keepOpen: boolean) =>
+    call<T.Profile>("set_keep_open", { profileId, keepOpen }, () => mockApi.setKeepOpen(profileId, keepOpen)),
 
-  async createProfile(input: ProfileCreateInput): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.createProfile(input);
-    return invoke<Profile>("create_profile", { input });
-  },
-
-  async updateProfile(
-    profileId: string,
-    patch: ProfileUpdateInput,
-  ): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.updateProfile(profileId, patch);
-    return invoke<Profile>("update_profile", { profileId, patch });
-  },
-
-  async trashProfile(profileId: string): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.trashProfile(profileId);
-    return invoke<Profile>("trash_profile", { profileId });
-  },
-
-  async restoreProfile(profileId: string): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.restoreProfile(profileId);
-    return invoke<Profile>("restore_profile", { profileId });
-  },
-
-  async purgeProfile(profileId: string): Promise<void> {
-    if (!isTauriRuntime()) return mockApi.purgeProfile(profileId);
-    await invoke("purge_profile", { profileId });
-  },
-
-  async cloneProfile(
-    profileId: string,
-    newName: string,
-    mode: CloneMode,
-  ): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.cloneProfile(profileId, newName, mode);
-    return invoke<Profile>("clone_profile", { profileId, newName, mode });
-  },
-
-  async setKeepOpen(profileId: string, keepOpen: boolean): Promise<Profile> {
-    if (!isTauriRuntime()) return mockApi.setKeepOpen(profileId, keepOpen);
-    return invoke<Profile>("set_keep_open", { profileId, keepOpen });
-  },
-
-  async startProfile(
-    profileId: string,
-    syncGeoip = false,
-  ): Promise<LaunchOutcome> {
+  async startProfile(profileId: string, syncGeoip = false): Promise<T.LaunchOutcome> {
     if (!isTauriRuntime()) return mockApi.startProfile(profileId);
-    const res = await invoke<
-      ProfileRuntimeView | Partial<LaunchOutcome>
-    >("start_profile", { profileId, syncGeoip });
+    const res = await invoke<T.ProfileRuntimeView | Partial<T.LaunchOutcome>>("start_profile", { profileId, syncGeoip });
     if (res && typeof res === "object" && "runtime" in res && res.runtime) {
       return {
         runtime: res.runtime,
@@ -147,119 +64,55 @@ export const api = {
         warning: typeof res.warning === "string" && res.warning.trim() ? res.warning : null,
       };
     }
-    const runtime = res as ProfileRuntimeView;
-    return {
-      runtime,
-      already_open: false,
-      owned_by_connection: false,
-      keep_open: Boolean(runtime.keep_open),
-      warning: null,
-    };
+    const runtime = res as T.ProfileRuntimeView;
+    return { runtime, already_open: false, owned_by_connection: false, keep_open: Boolean(runtime.keep_open), warning: null };
   },
 
-  async stopProfile(profileId: string): Promise<ProfileRuntimeView | null> {
+  async stopProfile(profileId: string): Promise<T.ProfileRuntimeView | null> {
     if (!isTauriRuntime()) return mockApi.stopProfile(profileId);
     const res = await invoke<unknown>("stop_profile", { profileId });
-    if (res && typeof res === "object" && "profile_id" in res && "state" in res) {
-      return res as ProfileRuntimeView;
-    }
-    return null;
+    return res && typeof res === "object" && "profile_id" in res && "state" in res ? (res as T.ProfileRuntimeView) : null;
   },
 
-  async focusProfile(profileId: string): Promise<void> {
-    if (!isTauriRuntime()) return mockApi.focusProfile(profileId);
-    await invoke("focus_profile", { profileId });
-  },
+  focusProfile: (profileId: string) => call<void>("focus_profile", { profileId }, () => mockApi.focusProfile(profileId)),
+  getRuntimeViews: () => call<T.ProfileRuntimeView[]>("get_runtime_views", undefined, () => mockApi.getRuntimeViews()),
 
-  async getRuntimeViews(): Promise<ProfileRuntimeView[]> {
-    if (!isTauriRuntime()) return mockApi.getRuntimeViews();
-    return invoke<ProfileRuntimeView[]>("get_runtime_views");
-  },
+  generateFingerprintPreview: (platformOs: T.PlatformOs, timezone?: string | null, locale?: string | null) =>
+    call<T.FingerprintConfig>(
+      "generate_fingerprint_preview",
+      { platformOs, timezone: timezone ?? null, locale: locale ?? null },
+      () => mockApi.generateFingerprintPreview(platformOs, timezone, locale),
+    ),
 
-  async generateFingerprintPreview(
-    platformOs: PlatformOs,
-    timezone?: string | null,
-    locale?: string | null,
-  ): Promise<FingerprintConfig> {
-    if (!isTauriRuntime()) {
-      return mockApi.generateFingerprintPreview(platformOs, timezone, locale);
-    }
-    return invoke<FingerprintConfig>("generate_fingerprint_preview", {
-      platformOs,
-      timezone: timezone ?? null,
-      locale: locale ?? null,
-    });
-  },
-
-  async captureProfileFingerprint(
-    profileId: string,
-  ): Promise<CaptureFingerprintResult> {
+  async captureProfileFingerprint(profileId: string): Promise<T.CaptureFingerprintResult> {
     if (!isTauriRuntime()) return mockApi.captureProfileFingerprint(profileId);
-    const res = await invoke<unknown>("capture_profile_fingerprint", {
-      profileId,
-    });
+    const res = await invoke<unknown>("capture_profile_fingerprint", { profileId });
     if (Array.isArray(res) && res.length >= 2) {
-      return {
-        profile: null,
-        observed: res[0] as ObservedFingerprint,
-        verdict: res[1] as FingerprintVerdict,
-      };
+      return { profile: null, observed: res[0] as T.ObservedFingerprint, verdict: res[1] as T.FingerprintVerdict };
     }
     if (res && typeof res === "object") {
       const obj = res as Record<string, unknown>;
       if ("id" in obj && "fingerprint" in obj) {
-        const prof = obj as unknown as Profile;
-        return {
-          profile: prof,
-          observed: prof.fp_observed,
-          verdict: prof.fp_verdict,
-        };
+        const prof = obj as unknown as T.Profile;
+        return { profile: prof, observed: prof.fp_observed, verdict: prof.fp_verdict };
       }
       return {
-        profile: (obj.profile as Profile | undefined) ?? null,
-        observed:
-          (obj.observed as ObservedFingerprint | undefined) ??
-          (obj.fp_observed as ObservedFingerprint | undefined) ??
-          null,
-        verdict:
-          (obj.verdict as FingerprintVerdict | undefined) ??
-          (obj.fp_verdict as FingerprintVerdict | undefined) ??
-          null,
+        profile: (obj.profile as T.Profile | undefined) ?? null,
+        observed: ((obj.observed ?? obj.fp_observed) as T.ObservedFingerprint | undefined) ?? null,
+        verdict: ((obj.verdict ?? obj.fp_verdict) as T.FingerprintVerdict | undefined) ?? null,
       };
     }
     return { profile: null, observed: null, verdict: null };
   },
 
-  async parseProxyInput(
-    raw: string,
-    defaultScheme: ProxyScheme = "socks5",
-  ): Promise<ProxySpec> {
-    if (!isTauriRuntime()) return mockApi.parseProxyInput(raw, defaultScheme);
-    return invoke<ProxySpec>("parse_proxy_input", { raw, defaultScheme });
-  },
+  parseProxyInput: (raw: string, defaultScheme: T.ProxyScheme = "socks5") =>
+    call<T.ProxySpec>("parse_proxy_input", { raw, defaultScheme }, () => mockApi.parseProxyInput(raw, defaultScheme)),
+  checkProxySpec: (proxy: T.ProxySpec, profileId?: string | null) =>
+    call<T.ProxyCheckCommandResponse>("check_proxy_spec", { proxy, profileId: profileId ?? null }, () => mockApi.checkProxySpec(proxy, profileId)),
 
-  async checkProxySpec(
-    proxy: ProxySpec,
-    profileId?: string | null,
-  ): Promise<ProxyCheckResult> {
-    if (!isTauriRuntime()) return mockApi.checkProxySpec(proxy, profileId);
-    return invoke<ProxyCheckResult>("check_proxy_spec", {
-      proxy,
-      profileId: profileId ?? null,
-    });
-  },
-
-  async checkLocaleTimezoneMismatch(
-    locale: string,
-    timezone: string,
-  ): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return mockApi.checkLocaleTimezoneMismatch(locale, timezone);
-    }
-    const res = await invoke<unknown>("check_locale_timezone_mismatch", {
-      locale,
-      timezone,
-    });
+  async checkLocaleTimezoneMismatch(locale: string, timezone: string): Promise<string | null> {
+    if (!isTauriRuntime()) return mockApi.checkLocaleTimezoneMismatch(locale, timezone);
+    const res = await invoke<unknown>("check_locale_timezone_mismatch", { locale, timezone });
     if (typeof res === "string") return res;
     if (res && typeof res === "object") {
       const obj = res as Record<string, unknown>;
@@ -269,204 +122,68 @@ export const api = {
     return null;
   },
 
-  async listGroups(): Promise<GroupRecord[]> {
-    if (!isTauriRuntime()) return mockApi.listGroups();
-    return invoke<GroupRecord[]>("list_groups");
-  },
+  listGroups: () => call<T.GroupRecord[]>("list_groups", undefined, () => mockApi.listGroups()),
+  createGroup: (name: string, parentName?: string | null, label?: string | null) =>
+    call<T.GroupRecord>("create_group", { name, parentName: parentName ?? null, label: label ?? null }, () => mockApi.createGroup(name, parentName, label)),
+  renameGroup: (oldName: string, newName: string, label?: string | null) =>
+    call<void>("rename_group", { oldName, newName, label: label ?? null }, () => mockApi.renameGroup(oldName, newName, label)),
+  deleteGroup: (name: string) => call<void>("delete_group", { name }, () => mockApi.deleteGroup(name)),
 
-  async createGroup(
-    name: string,
-    parentName?: string | null,
-    label?: string | null,
-  ): Promise<GroupRecord> {
-    if (!isTauriRuntime()) return mockApi.createGroup(name, parentName, label);
-    return invoke<GroupRecord>("create_group", {
-      name,
-      parentName: parentName ?? null,
-      label: label ?? null,
-    });
-  },
+  listExtensions: () => call<T.ExtensionRecord[]>("list_extensions", undefined, () => mockApi.listExtensions()),
+  installExtension: (path: string) => call<T.ExtensionRecord>("install_extension", { path }, () => mockApi.installExtension(path)),
+  installExtensionFromWebstore: (input: string) =>
+    call<T.ExtensionRecord>("install_extension_from_webstore", { input }, () => mockApi.installExtensionFromWebstore(input)),
+  deleteExtension: (id: string) => call<void>("delete_extension", { id }, () => mockApi.deleteExtension(id)),
 
-  async renameGroup(
-    oldName: string,
-    newName: string,
-    label?: string | null,
-  ): Promise<void> {
-    if (!isTauriRuntime()) return mockApi.renameGroup(oldName, newName, label);
-    await invoke("rename_group", {
-      oldName,
-      newName,
-      label: label ?? null,
-    });
-  },
+  listRuntimes: () => call<T.RuntimeInfo[]>("list_runtimes", undefined, () => mockApi.listRuntimes()),
+  downloadCftRuntime: () => call<T.RuntimeInfo>("download_cft_runtime", undefined, () => mockApi.downloadCftRuntime()),
+  downloadPatchedChromiumRuntime: () =>
+    call<T.RuntimeInfo>("download_patched_chromium_runtime", undefined, () => mockApi.downloadPatchedChromiumRuntime()),
+  setCustomChromiumPath: (path: string | null) =>
+    call<T.RuntimeInfo | null>("set_custom_chromium_path", { path }, () => mockApi.setCustomChromiumPath(path)),
 
-  async deleteGroup(name: string): Promise<void> {
-    if (!isTauriRuntime()) return mockApi.deleteGroup(name);
-    await invoke("delete_group", { name });
-  },
+  getSettings: () => call<T.AppSettings>("get_settings", undefined, () => mockApi.getSettings()),
+  saveSettings: (settings: T.AppSettings) => call<T.AppSettings>("save_settings", { settings }, () => mockApi.saveSettings(settings)),
+  patchSettings: (patch: Partial<T.AppSettings>) => call<T.AppSettings>("patch_settings", { patch }, () => mockApi.patchSettings(patch)),
+  getMcpStatus: () => call<T.McpStatusPayload>("get_mcp_status", undefined, () => mockApi.getMcpStatus()),
 
-  async listExtensions(): Promise<ExtensionRecord[]> {
-    if (!isTauriRuntime()) return mockApi.listExtensions();
-    return invoke<ExtensionRecord[]>("list_extensions");
-  },
+  listProfileCredentials: (profileId: string) =>
+    call<T.CredentialSummary[]>("list_profile_credentials", { profileId }, () => mockApi.listProfileCredentials(profileId)),
+  createProfileCredential: (profileId: string, input: T.CredentialCreateInput) =>
+    call<T.CredentialSummary>("create_profile_credential", { profileId, input }, () => mockApi.createProfileCredential(profileId, input)),
+  updateProfileCredential: (credentialId: string, input: T.CredentialUpdateInput) =>
+    call<T.CredentialSummary>("update_profile_credential", { credentialId, input }, () => mockApi.updateProfileCredential(credentialId, input)),
+  deleteProfileCredential: (credentialId: string) =>
+    call<boolean>("delete_profile_credential", { credentialId }, () => mockApi.deleteProfileCredential(credentialId)),
 
-  async installExtension(path: string): Promise<ExtensionRecord> {
-    if (!isTauriRuntime()) return mockApi.installExtension(path);
-    return invoke<ExtensionRecord>("install_extension", { path });
-  },
+  getMcpClientsStatus: () => call<T.McpClientInstallStatus[]>("get_mcp_clients_status", undefined, () => mockApi.getMcpClientsStatus()),
+  installMcpForClient: (clientId: T.McpClientId) =>
+    call<T.McpClientInstallStatus>("install_mcp_for_client", { clientId }, () => mockApi.installMcpForClient(clientId)),
+  uninstallMcpForClient: (clientId: T.McpClientId) =>
+    call<T.McpClientInstallStatus>("uninstall_mcp_for_client", { clientId }, () => mockApi.uninstallMcpForClient(clientId)),
 
-  async installExtensionFromWebstore(input: string): Promise<ExtensionRecord> {
-    if (!isTauriRuntime()) return mockApi.installExtensionFromWebstore(input);
-    return invoke<ExtensionRecord>("install_extension_from_webstore", { input });
-  },
-
-  async deleteExtension(id: string): Promise<void> {
-    if (!isTauriRuntime()) return mockApi.deleteExtension(id);
-    await invoke("delete_extension", { id });
-  },
-
-  async listRuntimes(): Promise<RuntimeInfo[]> {
-    if (!isTauriRuntime()) return mockApi.listRuntimes();
-    return invoke<RuntimeInfo[]>("list_runtimes");
-  },
-
-  async downloadCftRuntime(): Promise<RuntimeInfo> {
-    if (!isTauriRuntime()) return mockApi.downloadCftRuntime();
-    return invoke<RuntimeInfo>("download_cft_runtime");
-  },
-
-  async downloadPatchedChromiumRuntime(): Promise<RuntimeInfo> {
-    if (!isTauriRuntime()) return mockApi.downloadPatchedChromiumRuntime();
-    return invoke<RuntimeInfo>("download_patched_chromium_runtime");
-  },
-
-  async getSettings(): Promise<AppSettings> {
-    if (!isTauriRuntime()) return mockApi.getSettings();
-    return invoke<AppSettings>("get_settings");
-  },
-
-  async saveSettings(settings: AppSettings): Promise<AppSettings> {
-    if (!isTauriRuntime()) return mockApi.saveSettings(settings);
-    return invoke<AppSettings>("save_settings", { settings });
-  },
-
-  async getMcpStatus(): Promise<McpStatusPayload> {
-    if (!isTauriRuntime()) return mockApi.getMcpStatus();
-    return invoke<McpStatusPayload>("get_mcp_status");
-  },
-
-  async listProfileCredentials(profileId: string): Promise<CredentialSummary[]> {
-    if (!isTauriRuntime()) return mockApi.listProfileCredentials(profileId);
-    return invoke<CredentialSummary[]>("list_profile_credentials", { profileId });
-  },
-
-  async createProfileCredential(
-    profileId: string,
-    input: CredentialCreateInput,
-  ): Promise<CredentialSummary> {
-    if (!isTauriRuntime()) return mockApi.createProfileCredential(profileId, input);
-    return invoke<CredentialSummary>("create_profile_credential", {
-      profileId,
-      input,
-    });
-  },
-
-  async updateProfileCredential(
-    credentialId: string,
-    input: CredentialUpdateInput,
-  ): Promise<CredentialSummary> {
-    if (!isTauriRuntime()) {
-      return mockApi.updateProfileCredential(credentialId, input);
-    }
-    return invoke<CredentialSummary>("update_profile_credential", {
-      credentialId,
-      input,
-    });
-  },
-
-  async deleteProfileCredential(credentialId: string): Promise<boolean> {
-    if (!isTauriRuntime()) return mockApi.deleteProfileCredential(credentialId);
-    return invoke<boolean>("delete_profile_credential", { credentialId });
-  },
-
-  async getMcpClientsStatus(): Promise<McpClientInstallStatus[]> {
-    if (!isTauriRuntime()) return mockApi.getMcpClientsStatus();
-    return invoke<McpClientInstallStatus[]>("get_mcp_clients_status");
-  },
-
-  async installMcpForClient(
-    clientId: McpClientId,
-  ): Promise<McpClientInstallStatus> {
-    if (!isTauriRuntime()) return mockApi.installMcpForClient(clientId);
-    return invoke<McpClientInstallStatus>("install_mcp_for_client", {
-      clientId,
-    });
-  },
-
-  async uninstallMcpForClient(
-    clientId: McpClientId,
-  ): Promise<McpClientInstallStatus> {
-    if (!isTauriRuntime()) return mockApi.uninstallMcpForClient(clientId);
-    return invoke<McpClientInstallStatus>("uninstall_mcp_for_client", {
-      clientId,
-    });
-  },
-
-  async pickFile(options: {
-    title: string;
-    directory?: boolean;
-    extensions?: string[];
-  }): Promise<string | null> {
+  async pickFile(options: { title: string; directory?: boolean; extensions?: string[] }): Promise<string | null> {
     if (!isTauriRuntime()) {
       const sample = options.directory
         ? "/Users/yury/Extensions/MyCustomExtension"
         : options.extensions?.includes("zip")
           ? "/Users/yury/Downloads/DarkReader-MV3.zip"
           : "/Applications/Chromium.app/Contents/MacOS/Chromium";
-      const entered = window.prompt(options.title, sample);
-      return entered && entered.trim() ? entered.trim() : null;
+      return window.prompt(options.title, sample)?.trim() || null;
     }
-
     const picked = await openDialog({
       title: options.title,
       directory: Boolean(options.directory),
       multiple: false,
-      filters:
-        !options.directory && options.extensions && options.extensions.length > 0
-          ? [{ name: "Файлы", extensions: options.extensions }]
-          : undefined,
+      filters: !options.directory && options.extensions?.length ? [{ name: "Файлы", extensions: options.extensions }] : undefined,
     });
-    if (typeof picked === "string") return picked;
-    return null;
+    return typeof picked === "string" ? picked : null;
   },
 
-  async onProfileStatus(
-    handler: (view: ProfileRuntimeView) => void,
-  ): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) {
-      return mockApi.subscribeProfileStatus(handler);
-    }
-    return listen<ProfileRuntimeView>("profile:status", (event) => {
-      handler(event.payload);
-    });
-  },
-
-  /** Fired when profile data may have changed outside this window (MCP agents, dropped status events). */
-  async onProfilesChanged(handler: () => void): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) return () => {};
-    return listen("profiles:changed", () => {
-      handler();
-    });
-  },
-
-  async onRuntimeDownloadProgress(
-    handler: (progress: RuntimeDownloadProgress) => void,
-  ): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) {
-      return mockApi.subscribeDownloadProgress(handler);
-    }
-    return listen<RuntimeDownloadProgress>("runtime:download-progress", (event) => {
-      handler(event.payload);
-    });
-  },
+  onProfileStatus: (handler: (view: T.ProfileRuntimeView) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<T.ProfileRuntimeView>("profile:status", (e) => handler(e.payload)) : Promise.resolve(mockApi.subscribeProfileStatus(handler)),
+  onProfilesChanged: (handler: () => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen("profiles:changed", () => handler()) : Promise.resolve(() => {}),
+  onRuntimeDownloadProgress: (handler: (progress: T.RuntimeDownloadProgress) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<T.RuntimeDownloadProgress>("runtime:download-progress", (e) => handler(e.payload)) : Promise.resolve(mockApi.subscribeDownloadProgress(handler)),
 };

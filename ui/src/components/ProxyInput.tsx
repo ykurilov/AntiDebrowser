@@ -1,66 +1,71 @@
 import { useEffect, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
-import type { ProxySpec } from "../types";
+import type { ProxyScheme, ProxySpec } from "../types";
 import { maskProxyForDisplay, serializeProxyForInput } from "../utils/proxy";
 
 interface ProxyInputProps {
   value: string;
   onChange: (next: string) => void;
-  /** Proxy currently stored in the profile; its password stays hidden until revealed. */
   savedProxy: ProxySpec | null;
+  defaultScheme?: ProxyScheme;
+  resetKey?: string;
   disabled?: boolean;
   placeholder: string;
   className: string;
 }
 
-/**
- * Proxy address field. While the text equals the saved proxy and that proxy has a password,
- * the password is shown as dots and the field is read-only until the user reveals it.
- */
+const SCHEME_RE = /^(https?|socks5):\/\//i;
+const stripScheme = (raw: string) => raw.trim().replace(SCHEME_RE, "");
+const schemeFromRaw = (raw: string, fallback: ProxyScheme): ProxyScheme => {
+  const m = raw.trim().match(SCHEME_RE);
+  return m ? (m[1]!.toLowerCase() as ProxyScheme) : fallback;
+};
+
 export function ProxyInput({
   value,
   onChange,
   savedProxy,
+  defaultScheme,
+  resetKey = "",
   disabled = false,
   placeholder,
   className,
 }: ProxyInputProps) {
   const [revealed, setRevealed] = useState(false);
   const savedRaw = serializeProxyForInput(savedProxy);
-  const hasSavedPassword = Boolean(savedProxy?.password);
-  const untouched = hasSavedPassword && value === savedRaw;
-  const masked = untouched && !revealed;
+  const savedBody = savedProxy?.password ? stripScheme(savedRaw) : null;
+  const hasSavedPassword = Boolean(savedBody && value.trim() && stripScheme(value) === savedBody);
+  const masked = hasSavedPassword && !revealed;
 
-  useEffect(() => {
-    setRevealed(false);
-  }, [savedRaw]);
+  useEffect(() => setRevealed(false), [savedRaw, resetKey]);
+  useEffect(() => { if (!value.trim()) setRevealed(false); }, [value]);
 
+  const displayValue =
+    masked && savedProxy
+      ? maskProxyForDisplay({ ...savedProxy, scheme: schemeFromRaw(value, defaultScheme ?? savedProxy.scheme) })
+      : value;
+
+  const toggleLabel = masked ? "Показать пароль и изменить прокси" : "Скрыть пароль";
   return (
     <div className="flex items-center gap-1.5 flex-1 min-w-0">
       <input
         type="text"
         disabled={disabled}
         readOnly={masked}
-        value={masked && savedProxy ? maskProxyForDisplay(savedProxy) : value}
+        value={displayValue}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         className={`${className} flex-1 min-w-0`}
       />
-      {untouched && !disabled && (
+      {hasSavedPassword && !disabled && (
         <button
           type="button"
           onClick={() => setRevealed((v) => !v)}
-          title={masked ? "Показать пароль и изменить прокси" : "Скрыть пароль"}
-          aria-label={
-            masked ? "Показать пароль и изменить прокси" : "Скрыть пароль"
-          }
+          title={toggleLabel}
+          aria-label={toggleLabel}
           className="lg-btn-icon shrink-0"
         >
-          {masked ? (
-            <Eye className="w-3.5 h-3.5" />
-          ) : (
-            <EyeOff className="w-3.5 h-3.5" />
-          )}
+          {masked ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
         </button>
       )}
     </div>

@@ -14,232 +14,138 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
 
-// ============================================================================
-// Fake local API (`agent-runtime.json` + loopback HTTP)
-// ============================================================================
-
-/// What the fake local API does with a request.
 pub enum FakeReply {
     Json(u16, Value),
-    /// Never answers.
+    DelayJson(u64, u16, Value),
     Hang,
-    /// Drops the connection without any response bytes.
     Drop,
 }
 
 type Handler = dyn Fn(&str, &Value) -> FakeReply + Send + Sync;
 
-/// Fake AntiDebrowser local API. The handler receives `"<METHOD> <path>"` and the JSON body.
-/// `GET /v1/health` and `GET /v1/pacing` are answered automatically and never recorded.
 pub struct FakeLocalApi {
     pub data_dir: PathBuf,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
-    #[allow(dead_code)]
-    pacing: Arc<Mutex<PacingConfig>>,
 }
 
 impl FakeLocalApi {
-    pub async fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
-    {
-        Self::start_with_options(
-            None,
-            PacingConfig {
-                default_mode: PacingMode::Fast,
-                domain_rules: Vec::new(),
-            },
-            handler,
-        )
-        .await
+    pub async fn start<F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static>(handler: F) -> Self {
+        Self::start_with_options(None, PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] }, handler).await
     }
 
-    pub async fn start_with_default<F>(
-        default_agent_profile_id: Option<String>,
+    pub async fn start_with_default<F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static>(
+        default_id: Option<String>,
         handler: F,
-    ) -> Self
-    where
-        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
-    {
-        Self::start_with_options(
-            default_agent_profile_id,
-            PacingConfig {
-                default_mode: PacingMode::Fast,
-                domain_rules: Vec::new(),
-            },
-            handler,
-        )
-        .await
+    ) -> Self {
+        Self::start_with_options(default_id, PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] }, handler).await
     }
 
-    pub async fn start_with_pacing<F>(pacing_config: PacingConfig, handler: F) -> Self
-    where
-        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
-    {
+    pub async fn start_with_pacing<F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static>(
+        pacing_config: PacingConfig,
+        handler: F,
+    ) -> Self {
         Self::start_with_options(None, pacing_config, handler).await
     }
 
-    async fn start_with_options<F>(
-        default_agent_profile_id: Option<String>,
+    async fn start_with_options<F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static>(
+        default_id: Option<String>,
         pacing_config: PacingConfig,
         handler: F,
-    ) -> Self
-    where
-        F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
-    {
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind fake api");
-        let port = listener.local_addr().expect("addr").port();
-        let data_dir = std::env::temp_dir().join(format!(
-            "antidebrowser-mcp-fake-api-{}",
-            uuid::Uuid::new_v4()
-        ));
-        write_runtime_descriptor(
-            &data_dir,
-            &RuntimeDescriptor {
-                protocol: 1,
-                app_version: "test".to_owned(),
-                generation: "g".repeat(64),
-                nonce: "n".repeat(64),
-                port,
-                pid: std::process::id(),
-                started_at: 0,
-                readiness: "ready".to_owned(),
-            },
-        )
-        .expect("write descriptor");
+        let port = listener.local_addr().unwrap().port();
+        let data_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-fake-api-{}", uuid::Uuid::new_v4()));
+        write_runtime_descriptor(&data_dir, &RuntimeDescriptor {
+            protocol: 1, app_version: "test".into(), generation: "g".repeat(64),
+            nonce: "n".repeat(64), port, pid: std::process::id(), started_at: 0, readiness: "ready".into(),
+        }).expect("write descriptor");
 
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let pacing = Arc::new(Mutex::new(pacing_config));
-        let handler: Arc<Handler> = Arc::new(handler);
+        let (requests, pacing, handler, default_id) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(pacing_config),
+            Arc::new(handler) as Arc<Handler>,
+            Arc::new(default_id),
+        );
         let recorded = requests.clone();
-        let pacing_bg = pacing.clone();
-        let default_id = Arc::new(default_agent_profile_id);
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
-                let handler = handler.clone();
-                let recorded = recorded.clone();
-                let default_id = default_id.clone();
-                let pacing_bg = pacing_bg.clone();
-                tokio::spawn(serve_http(sock, handler, recorded, default_id, pacing_bg));
+                tokio::spawn(serve_http(sock, handler.clone(), recorded.clone(), default_id.clone(), pacing.clone()));
             }
         });
-
-        Self {
-            data_dir,
-            requests,
-            pacing,
-        }
+        Self { data_dir, requests }
     }
 
-    #[allow(dead_code)]
-    pub fn set_pacing(&self, config: PacingConfig) {
-        *self.pacing.lock().unwrap() = config;
-    }
-
-    /// Recorded non-health requests as `("<METHOD> <path>", body)`.
-    pub fn requests(&self) -> Vec<(String, Value)> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    pub fn count(&self, route: &str) -> usize {
-        self.requests().iter().filter(|(r, _)| r == route).count()
-    }
+    pub fn requests(&self) -> Vec<(String, Value)> { self.requests.lock().unwrap().clone() }
+    pub fn count(&self, route: &str) -> usize { self.requests().iter().filter(|(r, _)| r == route).count() }
 }
 
 impl Drop for FakeLocalApi {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.data_dir);
-    }
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.data_dir); }
 }
 
 async fn serve_http(
     mut sock: TcpStream,
     handler: Arc<Handler>,
     recorded: Arc<Mutex<Vec<(String, Value)>>>,
-    default_agent_profile_id: Arc<Option<String>>,
-    pacing: Arc<Mutex<PacingConfig>>,
+    default_id: Arc<Option<String>>,
+    pacing: Arc<PacingConfig>,
 ) {
-    let Some((route, body)) = read_http_request(&mut sock).await else {
-        return;
-    };
+    let Some((route, body)) = read_http_request(&mut sock).await else { return };
     if route == "GET /v1/health" {
-        let pacing_val = serde_json::to_value(pacing.lock().unwrap().clone()).unwrap_or(json!({}));
-        let health = json!({
-            "ok": true,
-            "app_version": "test",
-            "pid": 1,
-            "generation": "g",
-            "active_profiles": 0,
-            "default_agent_profile_id": default_agent_profile_id.as_ref(),
-            "pacing": pacing_val,
-        });
-        write_http_json(&mut sock, 200, &health).await;
+        let p = serde_json::to_value(pacing.as_ref()).unwrap_or(json!({}));
+        write_http_json(&mut sock, 200, &json!({
+            "ok": true, "app_version": "test", "pid": 1, "generation": "g",
+            "active_profiles": 0, "default_agent_profile_id": default_id.as_ref(), "pacing": p,
+        })).await;
         return;
     }
     if route == "GET /v1/pacing" {
-        let pacing_val = serde_json::to_value(pacing.lock().unwrap().clone()).unwrap_or(json!({}));
-        write_http_json(&mut sock, 200, &pacing_val).await;
+        write_http_json(&mut sock, 200, &serde_json::to_value(pacing.as_ref()).unwrap_or(json!({}))).await;
         return;
     }
     recorded.lock().unwrap().push((route.clone(), body.clone()));
     match handler(&route, &body) {
         FakeReply::Json(status, value) => write_http_json(&mut sock, status, &value).await,
+        FakeReply::DelayJson(ms, status, value) => {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            write_http_json(&mut sock, status, &value).await;
+        }
         FakeReply::Hang => tokio::time::sleep(Duration::from_secs(60)).await,
         FakeReply::Drop => drop(sock),
     }
 }
 
 async fn read_http_request(sock: &mut TcpStream) -> Option<(String, Value)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
     let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos; }
         let n = sock.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
+        if n == 0 { return None; }
         buf.extend_from_slice(&tmp[..n]);
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let content_len = head
-        .lines()
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.eq_ignore_ascii_case("content-length") {
-                v.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = head.lines()
+        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
         .unwrap_or(0);
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
         let n = sock.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
+        if n == 0 { return None; }
         body.extend_from_slice(&tmp[..n]);
     }
     let mut parts = head.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_owned();
-    let json_body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    Some((format!("{method} {path}"), json_body))
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    Some((format!("{method} {path}"), serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
 async fn write_http_json(sock: &mut TcpStream, status: u16, body: &Value) {
     let text = body.to_string();
-    let resp = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-        text.len()
-    );
+    let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
     let _ = sock.write_all(resp.as_bytes()).await;
     let _ = sock.flush().await;
 }
 
-/// JSON of a stopped profile as returned by `POST /v1/profiles`.
 pub fn fake_profile_json(id: &str) -> Value {
     json!({ "profile": {
         "id": id, "serial": 1, "custom_no": null, "name": "Fake", "group_name": "",
@@ -253,41 +159,43 @@ pub fn fake_profile_json(id: &str) -> Value {
 }
 
 pub fn open_response(profile_id: &str, ws_url: &str, owned: bool, already_open: bool, started_at: i64) -> Value {
-    json!({
-        "profile_id": profile_id, "name": "Fake", "debug_port": null, "ws_url": ws_url,
-        "already_open": already_open, "owned_by_connection": owned, "keep_open": false,
-        "headless": true, "started_at": started_at
-    })
+    json!({ "profile_id": profile_id, "name": "Fake", "debug_port": null, "ws_url": ws_url,
+            "already_open": already_open, "owned_by_connection": owned, "keep_open": false, "headless": true, "started_at": started_at })
 }
 
 pub fn status_response(profile_id: &str, ws_url: Option<&str>) -> Value {
-    json!({
-        "profile_id": profile_id, "name": "Fake",
-        "state": if ws_url.is_some() { "running" } else { "stopped" },
-        "debug_port": null, "ws_url": ws_url, "keep_open": false, "pid": null, "headless": true
-    })
+    json!({ "profile_id": profile_id, "name": "Fake", "state": if ws_url.is_some() { "running" } else { "stopped" },
+            "debug_port": null, "ws_url": ws_url, "keep_open": false, "pid": null, "headless": true })
 }
 
 pub fn close_response(profile_id: &str, closed: bool, instance_changed: bool) -> Value {
-    json!({
-        "profile_id": profile_id, "closed": closed, "kept_open": false,
-        "keep_open": false, "instance_changed": instance_changed
-    })
+    json!({ "profile_id": profile_id, "closed": closed, "kept_open": false, "keep_open": false, "instance_changed": instance_changed })
 }
 
-// ============================================================================
-// Fake Chromium CDP endpoint (browser-level WebSocket, one page target)
-// ============================================================================
+// --- Fake Chromium CDP endpoint ---
 
-/// Behaviour switches for [`FakeCdp`].
 #[derive(Clone, Copy, Default)]
 pub struct FakeCdpOptions {
-    /// Emits a leftover `Page.loadEventFired` for the page session before answering `Page.enable`.
     pub stale_load_event_on_page_enable: bool,
-    /// Delay before the page "finishes loading" after `Page.navigate`.
     pub navigation_delay_ms: u64,
-    /// Never answers `Runtime.evaluate` calls of `browser_wait_for` checks.
     pub hang_wait_checks: bool,
+    pub stay_complete_during_nav: bool,
+    pub shadow_only_file_input: bool,
+    pub dialog_on_navigate: bool,
+    pub never_fire_load_event: bool,
+    pub dom_content_only: bool,
+    pub iframe_stopped_loading_first: bool,
+    pub wait_returns_false: bool,
+    pub spa_history_back: bool,
+    pub one_shot_console_replay: bool,
+    pub radio_fill_returns_unchecked: bool,
+    pub stale_old_loader_events_during_nav: bool,
+    pub dcl_then_complete_without_load_event: bool,
+    pub fail_console_discard: bool,
+    pub console_replay_count: usize,
+    pub invalid_selector_syntax_error: bool,
+    pub select_multiple_missing_option: bool,
+    pub text_fill_mismatch: bool,
 }
 
 struct FakePageState {
@@ -295,11 +203,18 @@ struct FakePageState {
     title: String,
     targets: Vec<(String, String, String)>,
     next_target_num: usize,
+    next_loader_num: usize,
     closed_targets: Vec<String>,
+    dead_targets: std::collections::HashMap<String, String>,
+    fail_close_targets: std::collections::HashSet<String>,
+    dialog_open: bool,
+    history: Vec<(i64, String)>,
+    history_index: usize,
+    console_discarded: bool,
+    console_replayed_once: bool,
+    console_replay_count: usize,
 }
 
-/// Minimal fake CDP endpoint with an initial page target `T1` attached as session `S1`,
-/// plus dynamic `Target.createTarget` / `Target.closeTarget` and event injection for unit tests.
 pub struct FakeCdp {
     pub ws_url: String,
     methods: Arc<Mutex<Vec<String>>>,
@@ -313,86 +228,79 @@ pub struct FakeCdp {
 impl FakeCdp {
     pub async fn start(options: FakeCdpOptions) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind fake cdp");
-        let port = listener.local_addr().expect("addr").port();
+        let port = listener.local_addr().unwrap().port();
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/fake-{}", uuid::Uuid::new_v4());
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        let connections = Arc::new(AtomicUsize::new(0));
-        let drop_all = Arc::new(Notify::new());
+        let (methods, commands, connections, drop_all) = (
+            Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()),
+        );
         let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(2048);
         let page = Arc::new(Mutex::new(FakePageState {
-            loaded: true,
-            title: "Old".to_owned(),
-            targets: vec![(
-                "T1".to_owned(),
-                "Fake".to_owned(),
-                "https://fake.test/".to_owned(),
-            )],
-            next_target_num: 2,
-            closed_targets: Vec::new(),
+            loaded: true, title: "Old".into(),
+            targets: vec![("T1".into(), "Fake".into(), "https://fake.test/".into())],
+            next_target_num: 2, next_loader_num: 1, closed_targets: Vec::new(),
+            dead_targets: std::collections::HashMap::new(),
+            fail_close_targets: std::collections::HashSet::new(),
+            dialog_open: false,
+            history: vec![(1, "https://fake.test/".into())],
+            history_index: 0,
+            console_discarded: false,
+            console_replayed_once: false,
+            console_replay_count: options.console_replay_count,
         }));
 
-        let (m, cmds, c, d, p, ev_tx) = (
-            methods.clone(),
-            commands.clone(),
-            connections.clone(),
-            drop_all.clone(),
-            page.clone(),
-            event_tx.clone(),
-        );
+        let (m, cmds, c, d, p, ev_tx) = (methods.clone(), commands.clone(), connections.clone(), drop_all.clone(), page.clone(), event_tx.clone());
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
-                let Ok(ws) = tokio_tungstenite::accept_async(sock).await else {
-                    continue;
-                };
+                let Ok(ws) = tokio_tungstenite::accept_async(sock).await else { continue };
                 c.fetch_add(1, Ordering::SeqCst);
-                let ev_rx = ev_tx.subscribe();
-                tokio::spawn(serve_cdp(
-                    ws,
-                    options,
-                    m.clone(),
-                    cmds.clone(),
-                    d.clone(),
-                    p.clone(),
-                    ev_rx,
-                ));
+                tokio::spawn(serve_cdp(ws, options, m.clone(), cmds.clone(), d.clone(), p.clone(), ev_tx.subscribe()));
             }
         });
+        Self { ws_url, methods, commands, page, connections, drop_all, event_tx }
+    }
 
-        Self {
-            ws_url,
-            methods,
-            commands,
-            page,
-            connections,
-            drop_all,
-            event_tx,
+    pub fn methods(&self) -> Vec<String> { self.methods.lock().unwrap().clone() }
+    pub fn commands(&self) -> Vec<Value> { self.commands.lock().unwrap().clone() }
+    pub fn closed_targets(&self) -> Vec<String> { self.page.lock().unwrap().closed_targets.clone() }
+    pub fn emit_event(&self, event: Value) { let _ = self.event_tx.send(event); }
+    pub fn connections(&self) -> usize { self.connections.load(Ordering::SeqCst) }
+    pub fn drop_connections(&self) { self.drop_all.notify_waiters(); }
+    pub fn kill_target_with_error(&self, target_id: &str, err_msg: &str) {
+        let mut st = self.page.lock().unwrap();
+        st.targets.retain(|(t, _, _)| t != target_id);
+        st.dead_targets.insert(target_id.to_owned(), err_msg.to_owned());
+    }
+    pub fn set_target_url(&self, target_id: &str, url: &str) {
+        let mut st = self.page.lock().unwrap();
+        if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == target_id) {
+            e.2 = url.to_owned();
         }
     }
-
-    pub fn methods(&self) -> Vec<String> {
-        self.methods.lock().unwrap().clone()
+    pub fn set_history(&self, entries: Vec<(i64, String)>, current_index: usize) {
+        let mut st = self.page.lock().unwrap();
+        st.history = entries;
+        st.history_index = current_index;
     }
-
-    pub fn commands(&self) -> Vec<Value> {
-        self.commands.lock().unwrap().clone()
+    pub fn add_target(&self, tid: &str, title: &str, url: &str) {
+        let mut st = self.page.lock().unwrap();
+        if !st.targets.iter().any(|(t, _, _)| t == tid) {
+            st.targets.push((tid.to_owned(), title.to_owned(), url.to_owned()));
+        }
     }
-
-    pub fn closed_targets(&self) -> Vec<String> {
-        self.page.lock().unwrap().closed_targets.clone()
+    pub fn set_fail_close_target(&self, tid: &str, fail: bool) {
+        let mut st = self.page.lock().unwrap();
+        if fail {
+            st.fail_close_targets.insert(tid.to_owned());
+        } else {
+            st.fail_close_targets.remove(tid);
+        }
     }
-
-    pub fn emit_event(&self, event: Value) {
-        let _ = self.event_tx.send(event);
+    pub fn set_console_replay_count(&self, count: usize) {
+        self.page.lock().unwrap().console_replay_count = count;
     }
-
-    pub fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
-    }
-
-    /// Abruptly closes every open WebSocket (simulates a browser restart or crash).
-    pub fn drop_connections(&self) {
-        self.drop_all.notify_waiters();
+    pub fn set_dialog_open(&self, open: bool) {
+        self.page.lock().unwrap().dialog_open = open;
     }
 }
 
@@ -410,22 +318,12 @@ async fn serve_cdp(
     loop {
         tokio::select! {
             _ = drop_all.notified() => return,
-            ev_res = event_rx.recv() => {
-                match ev_res {
-                    Ok(ev) => {
-                        if tx.send(Message::Text(ev.to_string().into())).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                }
-            }
-            Some(msg) = out_rx.recv() => {
-                if tx.send(Message::Text(msg.to_string().into())).await.is_err() {
-                    return;
-                }
-            }
+            ev = event_rx.recv() => match ev {
+                Ok(v) if tx.send(Message::Text(v.to_string().into())).await.is_err() => return,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            },
+            Some(msg) = out_rx.recv() => { if tx.send(Message::Text(msg.to_string().into())).await.is_err() { return; } }
             frame = rx.next() => {
                 let Some(Ok(Message::Text(text))) = frame else { return };
                 let Ok(cmd) = serde_json::from_str::<Value>(text.as_ref()) else { continue };
@@ -433,13 +331,15 @@ async fn serve_cdp(
                 methods.lock().unwrap().push(method.clone());
                 commands.lock().unwrap().push(cmd.clone());
                 for reply in fake_cdp_replies(&cmd, &method, options, &page, &out_tx) {
-                    if tx.send(Message::Text(reply.to_string().into())).await.is_err() {
-                        return;
-                    }
+                    if tx.send(Message::Text(reply.to_string().into())).await.is_err() { return; }
                 }
             }
         }
     }
+}
+
+fn sid_to_tid(sid: &str) -> &str {
+    if sid == "S1" { "T1" } else { sid.strip_prefix("S_").unwrap_or("T1") }
 }
 
 fn fake_cdp_replies(
@@ -449,161 +349,276 @@ fn fake_cdp_replies(
     page: &Arc<Mutex<FakePageState>>,
     out_tx: &tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> Vec<Value> {
-    let id = cmd["id"].clone();
-    let ok = |result: Value| json!({ "id": id, "result": result, "sessionId": cmd.get("sessionId") });
-    match method {
-        "Target.getTargets" => {
-            let st = page.lock().unwrap();
-            let infos: Vec<Value> = st
-                .targets
-                .iter()
-                .map(|(tid, title, url)| {
-                    json!({
-                        "targetId": tid,
-                        "type": "page",
-                        "title": title,
-                        "url": url,
-                    })
-                })
-                .collect();
-            vec![ok(json!({ "targetInfos": infos }))]
+    let sid = cmd.get("sessionId").and_then(Value::as_str).unwrap_or("S1");
+    let ok = |result: Value| json!({ "id": cmd["id"], "result": result, "sessionId": cmd.get("sessionId") });
+
+    // Simulate dead target/session errors when a target was closed externally.
+    {
+        let st = page.lock().unwrap();
+        let target_key = cmd.get("sessionId").and_then(Value::as_str).map(sid_to_tid)
+            .or_else(|| cmd.pointer("/params/targetId").and_then(Value::as_str));
+        if let Some(err_msg) = target_key.and_then(|t| st.dead_targets.get(t)) {
+            return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": err_msg }, "sessionId": cmd.get("sessionId") })];
         }
+    }
+
+    match method {
+        "Target.getTargets" => vec![ok(json!({
+            "targetInfos": page.lock().unwrap().targets.iter()
+                .map(|(tid, title, url)| json!({ "targetId": tid, "type": "page", "title": title, "url": url })).collect::<Vec<_>>()
+        }))],
         "Target.createTarget" => {
-            let url = cmd
-                .pointer("/params/url")
-                .and_then(Value::as_str)
-                .unwrap_or("about:blank")
-                .to_owned();
             let mut st = page.lock().unwrap();
             let tid = format!("T{}", st.next_target_num);
             st.next_target_num += 1;
-            st.targets.push((tid.clone(), "New Tab".to_owned(), url));
+            st.targets.push((tid.clone(), "New Tab".into(), cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("about:blank").into()));
             vec![ok(json!({ "targetId": tid }))]
         }
         "Target.closeTarget" => {
             if let Some(tid) = cmd.pointer("/params/targetId").and_then(Value::as_str) {
                 let mut st = page.lock().unwrap();
-                st.closed_targets.push(tid.to_owned());
-                st.targets.retain(|(id, _, _)| id != tid);
+                if st.fail_close_targets.contains(tid) {
+                    return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": format!("failed to close target {tid}") }, "sessionId": cmd.get("sessionId") })];
+                }
+                st.closed_targets.push(tid.into());
+                st.targets.retain(|(t, _, _)| t != tid);
             }
             vec![ok(json!({ "success": true }))]
         }
         "Target.attachToTarget" => {
-            let tid = cmd
-                .pointer("/params/targetId")
-                .and_then(Value::as_str)
-                .unwrap_or("T1");
-            let sid = if tid == "T1" {
-                "S1".to_owned()
-            } else {
-                format!("S_{tid}")
-            };
-            vec![ok(json!({ "sessionId": sid }))]
+            let tid = cmd.pointer("/params/targetId").and_then(Value::as_str).unwrap_or("T1");
+            vec![ok(json!({ "sessionId": if tid == "T1" { "S1".into() } else { format!("S_{tid}") } }))]
         }
         "DOM.getDocument" => vec![ok(json!({ "root": { "nodeId": 1 } }))],
-        "DOM.querySelector" => vec![ok(json!({ "nodeId": 42 }))],
-        "DOM.querySelectorAll" => vec![ok(json!({ "nodeIds": [42] }))],
-        "DOM.describeNode" => vec![ok(json!({
-            "node": {
-                "nodeId": 42,
-                "nodeName": "INPUT",
-                "attributes": ["type", "file"]
-            }
-        }))],
-        "DOM.setFileInputFiles" => vec![ok(json!({}))],
-        // "PNGDATA" in base64.
+        "DOM.querySelector" => vec![ok(json!({ "nodeId": if options.shadow_only_file_input { 0 } else { 42 } }))],
+        "DOM.querySelectorAll" => vec![ok(json!({ "nodeIds": if options.shadow_only_file_input { json!([]) } else { json!([42]) } }))],
+        "DOM.requestNode" => vec![ok(json!({ "nodeId": 99 }))],
+        "DOM.describeNode" => {
+            let nid = cmd.pointer("/params/nodeId").and_then(Value::as_i64).unwrap_or(42);
+            vec![ok(json!({ "node": { "nodeId": nid, "nodeName": "INPUT", "attributes": ["type", "file"] } }))]
+        }
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
+        "Page.getFrameTree" => vec![ok(json!({ "frameTree": { "frame": { "id": "F1" } } }))],
+        "Page.getNavigationHistory" => {
+            let st = page.lock().unwrap();
+            let entries: Vec<Value> = st.history.iter().map(|(id, url)| json!({ "id": id, "url": url })).collect();
+            vec![ok(json!({ "currentIndex": st.history_index, "entries": entries }))]
+        }
+        "Page.handleJavaScriptDialog" => {
+            page.lock().unwrap().dialog_open = false;
+            vec![ok(json!({}))]
+        }
         "Page.enable" => {
             let mut out = Vec::new();
-            let sid = cmd
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("S1");
             if options.stale_load_event_on_page_enable {
                 out.push(json!({ "method": "Page.loadEventFired", "sessionId": sid, "params": { "timestamp": 1.0 } }));
             }
             out.push(ok(json!({})));
             out
         }
+        "Runtime.discardConsoleEntries" => {
+            if options.fail_console_discard {
+                return vec![json!({ "id": cmd["id"], "error": { "code": -32000, "message": "discard console failed" }, "sessionId": cmd.get("sessionId") })];
+            }
+            page.lock().unwrap().console_discarded = true;
+            vec![ok(json!({}))]
+        }
         "Runtime.enable" => {
-            let sid = cmd
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("S1");
-            vec![
-                // V8 replays stored console messages when Runtime is enabled.
-                json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": {
-                    "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }]
-                }}),
-                ok(json!({})),
-            ]
+            let mut st = page.lock().unwrap();
+            let should_replay = !st.console_discarded && !(options.one_shot_console_replay && st.console_replayed_once);
+            if should_replay {
+                st.console_replayed_once = true;
+                let replay_count = st.console_replay_count;
+                if replay_count > 0 {
+                    let mut out = Vec::with_capacity(replay_count + 1);
+                    for i in 0..replay_count {
+                        out.push(json!({
+                            "method": "Runtime.consoleAPICalled", "sessionId": sid,
+                            "params": { "type": "log", "timestamp": (i + 1) as f64, "args": [{ "type": "string", "value": format!("msg-{i}") }] }
+                        }));
+                    }
+                    out.push(ok(json!({})));
+                    out
+                } else {
+                    vec![
+                        json!({ "method": "Runtime.consoleAPICalled", "sessionId": sid, "params": { "type": "log", "timestamp": 5.0, "args": [{ "type": "string", "value": "REPLAYED" }] } }),
+                        ok(json!({})),
+                    ]
+                }
+            } else {
+                vec![ok(json!({}))]
+            }
+        }
+        "Page.navigateToHistoryEntry" => {
+            let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
+            let entry_id = cmd.pointer("/params/entryId").and_then(Value::as_i64).unwrap_or(0);
+            let target_url = {
+                let mut st = page.lock().unwrap();
+                let found = st.history.iter().enumerate().find(|(_, (id, _))| *id == entry_id).map(|(i, (_, u))| (i, u.clone()));
+                if let Some((idx, ref url)) = found {
+                    st.history_index = idx;
+                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = url.clone(); }
+                }
+                if !options.spa_history_back && !options.stay_complete_during_nav {
+                    st.loaded = false;
+                }
+                found.map(|(_, u)| u).unwrap_or_default()
+            };
+            let (page_bg, out_bg, delay) = (page.clone(), out_tx.clone(), options.navigation_delay_ms);
+            if options.dialog_on_navigate {
+                page.lock().unwrap().dialog_open = true;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({
+                        "method": "Page.javascriptDialogOpening", "sessionId": sid_owned,
+                        "params": { "url": target_url, "message": "Leave page?", "type": "beforeunload", "defaultPrompt": "", "hasBrowserHandler": true }
+                    }));
+                });
+            } else if options.spa_history_back {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "SPA Back".into(); }
+                    let _ = out_bg.send(json!({
+                        "method": "Page.navigatedWithinDocument", "sessionId": sid_owned,
+                        "params": { "frameId": "F1", "url": target_url }
+                    }));
+                });
+            } else if !options.never_fire_load_event {
+                tokio::spawn(async move {
+                    if options.iframe_stopped_loading_first {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "IFRAME_99" } }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "Back".into(); }
+                    let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "F1" } }));
+                });
+            }
+            vec![ok(json!({}))]
         }
         "Page.navigate" => {
-            let nav_url = cmd
-                .pointer("/params/url")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let sid = cmd
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("S1")
-                .to_owned();
-            let target_id = if sid == "S1" {
-                "T1".to_owned()
-            } else {
-                sid.strip_prefix("S_").unwrap_or("T1").to_owned()
-            };
-            {
+            let (tid, sid_owned) = (sid_to_tid(sid).to_owned(), sid.to_owned());
+            let new_url = cmd.pointer("/params/url").and_then(Value::as_str).unwrap_or("").to_owned();
+            let (is_hash_only, loader_id) = {
                 let mut st = page.lock().unwrap();
-                st.loaded = false;
-                if let Some(ref u) = nav_url {
-                    if let Some(entry) = st.targets.iter_mut().find(|(tid, _, _)| tid == &target_id)
-                    {
-                        entry.2 = u.clone();
-                    }
+                let cur_url = st.targets.iter().find(|(t, _, _)| t == &tid).map(|(_, _, u)| u.clone()).unwrap_or_default();
+                let cur_base = cur_url.split('#').next().unwrap_or("");
+                let new_base = new_url.split('#').next().unwrap_or("");
+                let hash_only = new_url.contains('#') && cur_base == new_base;
+                if !hash_only && !options.stay_complete_during_nav {
+                    st.loaded = false;
                 }
+                if !new_url.is_empty() {
+                    if let Some(e) = st.targets.iter_mut().find(|(t, _, _)| t == &tid) { e.2 = new_url.clone(); }
+                }
+                let lid = format!("L{}", st.next_loader_num);
+                st.next_loader_num += 1;
+                (hash_only, lid)
+            };
+            if is_hash_only {
+                return vec![ok(json!({ "frameId": "F1" }))];
             }
-            let page = page.clone();
-            let out_tx = out_tx.clone();
-            let delay = options.navigation_delay_ms;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                {
-                    let mut st = page.lock().unwrap();
-                    st.loaded = true;
-                    st.title = "New".to_owned();
-                }
-                let _ = out_tx.send(json!({ "method": "Page.loadEventFired", "sessionId": sid, "params": { "timestamp": 2.0 } }));
-            });
-            vec![ok(json!({ "frameId": "F1", "loaderId": "L1" }))]
+            let (page_bg, out_bg, delay, lid_bg, url_bg) = (page.clone(), out_tx.clone(), options.navigation_delay_ms, loader_id.clone(), new_url.clone());
+            if options.dialog_on_navigate {
+                page.lock().unwrap().dialog_open = true;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({
+                        "method": "Page.javascriptDialogOpening", "sessionId": sid_owned,
+                        "params": { "url": url_bg, "message": "Alert on load!", "type": "alert", "defaultPrompt": "", "hasBrowserHandler": true }
+                    }));
+                });
+            } else if options.dcl_then_complete_without_load_event {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
+                    let _ = out_bg.send(json!({ "method": "Page.domContentEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.5 } }));
+                    tokio::time::sleep(Duration::from_millis(delay.max(80))).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "DCL Complete".into(); }
+                });
+            } else if options.dom_content_only {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
+                    let _ = out_bg.send(json!({ "method": "Page.domContentEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.5 } }));
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
+                        let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
+                    }
+                });
+            } else if !options.never_fire_load_event {
+                tokio::spawn(async move {
+                    if options.stale_old_loader_events_during_nav {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": "L_OLD", "url": "https://fake.test/old" } } }));
+                        let _ = out_bg.send(json!({ "method": "Page.lifecycleEvent", "sessionId": sid_owned, "params": { "frameId": "F1", "loaderId": "L_OLD", "name": "load", "timestamp": 1.1 } }));
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "F1" } }));
+                        let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 1.2 } }));
+                    }
+                    if options.iframe_stopped_loading_first {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = out_bg.send(json!({ "method": "Page.frameStoppedLoading", "sessionId": sid_owned, "params": { "frameId": "IFRAME_99" } }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    { let mut st = page_bg.lock().unwrap(); st.loaded = true; st.title = "New".into(); }
+                    let _ = out_bg.send(json!({ "method": "Page.frameNavigated", "sessionId": sid_owned, "params": { "frame": { "id": "F1", "loaderId": lid_bg, "url": url_bg } } }));
+                    let _ = out_bg.send(json!({ "method": "Page.loadEventFired", "sessionId": sid_owned, "params": { "timestamp": 2.0 } }));
+                });
+            }
+            vec![ok(json!({ "frameId": "F1", "loaderId": loader_id }))]
         }
         "Runtime.evaluate" => {
             let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
-            let sid = cmd.get("sessionId").and_then(Value::as_str).unwrap_or("S1");
-            let target_id = if sid == "S1" {
-                "T1"
-            } else {
-                sid.strip_prefix("S_").unwrap_or("T1")
-            };
-            let st = page.lock().unwrap();
-            if expr.contains("querySelector(sel)") && options.hang_wait_checks {
-                return Vec::new();
+            if page.lock().unwrap().dialog_open { return Vec::new(); }
+            if expr.contains("querySelector(sel)") && options.hang_wait_checks { return Vec::new(); }
+            if expr.contains("querySelectorDeep(sel)") && options.wait_returns_false {
+                return vec![ok(json!({ "result": { "type": "boolean", "value": false } }))];
             }
-            let cur_url = st
-                .targets
-                .iter()
-                .find(|(tid, _, _)| tid == target_id)
-                .map(|(_, _, u)| u.as_str())
-                .unwrap_or("https://fake.test/");
-            let value = if expr == "document.readyState" {
-                json!(if st.loaded { "complete" } else { "loading" })
-            } else if expr.contains("window.location.href") {
-                json!({ "url": cur_url, "title": st.title })
-            } else if expr.contains("getBoundingClientRect") {
-                json!({ "found": true, "visible": true, "x": 100.0, "y": 100.0, "tag": "button" })
-            } else {
-                json!(true)
-            };
+            if options.invalid_selector_syntax_error && expr.contains("[unclosed") {
+                if expr.contains("SyntaxError") {
+                    return vec![ok(json!({
+                        "exceptionDetails": {
+                            "text": "Uncaught",
+                            "exception": { "description": "SyntaxError: Failed to execute 'querySelector' on 'Document': '[unclosed' is not a valid selector." }
+                        }
+                    }))];
+                }
+                return vec![ok(json!({ "result": { "type": "boolean", "value": false } }))];
+            }
+            if options.select_multiple_missing_option && expr.contains("findOpt") {
+                let val = if expr.contains("el.multiple && missing.length") {
+                    json!({ "found": true, "isSelect": true, "missing": ["C"], "matchedValues": [], "available": [{ "value": "A", "label": "A" }, { "value": "B", "label": "B" }] })
+                } else {
+                    json!({ "found": true, "isSelect": true, "matchedValues": ["B"], "matchedLabels": ["B"] })
+                };
+                return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
+            }
+            if options.text_fill_mismatch && expr.contains("setVal") {
+                let val = if expr.contains("field value mismatch") {
+                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": false, "expected": "12,5", "actual": "", "error": "field value mismatch: expected \"12,5\", got \"\"" }])
+                } else {
+                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": true }])
+                };
+                return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
+            }
+            if options.radio_fill_returns_unchecked && expr.contains("parseBool") {
+                return vec![ok(json!({ "result": { "type": "object", "value": [
+                    { "index": 0, "selector": "input[name=\"tier\"][value=\"0\"]", "kind": "radio", "ok": false, "checked": false, "error": "radio input is not checked" }
+                ] } }))];
+            }
+            if options.shadow_only_file_input && expr.contains("input[type=\\\"file\\\"]") {
+                if cmd.pointer("/params/returnByValue").and_then(Value::as_bool) == Some(false) {
+                    return vec![ok(json!({ "result": { "type": "object", "objectId": "OBJ_SHADOW_FILE" } }))];
+                }
+                return vec![ok(json!({ "result": { "type": "number", "value": 1 } }))];
+            }
+            let st = page.lock().unwrap();
+            let cur_url = st.targets.iter().find(|(t, _, _)| t == sid_to_tid(sid)).map_or("https://fake.test/", |(_, _, u)| u.as_str());
+            let value = if expr == "document.readyState" { json!(if st.loaded { "complete" } else { "loading" }) }
+                else if expr.contains("window.location.href") { json!({ "url": cur_url, "title": st.title }) }
+                else if expr.contains("getBoundingClientRect") { json!({ "found": true, "visible": true, "x": 100.0, "y": 100.0, "tag": "button" }) }
+                else { json!(true) };
             vec![ok(json!({ "result": { "type": "object", "value": value } }))]
         }
         _ => vec![ok(json!({}))],

@@ -9,981 +9,605 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
-import type {
-  AppSettings,
-  CloneMode,
-  ExtensionRecord,
-  GroupRecord,
-  NavSection,
-  Profile,
-  ProfileCreateInput,
-  ProfileRuntimeView,
-  ProfileUpdateInput,
-  ProxyCheckResult,
-  RuntimeDownloadProgress,
-  RuntimeInfo,
-  SettingsTab,
-  ToastMessage,
-  ViewMode,
-} from "./types";
+import type * as T from "./types";
+import { proxiesEqual } from "./utils/proxy";
 
-const DEFAULT_SETTINGS: AppSettings = {
-  theme: "system",
-  active_runtime_id: null,
-  custom_chromium_path: null,
-  auto_start_keep_open: true,
-  default_webrtc_policy: "disable_non_proxied_udp",
-  data_dir: "",
-  default_agent_profile_id: null,
-  pacing: {
-    default_mode: "normal",
-    domain_rules: [{ domain: "suno.com", mode: "careful" }],
-  },
+const DEFAULT_SETTINGS: T.AppSettings = {
+  theme: "system", active_runtime_id: null, custom_chromium_path: null,
+  auto_start_keep_open: true, default_webrtc_policy: "disable_non_proxied_udp",
+  data_dir: "", default_agent_profile_id: null,
+  pacing: { default_mode: "normal", domain_rules: [{ domain: "suno.com", mode: "careful" }] },
 };
 
 const FOCUS_SYNC_THROTTLE_MS = 2000;
+const SECTION_TITLES: Record<T.NavSection, string> = {
+  all: "Все профили", running: "Запущенные", keep_open: "Постоянные", extensions: "Расширения", trash: "Корзина",
+};
+
+const makeView = (
+  profile_id: string, state: T.ProfileRuntimeView["state"], prev?: T.ProfileRuntimeView, error: string | null = null,
+): T.ProfileRuntimeView => {
+  const keepPorts = state === "starting" || state === "stopping";
+  return {
+    profile_id, state, pid: keepPorts ? (prev?.pid ?? null) : null, debug_port: keepPorts ? (prev?.debug_port ?? null) : null,
+    relay_port: keepPorts ? (prev?.relay_port ?? null) : null, needs_restart: false,
+    keep_open: prev?.keep_open ?? false, started_at: keepPorts ? (prev?.started_at ?? null) : null, error,
+  };
+};
+
+const toggleExt = (list: string[], id: string, on: boolean) =>
+  on ? (list.includes(id) ? list : [...list, id]) : list.filter((x) => x !== id);
 
 export function App() {
   const [loading, setLoading] = useState(true);
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [groups, setGroups] = useState<GroupRecord[]>([]);
-  const [extensions, setExtensions] = useState<ExtensionRecord[]>([]);
-  const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
-  const [runtimeById, setRuntimeById] = useState<
-    Record<string, ProfileRuntimeView>
-  >({});
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [profiles, setProfiles] = useState<T.Profile[]>([]);
+  const [groups, setGroups] = useState<T.GroupRecord[]>([]);
+  const [extensions, setExtensions] = useState<T.ExtensionRecord[]>([]);
+  const [runtimes, setRuntimes] = useState<T.RuntimeInfo[]>([]);
+  const [runtimeById, setRuntimeById] = useState<Record<string, T.ProfileRuntimeView>>({});
+  const [settings, setSettings] = useState<T.AppSettings>(DEFAULT_SETTINGS);
 
-  // Navigation & filter state
-  const [activeSection, setActiveSection] = useState<NavSection>("all");
+  const [activeSection, setActiveSection] = useState<T.NavSection>("all");
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState<ViewMode>("cards");
+  const [viewMode, setViewMode] = useState<T.ViewMode>("cards");
 
-  // Modals & notifications
   const [createOpen, setCreateOpen] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
-  const [cloneTarget, setCloneTarget] = useState<Profile | null>(null);
+  const [cloneTarget, setCloneTarget] = useState<T.Profile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("runtime");
-  const [downloadProgress, setDownloadProgress] =
-    useState<RuntimeDownloadProgress | null>(null);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
+  const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
+  const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
+  const [toasts, setToasts] = useState<T.ToastMessage[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  // Always the latest profiles, readable inside queued async work.
-  const profilesRef = useRef<Profile[]>([]);
+  const downloadClearTimerRef = useRef<number | null>(null);
+  const profilesRef = useRef<T.Profile[]>([]);
   profilesRef.current = profiles;
-  // Logical clock: orders runtime updates against snapshot requests without wall-clock races.
   const runtimeClockRef = useRef(0);
   const runtimeTouchedAtRef = useRef<Record<string, number>>({});
   const bootstrappedRef = useRef(false);
-  const lastBackendSyncAtRef = useRef(0);
+  const lastSyncRef = useRef(0);
+  const syncEpochRef = useRef(0);
+  const pendingSettingsSavesRef = useRef(0);
   const extensionQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
-  const isPreviewMode = !isTauriRuntime();
+  const settingsQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
-  const notify = useCallback(
-    (
-      kind: ToastMessage["kind"],
-      title: string,
-      description?: string,
-    ) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, title, description }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4200);
-    },
-    [],
-  );
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const bumpSyncEpoch = useCallback(() => {
+    syncEpochRef.current += 1;
+    return syncEpochRef.current;
   }, []);
 
-  // Resolve and apply .theme-light / .theme-dark on <html>
-  useEffect(() => {
-    const root = document.documentElement;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const notify = useCallback((kind: T.ToastMessage["kind"], title: string, description?: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, title, description }]);
+    window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4200);
+  }, []);
 
-    const apply = () => {
-      const resolvedDark =
-        settings.theme === "dark" ||
-        (settings.theme === "system" && mq.matches);
-      root.classList.toggle("theme-dark", resolvedDark);
-      root.classList.toggle("theme-light", !resolvedDark);
-    };
+  const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
-    apply();
-    if (settings.theme === "system") {
-      mq.addEventListener("change", apply);
-      return () => mq.removeEventListener("change", apply);
+  const runAction = useCallback(async (errTitle: string, fn: () => Promise<void>): Promise<boolean> => {
+    try {
+      await fn();
+      return true;
+    } catch (err) {
+      notify("error", errTitle, formatError(err));
+      return false;
     }
+  }, [notify]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark = settings.theme === "dark" || (settings.theme === "system" && mq.matches);
+      document.documentElement.classList.toggle("theme-dark", dark);
+      document.documentElement.classList.toggle("theme-light", !dark);
+    };
+    apply();
+    if (settings.theme !== "system") return;
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
   }, [settings.theme]);
 
-  /** Marks a profile's runtime view as changed now, so older snapshots never overwrite it. */
-  const touchRuntime = useCallback((profileId: string): number => {
+  const touchRuntime = useCallback((profileId: string) => {
     const stamp = ++runtimeClockRef.current;
     runtimeTouchedAtRef.current[profileId] = stamp;
     return stamp;
   }, []);
 
-  /** Applies a fetched list of runtime views without discarding statuses that arrived after the request. */
-  const applyRuntimeSnapshot = useCallback(
-    (views: ProfileRuntimeView[], requestedAt: number) => {
-      setRuntimeById((prev) => {
-        const next: Record<string, ProfileRuntimeView> = {};
-        for (const view of views) next[view.profile_id] = view;
-        for (const [profileId, view] of Object.entries(prev)) {
-          const newerThanRequest =
-            (runtimeTouchedAtRef.current[profileId] ?? 0) > requestedAt;
-          const startFailure = !next[profileId] && view.state === "error";
-          if (newerThanRequest || startFailure) next[profileId] = view;
-        }
-        return next;
-      });
-    },
-    [],
-  );
-
-  // Initial bootstrap load
-  const loadBootstrap = useCallback(async () => {
-    setLoading(true);
-    const requestedAt = ++runtimeClockRef.current;
-    try {
-      const data = await api.getBootstrap();
-      setProfiles(data.profiles);
-      setGroups(data.groups);
-      setExtensions(data.extensions);
-      setRuntimes(data.runtimes);
-      setSettings(data.settings);
-      applyRuntimeSnapshot(data.runtime_views, requestedAt);
-      bootstrappedRef.current = true;
-    } catch (err) {
-      notify("error", "Ошибка загрузки данных", formatError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [notify, applyRuntimeSnapshot]);
+  const applyRuntimeSnapshot = useCallback((views: T.ProfileRuntimeView[], requestedAt: number) => {
+    setRuntimeById((prev) => {
+      const next: Record<string, T.ProfileRuntimeView> = Object.fromEntries(views.map((v) => [v.profile_id, v]));
+      for (const [id, view] of Object.entries(prev)) {
+        if ((runtimeTouchedAtRef.current[id] ?? 0) > requestedAt || (!next[id] && view.state === "error")) next[id] = view;
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
-    void loadBootstrap();
-  }, [loadBootstrap]);
+    const bootEpoch = ++syncEpochRef.current;
+    const requestedAt = ++runtimeClockRef.current;
+    void api.getBootstrap()
+      .then((d) => {
+        bootstrappedRef.current = true;
+        if (syncEpochRef.current !== bootEpoch) return;
+        setProfiles(d.profiles); setGroups(d.groups); setExtensions(d.extensions);
+        setRuntimes(d.runtimes); setSettings(d.settings);
+        applyRuntimeSnapshot(d.runtime_views, requestedAt);
+      })
+      .catch((err) => notify("error", "Ошибка загрузки данных", formatError(err)))
+      .finally(() => setLoading(false));
+  }, [notify, applyRuntimeSnapshot]);
 
-  /** Re-reads profiles, folders and statuses that may have changed outside this window (MCP, lost events). */
   const syncFromBackend = useCallback(async () => {
     if (!bootstrappedRef.current) return;
-    lastBackendSyncAtRef.current = Date.now();
+    lastSyncRef.current = Date.now();
+    const syncEpoch = ++syncEpochRef.current;
     const requestedAt = ++runtimeClockRef.current;
     try {
-      const [freshProfiles, freshGroups, views, freshSettings] =
-        await Promise.all([
-          api.listProfiles({ include_trashed: true }),
-          api.listGroups(),
-          api.getRuntimeViews(),
-          api.getSettings(),
-        ]);
-      setProfiles(freshProfiles);
-      setGroups(freshGroups);
-      setSettings(freshSettings);
-      applyRuntimeSnapshot(views, requestedAt);
-    } catch {
-      // A failed background refresh is harmless: the next focus or event retries.
-    }
+      const [p, g, v, s] = await Promise.all([api.listProfiles({ include_trashed: true }), api.listGroups(), api.getRuntimeViews(), api.getSettings()]);
+      if (syncEpochRef.current !== syncEpoch) return;
+      applyRuntimeSnapshot(v, requestedAt);
+      setProfiles(p);
+      setGroups(g);
+      if (pendingSettingsSavesRef.current === 0) setSettings(s);
+    } catch { /* Harmless background refresh */ }
   }, [applyRuntimeSnapshot]);
 
-  // Subscribe to Tauri real-time events
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
+    const register = (sub: Promise<() => void>) => { void sub.then((fn) => (disposed ? fn() : unlisteners.push(fn))).catch(() => {}); };
 
-    // A listener that resolves after unmount must be released immediately, not leaked.
-    const register = (subscription: Promise<() => void>) => {
-      void subscription
-        .then((unlisten) => {
-          if (disposed) unlisten();
-          else unlisteners.push(unlisten);
-        })
-        .catch(() => {});
-    };
-
-    register(
-      api.onProfileStatus((view) => {
-        touchRuntime(view.profile_id);
-        setRuntimeById((prev) => ({ ...prev, [view.profile_id]: view }));
-      }),
-    );
-    register(
-      api.onRuntimeDownloadProgress((progress) => {
-        setDownloadProgress(progress);
-        if (progress.stage === "ready" || progress.stage === "Готово") {
-          window.setTimeout(() => setDownloadProgress(null), 1600);
-        }
-      }),
-    );
+    register(api.onProfileStatus((v) => { touchRuntime(v.profile_id); setRuntimeById((p) => ({ ...p, [v.profile_id]: v })); }));
+    register(api.onRuntimeDownloadProgress((p) => {
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
+      setDownloadProgress(p);
+      if (p.stage === "ready" || p.stage === "Готово") {
+        downloadClearTimerRef.current = window.setTimeout(() => {
+          downloadClearTimerRef.current = null;
+          setDownloadProgress(null);
+        }, 1600);
+      }
+    }));
     register(api.onProfilesChanged(() => void syncFromBackend()));
 
-    const onWindowFocus = () => {
-      if (Date.now() - lastBackendSyncAtRef.current < FOCUS_SYNC_THROTTLE_MS) {
-        return;
-      }
-      void syncFromBackend();
-    };
-    window.addEventListener("focus", onWindowFocus);
-
+    const onFocus = () => { if (Date.now() - lastSyncRef.current >= FOCUS_SYNC_THROTTLE_MS) void syncFromBackend(); };
+    window.addEventListener("focus", onFocus);
     return () => {
       disposed = true;
-      window.removeEventListener("focus", onWindowFocus);
-      for (const unlisten of unlisteners) unlisten();
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
+      window.removeEventListener("focus", onFocus);
+      unlisteners.forEach((fn) => fn());
     };
   }, [touchRuntime, syncFromBackend]);
 
-  // Global keyboard shortcuts: ⌘K (search), ⌘N (new profile), Esc (close sheet)
   useEffect(() => {
+    const anyModalOpen = Boolean(createOpen || editingProfileId || cloneTarget || settingsOpen);
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        if (anyModalOpen) return;
+        e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        setEditingProfileId(null);
-        setCreateOpen(true);
+        if (anyModalOpen || loading || !bootstrappedRef.current) return;
+        e.preventDefault(); setEditingProfileId(null); setCreateOpen(true);
       } else if (e.key === "Escape") {
-        if (createOpen) {
-          setCreateOpen(false);
-        } else if (editingProfileId) {
-          setEditingProfileId(null);
-        } else if (cloneTarget) {
-          setCloneTarget(null);
-        } else if (settingsOpen) {
-          setSettingsOpen(false);
-        }
+        if (createOpen || editingProfileId || cloneTarget) return;
+        if (settingsOpen) setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createOpen, editingProfileId, cloneTarget, settingsOpen]);
+  }, [createOpen, editingProfileId, cloneTarget, settingsOpen, loading]);
 
-  // Derived counts, tags, filtered profiles
-  const activeProfiles = useMemo(
-    () => profiles.filter((p) => p.trashed_at === 0),
-    [profiles],
-  );
-  const trashedProfiles = useMemo(
-    () => profiles.filter((p) => p.trashed_at > 0),
-    [profiles],
-  );
+  const activeProfiles = useMemo(() => profiles.filter((p) => p.trashed_at === 0), [profiles]);
+  const trashedProfiles = useMemo(() => profiles.filter((p) => p.trashed_at > 0), [profiles]);
 
-  const counts = useMemo(() => {
-    let running = 0;
-    let keepOpen = 0;
-    for (const p of activeProfiles) {
-      if (runtimeById[p.id]?.state === "running") running += 1;
-      if (p.keep_open) keepOpen += 1;
-    }
-    return {
-      all: activeProfiles.length,
-      running,
-      keepOpen,
-      extensions: extensions.length,
-      trash: trashedProfiles.length,
-    };
-  }, [activeProfiles, trashedProfiles, runtimeById, extensions.length]);
+  const counts = useMemo(() => ({
+    all: activeProfiles.length,
+    running: activeProfiles.filter((p) => runtimeById[p.id]?.state === "running").length,
+    keepOpen: activeProfiles.filter((p) => p.keep_open).length,
+    extensions: extensions.length,
+    trash: trashedProfiles.length,
+  }), [activeProfiles, trashedProfiles.length, runtimeById, extensions.length]);
 
   const groupCounts = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const p of activeProfiles) {
-      if (p.group_name) {
-        map[p.group_name] = (map[p.group_name] ?? 0) + 1;
-      }
-    }
+    for (const p of activeProfiles) if (p.group_name) map[p.group_name] = (map[p.group_name] ?? 0) + 1;
     return map;
   }, [activeProfiles]);
 
   const tags = useMemo(() => {
     const map = new Map<string, number>();
-    for (const p of activeProfiles) {
-      for (const tag of p.tags) {
-        map.set(tag, (map.get(tag) ?? 0) + 1);
-      }
-    }
-    return Array.from(map.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    for (const p of activeProfiles) for (const t of p.tags) map.set(t, (map.get(t) ?? 0) + 1);
+    return Array.from(map, ([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }, [activeProfiles]);
 
   const filteredProfiles = useMemo(() => {
-    const base =
-      activeSection === "trash" ? trashedProfiles : activeProfiles;
+    const base = activeSection === "trash" ? trashedProfiles : activeProfiles;
     const q = searchQuery.trim().toLowerCase();
-
     return base.filter((p) => {
-      if (activeSection === "running" && runtimeById[p.id]?.state !== "running") {
-        return false;
-      }
-      if (activeSection === "keep_open" && !p.keep_open) {
-        return false;
-      }
-      if (selectedGroup && p.group_name !== selectedGroup) {
-        return false;
-      }
-      if (selectedTag && !p.tags.includes(selectedTag)) {
-        return false;
-      }
-      if (q) {
-        const hit =
-          p.name.toLowerCase().includes(q) ||
-          p.notes.toLowerCase().includes(q) ||
-          p.group_name.toLowerCase().includes(q) ||
-          p.tags.some((t) => t.toLowerCase().includes(q)) ||
-          (p.proxy?.host.toLowerCase().includes(q) ?? false) ||
-          (p.last_proxy_check?.exit_ip?.toLowerCase().includes(q) ?? false) ||
-          String(p.serial).includes(q);
-        if (!hit) return false;
-      }
-      return true;
+      if (activeSection === "running" && runtimeById[p.id]?.state !== "running") return false;
+      if (activeSection === "keep_open" && !p.keep_open) return false;
+      if (selectedGroup && p.group_name !== selectedGroup) return false;
+      if (selectedTag && !p.tags.includes(selectedTag)) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) || p.notes.toLowerCase().includes(q) || p.group_name.toLowerCase().includes(q) ||
+        p.tags.some((t) => t.toLowerCase().includes(q)) || (p.proxy?.host.toLowerCase().includes(q) ?? false) ||
+        (p.last_proxy_check?.exit_ip?.toLowerCase().includes(q) ?? false) || String(p.serial).includes(q)
+      );
     });
-  }, [
-    activeSection,
-    activeProfiles,
-    trashedProfiles,
-    runtimeById,
-    selectedGroup,
-    selectedTag,
-    searchQuery,
-  ]);
+  }, [activeSection, activeProfiles, trashedProfiles, runtimeById, selectedGroup, selectedTag, searchQuery]);
 
   const filteredExtensionsCount = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return extensions.length;
-    return extensions.filter(
-      (ext) =>
-        ext.name.toLowerCase().includes(q) ||
-        ext.extension_id.toLowerCase().includes(q) ||
-        ext.source.toLowerCase().includes(q),
-    ).length;
+    return q ? extensions.filter((e) => e.name.toLowerCase().includes(q) || e.extension_id.toLowerCase().includes(q) || e.source.toLowerCase().includes(q)).length : extensions.length;
   }, [extensions, searchQuery]);
 
   const isExtensionsView = activeSection === "extensions";
+  const editingProfile = useMemo(() => (editingProfileId ? (profiles.find((p) => p.id === editingProfileId) ?? null) : null), [profiles, editingProfileId]);
+  const activeRuntime = useMemo(() => runtimes.find((r) => r.id === settings.active_runtime_id) ?? runtimes.find((r) => r.installed) ?? runtimes[0] ?? null, [runtimes, settings.active_runtime_id]);
 
-  const editingProfile = useMemo(
-    () =>
-      editingProfileId
-        ? (profiles.find((p) => p.id === editingProfileId) ?? null)
-        : null,
-    [profiles, editingProfileId],
-  );
+  const toolbarTitle = isExtensionsView ? "Расширения" : selectedGroup || (selectedTag ? `#${selectedTag}` : SECTION_TITLES[activeSection]);
+  const toolbarSubtitle = isExtensionsView
+    ? "установка и подключение к профилям"
+    : selectedGroup && selectedTag ? `тег #${selectedTag}`
+    : activeSection === "running" ? "активные процессы Chromium"
+    : activeSection === "keep_open" ? "автозапуск и защита от закрытия"
+    : activeSection === "trash" ? "cookies сохранены до очистки"
+    : undefined;
 
-  const activeRuntime = useMemo(() => {
-    if (settings.active_runtime_id) {
-      const exact = runtimes.find((r) => r.id === settings.active_runtime_id);
-      if (exact) return exact;
-    }
-    return runtimes.find((r) => r.installed) ?? runtimes[0] ?? null;
-  }, [runtimes, settings.active_runtime_id]);
-
-  // Section header title
-  const toolbarTitle = useMemo(() => {
-    if (activeSection === "extensions") return "Расширения";
-    if (selectedGroup) return selectedGroup;
-    if (selectedTag) return `#${selectedTag}`;
-    switch (activeSection) {
-      case "all":
-        return "Все профили";
-      case "running":
-        return "Запущенные";
-      case "keep_open":
-        return "Постоянные";
-      case "trash":
-        return "Корзина";
-    }
-  }, [activeSection, selectedGroup, selectedTag]);
-
-  const toolbarSubtitle = useMemo(() => {
-    if (activeSection === "extensions") {
-      return "установка и подключение к профилям";
-    }
-    if (selectedGroup && selectedTag) return `тег #${selectedTag}`;
-    if (activeSection === "running") return "активные процессы Chromium";
-    if (activeSection === "keep_open") return "автозапуск и защита от закрытия";
-    if (activeSection === "trash") return "cookies сохранены до очистки";
-    return undefined;
-  }, [activeSection, selectedGroup, selectedTag]);
-
-  // Actions
-  const handleSaveSettings = useCallback(
-    async (next: AppSettings): Promise<boolean> => {
-      const prev = settings;
-      setSettings(next);
+  const handleSaveSettings = useCallback(async (patch: Partial<T.AppSettings>): Promise<boolean> => {
+    bumpSyncEpoch();
+    pendingSettingsSavesRef.current += 1;
+    setSettings((cur) => ({ ...cur, ...patch }));
+    const task = settingsQueueRef.current.then(async () => {
       try {
-        const saved = await api.saveSettings(next);
+        const saved = await api.patchSettings(patch);
+        bumpSyncEpoch();
         setSettings(saved);
         return true;
       } catch (err) {
-        setSettings(prev);
-        notify("error", "Не удалось сохранить настройки", formatError(err));
-        return false;
+        const fresh = await api.getSettings().catch(() => null);
+        if (fresh) {
+          bumpSyncEpoch();
+          setSettings(fresh);
+        }
+        throw err;
       }
-    },
-    [notify, settings],
-  );
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    try {
+      return await task;
+    } catch (err) {
+      notify("error", "Не удалось сохранить настройки", formatError(err));
+      return false;
+    } finally {
+      pendingSettingsSavesRef.current -= 1;
+    }
+  }, [bumpSyncEpoch, notify]);
 
-  const handleSetDefaultAgentProfile = useCallback(
-    async (profileId: string | null) => {
-      const latest = await api.getSettings();
-      const saved = await api.saveSettings({
-        ...latest,
-        default_agent_profile_id: profileId,
-      });
+  const handleSetCustomChromiumPath = useCallback(async (path: string | null): Promise<T.RuntimeInfo | null> => {
+    bumpSyncEpoch();
+    pendingSettingsSavesRef.current += 1;
+    const task = settingsQueueRef.current.then(async () => {
+      const info = await api.setCustomChromiumPath(path);
+      const [freshSettings, freshRuntimes] = await Promise.all([api.getSettings(), api.listRuntimes()]);
+      bumpSyncEpoch();
+      setSettings(freshSettings);
+      setRuntimes(freshRuntimes);
+      return info;
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    try {
+      return await task;
+    } finally {
+      pendingSettingsSavesRef.current -= 1;
+    }
+  }, [bumpSyncEpoch]);
+
+  const handleDownloadRuntime = useCallback(async (kind: "patched" | "cft") => {
+    if (downloadClearTimerRef.current !== null) {
+      window.clearTimeout(downloadClearTimerRef.current);
+      downloadClearTimerRef.current = null;
+    }
+    setDownloadingKind(kind);
+    try {
+      const installed = kind === "patched" ? await api.downloadPatchedChromiumRuntime() : await api.downloadCftRuntime();
+      setRuntimes(await api.listRuntimes());
+      await handleSaveSettings({ active_runtime_id: installed.id });
+      notify(
+        "success",
+        kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен",
+        `${installed.name} (${installed.version})`,
+      );
+    } catch (err) {
+      if (downloadClearTimerRef.current !== null) {
+        window.clearTimeout(downloadClearTimerRef.current);
+        downloadClearTimerRef.current = null;
+      }
+      setDownloadProgress(null);
+      notify(
+        "error",
+        kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium",
+        formatError(err),
+      );
+    } finally {
+      setDownloadingKind(null);
+    }
+  }, [handleSaveSettings, notify]);
+
+  const handleSetDefaultAgentProfile = useCallback(async (id: string | null) => {
+    bumpSyncEpoch();
+    pendingSettingsSavesRef.current += 1;
+    const task = settingsQueueRef.current.then(async () => {
+      const saved = await api.patchSettings({ default_agent_profile_id: id });
+      bumpSyncEpoch();
       setSettings(saved);
-    },
-    [],
-  );
-
-  const handleCreateProfile = useCallback(
-    async (input: ProfileCreateInput): Promise<Profile> => {
-      const createdByBackend = await api.createProfile(input);
-      // Show the proxy check made in the form even if the backend did not echo it back.
-      const created: Profile =
-        input.last_proxy_check && !createdByBackend.last_proxy_check
-          ? { ...createdByBackend, last_proxy_check: input.last_proxy_check }
-          : createdByBackend;
-      setProfiles((prev) => [created, ...prev]);
-      if (activeSection === "trash" || activeSection === "extensions") {
-        setActiveSection("all");
-      }
-      notify("success", "Профиль создан", created.name);
-      return created;
-    },
-    [activeSection, notify],
-  );
-
-  const handleEditProfileSave = useCallback(
-    async (
-      profileId: string,
-      patch: ProfileUpdateInput,
-      meta: {
-        personaChanged: boolean;
-        checkedProxyResult?: ProxyCheckResult | null;
-      },
-    ) => {
-      const updated = await api.updateProfile(profileId, patch);
-      const merged: Profile =
-        meta.checkedProxyResult !== undefined
-          ? { ...updated, last_proxy_check: meta.checkedProxyResult }
-          : updated;
-      setProfiles((prev) =>
-        prev.map((p) => (p.id === profileId ? merged : p)),
-      );
-      if (merged.block_agent_access) {
-        setSettings((prev) =>
-          prev.default_agent_profile_id === profileId
-            ? { ...prev, default_agent_profile_id: null }
-            : prev,
-        );
-      }
-      const isProfileRunning = runtimeById[profileId]?.state === "running";
-      notify(
-        "success",
-        "Профиль обновлён",
-        isProfileRunning && meta.personaChanged
-          ? `${merged.name} · изменения применятся после перезапуска`
-          : merged.name,
-      );
-    },
-    [notify, runtimeById],
-  );
-
-  const handleUpdateProfile = useCallback(
-    async (
-      profileId: string,
-      patch: ProfileUpdateInput,
-      silent = false,
-    ): Promise<Profile | null> => {
-      try {
-        const updated = await api.updateProfile(profileId, patch);
-        // Update the ref now: queued follow-up edits read it before React re-renders.
-        profilesRef.current = profilesRef.current.map((p) =>
-          p.id === profileId ? updated : p,
-        );
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === profileId ? updated : p)),
-        );
-        if (!silent) {
-          notify("success", "Изменения сохранены", updated.name);
-        }
-        return updated;
-      } catch (err) {
-        notify("error", "Ошибка сохранения профиля", formatError(err));
-        return null;
-      }
-    },
-    [notify],
-  );
-
-  const handleProfileReplaced = useCallback((updated: Profile) => {
-    setProfiles((prev) =>
-      prev.map((p) => (p.id === updated.id ? updated : p)),
-    );
-  }, []);
-
-  const handleStartProfile = useCallback(
-    async (profileId: string) => {
-      const optimisticStamp = touchRuntime(profileId);
-      setRuntimeById((prev) => ({
-        ...prev,
-        [profileId]: {
-          profile_id: profileId,
-          state: "starting",
-          pid: prev[profileId]?.pid ?? null,
-          debug_port: prev[profileId]?.debug_port ?? null,
-          relay_port: prev[profileId]?.relay_port ?? null,
-          needs_restart: false,
-          keep_open: prev[profileId]?.keep_open ?? false,
-          started_at: prev[profileId]?.started_at ?? null,
-          error: null,
-        },
-      }));
-      try {
-        const outcome = await api.startProfile(profileId, false);
-        const view = outcome.runtime;
-        // A status event that arrived during startup is newer than this reply (for example a quick Stopped).
-        if (
-          (runtimeTouchedAtRef.current[profileId] ?? 0) === optimisticStamp
-        ) {
-          touchRuntime(profileId);
-          setRuntimeById((prev) => ({ ...prev, [profileId]: view }));
-        }
-        if (outcome.warning) {
-          notify("warning", "Часовой пояс прокси не определён", outcome.warning);
-        }
-        // Refresh profiles silently so auto-synced GeoIP (flag, IP, timezone, locale) reflects immediately.
-        const freshProfiles = await api
-          .listProfiles({ include_trashed: true })
-          .catch(() => null);
-        if (freshProfiles) {
-          setProfiles(freshProfiles);
-        }
-      } catch (err) {
-        const msg = formatError(err);
-        touchRuntime(profileId);
-        setRuntimeById((prev) => ({
-          ...prev,
-          [profileId]: {
-            profile_id: profileId,
-            state: "error",
-            pid: null,
-            debug_port: null,
-            relay_port: null,
-            needs_restart: false,
-            keep_open: prev[profileId]?.keep_open ?? false,
-            started_at: null,
-            error: msg,
-          },
-        }));
-        notify("error", "Не удалось запустить профиль", msg);
-      }
-    },
-    [notify, touchRuntime],
-  );
-
-  const handleStopProfile = useCallback(
-    async (profileId: string) => {
-      touchRuntime(profileId);
-      setRuntimeById((prev) => ({
-        ...prev,
-        [profileId]: {
-          ...(prev[profileId] ?? {
-            profile_id: profileId,
-            pid: null,
-            debug_port: null,
-            relay_port: null,
-            needs_restart: false,
-            keep_open: false,
-            started_at: null,
-            error: null,
-          }),
-          state: "stopping",
-        },
-      }));
-      try {
-        const view = await api.stopProfile(profileId);
-        touchRuntime(profileId);
-        setRuntimeById((prev) => ({
-          ...prev,
-          [profileId]: view ?? {
-            profile_id: profileId,
-            state: "stopped",
-            pid: null,
-            debug_port: null,
-            relay_port: null,
-            needs_restart: false,
-            keep_open: prev[profileId]?.keep_open ?? false,
-            started_at: null,
-            error: null,
-          },
-        }));
-      } catch (err) {
-        notify("error", "Ошибка остановки профиля", formatError(err));
-        const requestedAt = ++runtimeClockRef.current;
-        const fresh = await api.getRuntimeViews().catch(() => null);
-        if (fresh) applyRuntimeSnapshot(fresh, requestedAt);
-      }
-    },
-    [notify, touchRuntime, applyRuntimeSnapshot],
-  );
-
-  const handleFocusProfile = useCallback(
-    async (profileId: string) => {
-      try {
-        await api.focusProfile(profileId);
-      } catch (err) {
-        notify("error", "Не удалось вывести окно на передний план", formatError(err));
-      }
-    },
-    [notify],
-  );
-
-  const handleCloneProfile = useCallback(
-    async (profileId: string, newName: string, mode: CloneMode) => {
-      const cloned = await api.cloneProfile(profileId, newName, mode);
-      setProfiles((prev) => [cloned, ...prev]);
-      notify(
-        "success",
-        "Профиль клонирован",
-        mode === "with_session_data"
-          ? `${cloned.name} (с cookies и сессией)`
-          : `${cloned.name} (новый отпечаток)`,
-      );
-    },
-    [notify],
-  );
-
-  const handleTrashProfile = useCallback(
-    async (profile: Profile) => {
-      try {
-        const trashed = await api.trashProfile(profile.id);
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === profile.id ? trashed : p)),
-        );
-        setSettings((prev) =>
-          prev.default_agent_profile_id === profile.id
-            ? { ...prev, default_agent_profile_id: null }
-            : prev,
-        );
-        if (editingProfileId === profile.id) {
-          setEditingProfileId(null);
-        }
-        notify("info", "Перемещено в корзину", profile.name);
-      } catch (err) {
-        notify("error", "Не удалось переместить в корзину", formatError(err));
-      }
-    },
-    [notify, editingProfileId],
-  );
-
-  const handleRestoreProfile = useCallback(
-    async (profile: Profile) => {
-      try {
-        const restored = await api.restoreProfile(profile.id);
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === profile.id ? restored : p)),
-        );
-        if (restored.group_name) {
-          // The folder may have been removed while the profile sat in the trash.
-          const freshGroups = await api.listGroups().catch(() => null);
-          if (freshGroups) setGroups(freshGroups);
-        }
-        notify("success", "Профиль восстановлен", profile.name);
-      } catch (err) {
-        notify("error", "Не удалось восстановить профиль", formatError(err));
-      }
-    },
-    [notify],
-  );
-
-  const handlePurgeProfile = useCallback(
-    async (profile: Profile) => {
-      try {
-        await api.purgeProfile(profile.id);
-        setProfiles((prev) => prev.filter((p) => p.id !== profile.id));
-        if (editingProfileId === profile.id) {
-          setEditingProfileId(null);
-        }
-        notify("info", "Профиль удалён навсегда", profile.name);
-      } catch (err) {
-        notify("error", "Не удалось удалить профиль", formatError(err));
-      }
-    },
-    [notify, editingProfileId],
-  );
-
-  // Groups
-  const handleCreateGroup = useCallback(
-    async (name: string) => {
-      try {
-        const created = await api.createGroup(name);
-        setGroups((prev) => [...prev, created]);
-        notify("success", "Папка создана", created.name);
-      } catch (err) {
-        notify("error", "Не удалось создать папку", formatError(err));
-      }
-    },
-    [notify],
-  );
-
-  const handleRenameGroup = useCallback(
-    async (oldName: string, newName: string) => {
-      try {
-        await api.renameGroup(oldName, newName);
-        setGroups((prev) =>
-          prev.map((g) => (g.name === oldName ? { ...g, name: newName } : g)),
-        );
-        setProfiles((prev) =>
-          prev.map((p) =>
-            p.group_name === oldName ? { ...p, group_name: newName } : p,
-          ),
-        );
-        if (selectedGroup === oldName) setSelectedGroup(newName);
-        notify("success", "Папка переименована", `${oldName} → ${newName}`);
-      } catch (err) {
-        notify("error", "Не удалось переименовать папку", formatError(err));
-      }
-    },
-    [notify, selectedGroup],
-  );
-
-  const handleDeleteGroup = useCallback(
-    async (name: string) => {
-      try {
-        await api.deleteGroup(name);
-        setGroups((prev) => prev.filter((g) => g.name !== name));
-        setProfiles((prev) =>
-          prev.map((p) => (p.group_name === name ? { ...p, group_name: "" } : p)),
-        );
-        if (selectedGroup === name) setSelectedGroup(null);
-        notify("info", "Папка удалена", "Профили перенесены в общий список");
-      } catch (err) {
-        notify("error", "Не удалось удалить папку", formatError(err));
-      }
-    },
-    [notify, selectedGroup],
-  );
-
-  const handleRefreshRuntimes = useCallback(async () => {
-    const next = await api.listRuntimes();
-    setRuntimes(next);
-  }, []);
-
-  const handleRefreshExtensions = useCallback(async () => {
-    const next = await api.listExtensions();
-    setExtensions(next);
-  }, []);
-
-  const handleDeleteExtension = useCallback(
-    async (ext: ExtensionRecord) => {
-      try {
-        await api.deleteExtension(ext.id);
-        setExtensions((prev) => prev.filter((item) => item.id !== ext.id));
-        setProfiles((prev) =>
-          prev.map((p) =>
-            p.extensions.includes(ext.id)
-              ? { ...p, extensions: p.extensions.filter((id) => id !== ext.id) }
-              : p,
-          ),
-        );
-        notify("info", "Расширение удалено", ext.name);
-      } catch (err) {
-        notify("error", "Не удалось удалить расширение", formatError(err));
-      }
-    },
-    [notify],
-  );
-
-  // Fast clicks on several extensions of one profile run one after another,
-  // each starting from the profile as the previous click left it.
-  const handleToggleProfileExtension = useCallback(
-    async (profile: Profile, extensionId: string, enabled: boolean) => {
-      const queue = extensionQueueRef.current;
-      const previous = queue.get(profile.id) ?? Promise.resolve();
-      const task = previous.then(async () => {
-        const current =
-          profilesRef.current.find((p) => p.id === profile.id) ?? profile;
-        const nextExts = enabled
-          ? current.extensions.includes(extensionId)
-            ? current.extensions
-            : [...current.extensions, extensionId]
-          : current.extensions.filter((id) => id !== extensionId);
-        await handleUpdateProfile(profile.id, { extensions: nextExts }, true);
-      });
-      queue.set(
-        profile.id,
-        task.catch(() => {}),
-      );
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    try {
       await task;
-    },
-    [handleUpdateProfile],
-  );
+    } finally {
+      pendingSettingsSavesRef.current -= 1;
+    }
+  }, [bumpSyncEpoch]);
 
-  const handleBatchSetExtensionForProfiles = useCallback(
-    async (
-      extensionId: string,
-      targetProfiles: Profile[],
-      enabled: boolean,
-    ) => {
-      const updatedMap = new Map<string, Profile>();
-      let failed = 0;
-      for (const profile of targetProfiles) {
-        const nextExts = enabled
-          ? profile.extensions.includes(extensionId)
-            ? profile.extensions
-            : [...profile.extensions, extensionId]
-          : profile.extensions.filter((id) => id !== extensionId);
-        try {
-          const updated = await api.updateProfile(profile.id, {
-            extensions: nextExts,
-          });
-          updatedMap.set(updated.id, updated);
-        } catch {
-          failed += 1;
-        }
-      }
-      if (updatedMap.size > 0) {
-        setProfiles((prev) => prev.map((p) => updatedMap.get(p.id) ?? p));
-      }
-      if (failed > 0) {
-        notify(
-          "warning",
-          "Часть профилей не обновлена",
-          `Обновлено: ${updatedMap.size}, ошибок: ${failed}`,
-        );
-      } else if (updatedMap.size > 0) {
-        notify(
-          "success",
-          enabled
-            ? "Расширение подключено ко всем профилям"
-            : "Расширение отключено у всех профилей",
-          `Обновлено профилей: ${updatedMap.size}`,
-        );
-      }
-    },
-    [notify],
-  );
+  const handleCreateProfile = useCallback(async (input: T.ProfileCreateInput): Promise<T.Profile> => {
+    bumpSyncEpoch();
+    const raw = await api.createProfile(input);
+    const created = input.last_proxy_check && !raw.last_proxy_check ? { ...raw, last_proxy_check: input.last_proxy_check } : raw;
+    bumpSyncEpoch();
+    setProfiles((prev) => [created, ...prev]);
+    if (activeSection === "trash" || activeSection === "extensions") setActiveSection("all");
+    notify("success", "Профиль создан", created.name);
+    return created;
+  }, [activeSection, bumpSyncEpoch, notify]);
 
-  const hasActiveFilters = Boolean(
-    searchQuery.trim() || selectedGroup || selectedTag || activeSection !== "all",
-  );
+  const handleEditProfileSave = useCallback(async (
+    profileId: string, patch: T.ProfileUpdateInput, meta: { personaChanged: boolean; checkedProxyResult?: T.ProxyCheckResult | null },
+  ) => {
+    bumpSyncEpoch();
+    const updated = await api.updateProfile(profileId, patch);
+    const merged = meta.checkedProxyResult !== undefined ? { ...updated, last_proxy_check: meta.checkedProxyResult } : updated;
+    bumpSyncEpoch();
+    setProfiles((prev) => prev.map((p) => (p.id === profileId ? merged : p)));
+    if (merged.block_agent_access) setSettings((prev) => (prev.default_agent_profile_id === profileId ? { ...prev, default_agent_profile_id: null } : prev));
+    const running = runtimeById[profileId]?.state === "running";
+    notify("success", "Профиль обновлён", running && meta.personaChanged ? `${merged.name} · изменения применятся после перезапуска` : merged.name);
+  }, [bumpSyncEpoch, notify, runtimeById]);
+
+  const handleStartProfile = useCallback(async (profileId: string) => {
+    const stamp = touchRuntime(profileId);
+    setRuntimeById((prev) => ({ ...prev, [profileId]: makeView(profileId, "starting", prev[profileId]) }));
+    try {
+      const outcome = await api.startProfile(profileId, false);
+      if ((runtimeTouchedAtRef.current[profileId] ?? 0) === stamp) {
+        touchRuntime(profileId);
+        setRuntimeById((prev) => ({ ...prev, [profileId]: outcome.runtime }));
+      }
+      if (outcome.warning) notify("warning", "Часовой пояс прокси не определён", outcome.warning);
+      const freshEpoch = syncEpochRef.current;
+      const fresh = await api.listProfiles({ include_trashed: true }).catch(() => null);
+      if (fresh && syncEpochRef.current === freshEpoch) setProfiles(fresh);
+    } catch (err) {
+      const msg = formatError(err);
+      touchRuntime(profileId);
+      setRuntimeById((prev) => ({ ...prev, [profileId]: makeView(profileId, "error", prev[profileId], msg) }));
+      notify("error", "Не удалось запустить профиль", msg);
+    }
+  }, [notify, touchRuntime]);
+
+  const handleStopProfile = useCallback(async (profileId: string) => {
+    touchRuntime(profileId);
+    setRuntimeById((prev) => ({ ...prev, [profileId]: makeView(profileId, "stopping", prev[profileId]) }));
+    try {
+      const view = await api.stopProfile(profileId);
+      touchRuntime(profileId);
+      setRuntimeById((prev) => ({ ...prev, [profileId]: view ?? makeView(profileId, "stopped", prev[profileId]) }));
+    } catch (err) {
+      notify("error", "Ошибка остановки профиля", formatError(err));
+      const requestedAt = ++runtimeClockRef.current;
+      const fresh = await api.getRuntimeViews().catch(() => null);
+      if (fresh) applyRuntimeSnapshot(fresh, requestedAt);
+    }
+  }, [notify, touchRuntime, applyRuntimeSnapshot]);
+
+  const handleCloneProfile = useCallback(async (profileId: string, newName: string, mode: T.CloneMode) => {
+    bumpSyncEpoch();
+    const cloned = await api.cloneProfile(profileId, newName, mode);
+    bumpSyncEpoch();
+    setProfiles((prev) => [cloned, ...prev]);
+    notify("success", "Профиль клонирован", `${cloned.name} (${mode === "with_session_data" ? "с cookies и сессией" : "новый отпечаток"})`);
+  }, [bumpSyncEpoch, notify]);
+
+  const enqueueProfileExtensionUpdate = useCallback(async (
+    profileId: string,
+    fallbackProfile: T.Profile,
+    extensionId: string,
+    enabled: boolean,
+  ): Promise<T.Profile | null> => {
+    const queue = extensionQueueRef.current;
+    let updatedProfile: T.Profile | null = null;
+    const prev = queue.get(profileId) ?? Promise.resolve();
+    const task = prev.then(async () => {
+      const cur = profilesRef.current.find((p) => p.id === profileId) ?? fallbackProfile;
+      const nextExtensions = toggleExt(cur.extensions, extensionId, enabled);
+      if (
+        nextExtensions.length === cur.extensions.length &&
+        nextExtensions.every((id, idx) => id === cur.extensions[idx])
+      ) {
+        return;
+      }
+      bumpSyncEpoch();
+      const updated = await api.updateProfile(profileId, { extensions: nextExtensions });
+      bumpSyncEpoch();
+      profilesRef.current = profilesRef.current.map((p) => (p.id === profileId ? updated : p));
+      setProfiles((list) => list.map((p) => (p.id === profileId ? updated : p)));
+      updatedProfile = updated;
+    });
+    const tail = task.catch(() => {});
+    queue.set(profileId, tail);
+    try {
+      await task;
+      return updatedProfile;
+    } finally {
+      if (queue.get(profileId) === tail) queue.delete(profileId);
+    }
+  }, [bumpSyncEpoch]);
+
+  const handleToggleProfileExtension = useCallback(async (profile: T.Profile, extensionId: string, enabled: boolean): Promise<boolean> => {
+    return runAction("Ошибка сохранения профиля", async () => {
+      await enqueueProfileExtensionUpdate(profile.id, profile, extensionId, enabled);
+    });
+  }, [enqueueProfileExtensionUpdate, runAction]);
+
+  const handleBatchSetExtensionForProfiles = useCallback(async (extensionId: string, targets: T.Profile[], enabled: boolean): Promise<string[]> => {
+    const updatedIds: string[] = [];
+    let failed = 0;
+    for (const p of targets) {
+      try {
+        const u = await enqueueProfileExtensionUpdate(p.id, p, extensionId, enabled);
+        if (u) updatedIds.push(u.id);
+      } catch {
+        failed += 1;
+      }
+    }
+    if (failed > 0) notify("warning", "Часть профилей не обновлена", `Обновлено: ${updatedIds.length}, ошибок: ${failed}`);
+    else if (updatedIds.length > 0) notify("success", enabled ? "Расширение подключено ко всем профилям" : "Расширение отключено у всех профилей", `Обновлено профилей: ${updatedIds.length}`);
+    return updatedIds;
+  }, [enqueueProfileExtensionUpdate, notify]);
+
+  const hasActiveFilters = Boolean(searchQuery.trim() || selectedGroup || selectedTag || activeSection !== "all");
 
   return (
-    <div
-      style={{ color: "var(--text-primary)" }}
-      className="lg-canvas h-screen w-screen flex overflow-hidden"
-    >
-      {/* Left Panel: Floating macOS Tahoe Liquid Glass Sidebar */}
+    <div className="lg-canvas h-screen w-screen flex overflow-hidden text-[var(--text-primary)]">
       <Sidebar
-        activeSection={activeSection}
-        selectedGroup={selectedGroup}
-        selectedTag={selectedTag}
-        counts={counts}
-        groups={groups}
-        groupCounts={groupCounts}
-        tags={tags}
-        activeRuntime={activeRuntime}
-        isPreviewMode={isPreviewMode}
-        onSelectSection={(sec) => {
-          setActiveSection(sec);
+        activeSection={activeSection} selectedGroup={selectedGroup} selectedTag={selectedTag}
+        counts={counts} groups={groups} groupCounts={groupCounts} tags={tags}
+        activeRuntime={activeRuntime} isPreviewMode={!isTauriRuntime()}
+        onSelectSection={setActiveSection} onSelectGroup={setSelectedGroup} onSelectTag={setSelectedTag}
+        onCreateGroup={async (name) => {
+          await runAction("Не удалось создать папку", async () => {
+            bumpSyncEpoch();
+            const created = await api.createGroup(name);
+            bumpSyncEpoch();
+            setGroups((prev) => [...prev, created]);
+            notify("success", "Папка создана", created.name);
+          });
         }}
-        onSelectGroup={setSelectedGroup}
-        onSelectTag={setSelectedTag}
-        onCreateGroup={handleCreateGroup}
-        onRenameGroup={handleRenameGroup}
-        onDeleteGroup={handleDeleteGroup}
+        onRenameGroup={async (oldName, newName) => {
+          await runAction("Не удалось переименовать папку", async () => {
+            bumpSyncEpoch();
+            await api.renameGroup(oldName, newName);
+            bumpSyncEpoch();
+            setGroups((prev) => prev.map((g) => (g.name === oldName ? { ...g, name: newName } : g)));
+            setProfiles((prev) => prev.map((p) => (p.group_name === oldName ? { ...p, group_name: newName } : p)));
+            if (selectedGroup === oldName) setSelectedGroup(newName);
+            notify("success", "Папка переименована", `${oldName} → ${newName}`);
+          });
+        }}
+        onDeleteGroup={async (name) => {
+          await runAction("Не удалось удалить папку", async () => {
+            bumpSyncEpoch();
+            await api.deleteGroup(name);
+            bumpSyncEpoch();
+            setGroups((prev) => prev.filter((g) => g.name !== name));
+            setProfiles((prev) => prev.map((p) => (p.group_name === name ? { ...p, group_name: "" } : p)));
+            if (selectedGroup === name) setSelectedGroup(null);
+            notify("info", "Папка удалена", "Профили перенесены в общий список");
+          });
+        }}
       />
 
-      {/* Center Panel: Top Toolbar (56px) + Profile or Extensions Workspace */}
       <main className="flex-1 min-w-0 h-full flex flex-col">
         <Toolbar
-          title={toolbarTitle}
-          subtitle={toolbarSubtitle}
+          title={toolbarTitle} subtitle={toolbarSubtitle}
           count={isExtensionsView ? filteredExtensionsCount : filteredProfiles.length}
-          searchQuery={searchQuery}
-          searchPlaceholder={
-            isExtensionsView ? "Поиск расширений…" : undefined
-          }
-          viewMode={viewMode}
-          showViewSwitcher={!isExtensionsView}
-          searchInputRef={searchInputRef}
-          onSearchChange={setSearchQuery}
-          onViewModeChange={setViewMode}
-          onNewProfile={() => {
-            setEditingProfileId(null);
-            setCreateOpen(true);
-          }}
-          onOpenSettings={() => {
-            setSettingsTab("general");
-            setSettingsOpen(true);
-          }}
+          searchQuery={searchQuery} searchPlaceholder={isExtensionsView ? "Поиск расширений…" : undefined}
+          viewMode={viewMode} showViewSwitcher={!isExtensionsView} searchInputRef={searchInputRef}
+          onSearchChange={setSearchQuery} onViewModeChange={setViewMode}
+          newProfileDisabled={loading}
+          onNewProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
+          onOpenSettings={() => { setSettingsTab("general"); setSettingsOpen(true); }}
         />
 
         {loading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
-            <Loader2
-              className="w-6 h-6 animate-spin"
-              style={{ color: "var(--accent)" }}
-            />
-            <span className="text-[13px] font-medium">
-              Загрузка профилей AntiDebrowser…
-            </span>
+            <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
+            <span className="text-[13px] font-medium">Загрузка профилей AntiDebrowser…</span>
           </div>
         ) : isExtensionsView ? (
           <ExtensionsWorkspace
-            extensions={extensions}
-            profiles={profiles}
-            runtimeById={runtimeById}
-            searchQuery={searchQuery}
+            extensions={extensions} profiles={profiles} runtimeById={runtimeById} searchQuery={searchQuery}
             onResetSearch={() => setSearchQuery("")}
-            onExtensionsChanged={handleRefreshExtensions}
-            onDeleteExtension={handleDeleteExtension}
+            onExtensionsChanged={async () => setExtensions(await api.listExtensions())}
+            onDeleteExtension={(ext) => runAction("Не удалось удалить расширение", async () => {
+              bumpSyncEpoch();
+              await api.deleteExtension(ext.id);
+              bumpSyncEpoch();
+              setExtensions((prev) => prev.filter((i) => i.id !== ext.id));
+              setProfiles((prev) => prev.map((p) => (p.extensions.includes(ext.id) ? { ...p, extensions: p.extensions.filter((id) => id !== ext.id) } : p)));
+              notify("info", "Расширение удалено", ext.name);
+            })}
             onToggleProfileExtension={handleToggleProfileExtension}
             onBatchSetExtensionForProfiles={handleBatchSetExtensionForProfiles}
             onNotify={notify}
           />
         ) : (
           <ProfileList
-            profiles={filteredProfiles}
-            runtimeById={runtimeById}
-            defaultAgentProfileId={settings.default_agent_profile_id}
-            viewMode={viewMode}
-            isTrashView={activeSection === "trash"}
-            hasActiveFilters={hasActiveFilters}
+            profiles={filteredProfiles} runtimeById={runtimeById} defaultAgentProfileId={settings.default_agent_profile_id}
+            viewMode={viewMode} isTrashView={activeSection === "trash"} hasActiveFilters={hasActiveFilters}
             onStartProfile={(id) => void handleStartProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
-            onFocusProfile={(id) => void handleFocusProfile(id)}
-            onEditProfile={(p) => {
-              setCreateOpen(false);
-              setEditingProfileId(p.id);
-            }}
-            onCloneProfile={(p) => setCloneTarget(p)}
-            onTrashProfile={(p) => void handleTrashProfile(p)}
-            onRestoreProfile={(p) => void handleRestoreProfile(p)}
-            onPurgeProfile={(p) => void handlePurgeProfile(p)}
-            onResetFilters={() => {
-              setSearchQuery("");
-              setSelectedGroup(null);
-              setSelectedTag(null);
-              setActiveSection("all");
-            }}
-            onCreateProfile={() => {
-              setEditingProfileId(null);
-              setCreateOpen(true);
-            }}
+            onFocusProfile={(id) => void runAction("Не удалось вывести окно на передний план", () => api.focusProfile(id))}
+            onEditProfile={(p) => { setCreateOpen(false); setEditingProfileId(p.id); }}
+            onCloneProfile={setCloneTarget}
+            onTrashProfile={(p) => void runAction("Не удалось переместить в корзину", async () => {
+              bumpSyncEpoch();
+              const trashed = await api.trashProfile(p.id);
+              bumpSyncEpoch();
+              setProfiles((prev) => prev.map((x) => (x.id === p.id ? trashed : x)));
+              setSettings((prev) => (prev.default_agent_profile_id === p.id ? { ...prev, default_agent_profile_id: null } : prev));
+              if (editingProfileId === p.id) setEditingProfileId(null);
+              notify("info", "Перемещено в корзину", p.name);
+            })}
+            onRestoreProfile={(p) => void runAction("Не удалось восстановить профиль", async () => {
+              bumpSyncEpoch();
+              const restored = await api.restoreProfile(p.id);
+              bumpSyncEpoch();
+              setProfiles((prev) => prev.map((x) => (x.id === p.id ? restored : x)));
+              if (restored.group_name) {
+                const grpEpoch = syncEpochRef.current;
+                const fg = await api.listGroups().catch(() => null);
+                if (fg && syncEpochRef.current === grpEpoch) setGroups(fg);
+              }
+              notify("success", "Профиль восстановлен", p.name);
+            })}
+            onPurgeProfile={(p) => void runAction("Не удалось удалить профиль", async () => {
+              bumpSyncEpoch();
+              await api.purgeProfile(p.id);
+              bumpSyncEpoch();
+              setProfiles((prev) => prev.filter((x) => x.id !== p.id));
+              if (editingProfileId === p.id) setEditingProfileId(null);
+              notify("info", "Профиль удалён навсегда", p.name);
+            })}
+            onResetFilters={() => { setSearchQuery(""); setSelectedGroup(null); setSelectedTag(null); setActiveSection("all"); }}
+            onCreateProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
           />
         )}
       </main>
 
-      {/* Modals (Apple Sheet) */}
       {(createOpen || editingProfile) && (
         <ProfileFormModal
           key={editingProfile ? editingProfile.id : "create-new"}
@@ -997,20 +621,27 @@ export function App() {
           defaultWebRtcPolicy={settings.default_webrtc_policy}
           defaultAgentProfileId={settings.default_agent_profile_id}
           onSetDefaultAgentProfile={handleSetDefaultAgentProfile}
-          onClose={() => {
-            setCreateOpen(false);
-            setEditingProfileId(null);
-          }}
+          onClose={() => { setCreateOpen(false); setEditingProfileId(null); }}
           onCreate={handleCreateProfile}
           onUpdate={handleEditProfileSave}
-          onProfileReplaced={handleProfileReplaced}
+          onProfileReplaced={(u) => { bumpSyncEpoch(); setProfiles((prev) => prev.map((p) => (p.id === u.id ? u : p))); }}
+          onProxyCheckPersisted={(profileId, checkedProxy, res) => {
+            bumpSyncEpoch();
+            setProfiles((prev) =>
+              prev.map((p) =>
+                p.id === profileId && proxiesEqual(p.proxy, checkedProxy)
+                  ? {
+                      ...p,
+                      last_proxy_check: res,
+                      proxy_error: res.status === "failed" ? res.diagnostic_message : null,
+                    }
+                  : p,
+              ),
+            );
+          }}
           onOpenExtensionsWorkspace={() => {
-            setCreateOpen(false);
-            setEditingProfileId(null);
-            setSelectedGroup(null);
-            setSelectedTag(null);
-            setSearchQuery("");
-            setActiveSection("extensions");
+            setCreateOpen(false); setEditingProfileId(null); setSelectedGroup(null);
+            setSelectedTag(null); setSearchQuery(""); setActiveSection("extensions");
           }}
           onNotify={notify}
         />
@@ -1018,9 +649,10 @@ export function App() {
 
       {cloneTarget && (
         <CloneProfileModal
+          key={cloneTarget.id}
           profile={cloneTarget}
-          isRunning={runtimeById[cloneTarget.id]?.state === "running"}
-          onClose={() => setCloneTarget(null)}
+          isRunning={["running", "starting", "stopping"].includes(runtimeById[cloneTarget.id]?.state ?? "stopped")}
+          onClose={() => setCloneTarget((cur) => (cur?.id === cloneTarget.id ? null : cur))}
           onClone={handleCloneProfile}
         />
       )}
@@ -1031,14 +663,15 @@ export function App() {
           settings={settings}
           runtimes={runtimes}
           downloadProgress={downloadProgress}
+          downloadingKind={downloadingKind}
           onClose={() => setSettingsOpen(false)}
           onSaveSettings={handleSaveSettings}
-          onRefreshRuntimes={handleRefreshRuntimes}
+          onDownloadRuntime={handleDownloadRuntime}
+          onSetCustomChromiumPath={handleSetCustomChromiumPath}
           onNotify={notify}
         />
       )}
 
-      {/* Floating Toasts */}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );

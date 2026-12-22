@@ -14,8 +14,14 @@ interface ToolbarProps {
   onSearchChange: (q: string) => void;
   onViewModeChange: (mode: ViewMode) => void;
   onNewProfile: () => void;
+  newProfileDisabled?: boolean;
   onOpenSettings: () => void;
 }
+
+const VIEW_MODES: Array<{ id: ViewMode; label: string; icon: typeof LayoutGrid }> = [
+  { id: "cards", label: "Карточки", icon: LayoutGrid },
+  { id: "table", label: "Таблица", icon: List },
+];
 
 export function Toolbar({
   title,
@@ -29,6 +35,7 @@ export function Toolbar({
   onSearchChange,
   onViewModeChange,
   onNewProfile,
+  newProfileDisabled = false,
   onOpenSettings,
 }: ToolbarProps) {
   return (
@@ -36,19 +43,12 @@ export function Toolbar({
       data-tauri-drag-region
       className="h-[58px] shrink-0 px-5 flex items-center justify-between gap-3 select-none"
     >
-      {/* Left: Section title + calm count */}
-      <div
-        data-tauri-drag-region
-        className="flex items-center gap-2 min-w-0 shrink-0 max-w-[42%]"
-      >
+      <div data-tauri-drag-region className="flex items-center gap-2 min-w-0 shrink-0 max-w-[42%]">
         <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--text-primary)] truncate pointer-events-none">
           {title}
         </h1>
         <span
-          style={{
-            backgroundColor: "var(--bg-segmented)",
-            color: "var(--text-secondary)",
-          }}
+          style={{ backgroundColor: "var(--bg-segmented)", color: "var(--text-secondary)" }}
           className="px-2 py-[2px] rounded-full text-[11.5px] font-medium tabular-nums shrink-0 pointer-events-none"
         >
           {count}
@@ -60,12 +60,7 @@ export function Toolbar({
         )}
       </div>
 
-      {/* Right: Unified 32px Liquid Glass Capsules */}
-      <div
-        data-tauri-drag-region
-        className="flex items-center justify-end gap-2 min-w-0 flex-1"
-      >
-        {/* Glass Search Capsule (⌘K) */}
+      <div data-tauri-drag-region className="flex items-center justify-end gap-2 min-w-0 flex-1">
         <div className="relative min-w-[130px] flex-1 max-w-[248px]">
           <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
           <input
@@ -87,10 +82,7 @@ export function Toolbar({
             </button>
           ) : (
             <kbd
-              style={{
-                backgroundColor: "var(--bg-segmented)",
-                color: "var(--text-tertiary)",
-              }}
+              style={{ backgroundColor: "var(--bg-segmented)", color: "var(--text-tertiary)" }}
               className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-[1px] rounded-full text-[10px] font-medium font-sans"
             >
               ⌘K
@@ -98,37 +90,24 @@ export function Toolbar({
           )}
         </div>
 
-        {/* Glass Segmented View Toggle: Cards / Table */}
         {showViewSwitcher && (
-          <div
-            className="lg-segmented h-[32px] inline-flex items-center shrink-0"
-            role="group"
-            aria-label="Режим отображения"
-          >
-            <button
-              type="button"
-              onClick={() => onViewModeChange("cards")}
-              title="Карточки"
-              data-active={viewMode === "cards" ? "true" : "false"}
-              className="lg-segmented-item h-full inline-flex items-center gap-1.5 px-2.5 text-[12px]"
-            >
-              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden xl:inline">Карточки</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onViewModeChange("table")}
-              title="Таблица"
-              data-active={viewMode === "table" ? "true" : "false"}
-              className="lg-segmented-item h-full inline-flex items-center gap-1.5 px-2.5 text-[12px]"
-            >
-              <List className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden xl:inline">Таблица</span>
-            </button>
+          <div className="lg-segmented h-[32px] inline-flex items-center shrink-0" role="group" aria-label="Режим отображения">
+            {VIEW_MODES.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onViewModeChange(id)}
+                title={label}
+                data-active={viewMode === id ? "true" : "false"}
+                className="lg-segmented-item h-full inline-flex items-center gap-1.5 px-2.5 text-[12px]"
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden xl:inline">{label}</span>
+              </button>
+            ))}
           </div>
         )}
 
-        {/* Circular Glass Settings Button (32×32) */}
         <button
           type="button"
           onClick={onOpenSettings}
@@ -139,9 +118,9 @@ export function Toolbar({
           <Settings className="w-[15px] h-[15px]" />
         </button>
 
-        {/* Primary Glass CTA: New Profile (⌘N) */}
         <button
           type="button"
+          disabled={newProfileDisabled}
           onClick={onNewProfile}
           title="Новый профиль (⌘N)"
           className="lg-btn-primary lg-btn-md shrink-0"
