@@ -459,4 +459,11 @@ export const mockApi = {
     mcpClients = mcpClients.map((c) => (c.id === id ? { ...c, installed: false, command_matches: false, current_command: null } : c));
     return clone(mcpClients.find((c) => c.id === id)!);
   },
+
+  async checkForUpdate(): Promise<T.UpdateCheckResult> {
+    return { available: false, current_version: "0.1.0", version: null, notes: null, pub_date: null };
+  },
+  async installAvailableUpdate(): Promise<void> {
+    throw new Error("Обновление уже не требуется");
+  },
 };
