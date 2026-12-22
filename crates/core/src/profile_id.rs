@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::process_macos::strip_windows_verbatim_prefix;
+
 pub const MAX_PROFILE_ID_LEN: usize = 128;
 
 #[derive(Debug, Error)]
@@ -86,7 +88,7 @@ fn resolve_profile_dir_inner(
     match std::fs::symlink_metadata(&candidate) {
         Ok(meta) => {
             let resolved = match std::fs::canonicalize(&candidate) {
-                Ok(p) => p,
+                Ok(p) => strip_windows_verbatim_prefix(p),
                 Err(_) if meta.file_type().is_symlink() => {
                     return Err(ProfileIdError::PathEscapesRoot { path: candidate, root });
                 }
@@ -127,7 +129,7 @@ fn canonicalize_or_normalize_root(profiles_root: &Path) -> Result<PathBuf, Profi
         std::env::current_dir()?.join(profiles_root)
     };
     if abs.exists() {
-        return Ok(std::fs::canonicalize(&abs)?);
+        return Ok(strip_windows_verbatim_prefix(std::fs::canonicalize(&abs)?));
     }
 
     let mut normalized = PathBuf::new();
@@ -149,11 +151,15 @@ fn canonicalize_or_normalize_root(profiles_root: &Path) -> Result<PathBuf, Profi
         cursor = parent;
     }
 
-    let mut base = if cursor.exists() { std::fs::canonicalize(cursor)? } else { cursor.to_path_buf() };
+    let mut base = if cursor.exists() {
+        strip_windows_verbatim_prefix(std::fs::canonicalize(cursor)?)
+    } else {
+        strip_windows_verbatim_prefix(cursor.to_path_buf())
+    };
     for seg in missing.into_iter().rev() {
         base.push(seg);
     }
-    Ok(base)
+    Ok(strip_windows_verbatim_prefix(base))
 }
 
 #[cfg(test)]

@@ -34,11 +34,22 @@ pub const PATCHED_CHROMIUM_ARCHIVE_ROOT: &str = "aliasmode-chromium-155.0.8059.8
 pub const PATCHED_CHROMIUM_EXECUTABLE_REL: &str = "Chromium.app/Contents/MacOS/Chromium";
 pub const PATCHED_CHROMIUM_EXECUTABLE_SHA256: &str =
     "cb03f4622ea0dbbcb4fc0a5b8a2a3d63ed2e59f427230d4dcb6d494fdabf1744";
+pub const PATCHED_CHROMIUM_WIN_DOWNLOAD_URL: &str =
+    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v155.0.8059.85-aliasmode.5/aliasmode-chromium-155.0.8059.85-windows-x64.zip";
+pub const PATCHED_CHROMIUM_WIN_ARCHIVE_SHA256: &str =
+    "52ab2c6a616813bd95f5473fd73c492b7ee333ae4f0e57c4a366da956b2a7b8c";
+pub const PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE: u64 = 203_517_665;
+pub const PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT: &str = "aliasmode-chromium-155.0.8059.85-windows-x64";
+pub const PATCHED_CHROMIUM_WIN_EXECUTABLE_REL: &str = "chrome.exe";
 pub const PATCHED_CHROMIUM_DISPLAY_NAME: &str = "Patched Chromium 155 (C++ антидетект)";
 
 const KNOWN_APP_RELS: &[&str] = &[
     "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
     "Chromium.app/Contents/MacOS/Chromium",
+    "chrome.exe",
+    "chrome-win64/chrome.exe",
+    "chromium.exe",
+    "chrome-win/chrome.exe",
 ];
 const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ARCHIVE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,12 +134,17 @@ pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
     Ok(out)
 }
 
-/// Returns `true` for forbidden paths (AliasMode and branded `/Applications/Google Chrome.app`).
+/// Returns `true` for forbidden paths (AliasMode and branded Google Chrome on macOS/Windows).
 pub fn is_forbidden_runtime_path(path: &Path) -> bool {
-    let n = path.to_string_lossy().to_lowercase();
+    let n = path.to_string_lossy().replace('\\', "/").to_lowercase();
     n.contains("/applications/aliasmode.app")
         || n.contains("com.aliasmode.desktop")
         || n.contains("/applications/google chrome.app")
+        || n.contains("google/chrome/application/chrome.exe")
+        || n.contains("program files/google/chrome")
+        || n.contains("program files (x86)/google/chrome")
+        || n.contains("appdata/local/google/chrome")
+        || n.contains("aliasmode")
 }
 
 /// Discovers usable Chromium runtimes, prioritizing `PatchedChromium` above `ChromeForTesting` and `StockChromium`.
@@ -169,31 +185,43 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
 
     // 3. agent-browser & 4. Playwright cache
     if let Some(home) = dirs::home_dir() {
-        let ab = home.join(".local/share/agent-browser/current").join(KNOWN_APP_RELS[0]);
-        if ab.is_file() {
+        if let Some(ab) = find_known_app_in(&home.join(".local/share/agent-browser/current")) {
             push_candidate(&mut out, &mut seen, &ab, "agent-browser-cft".into(), Some("Chrome for Testing (agent-browser)".into()), RuntimeKind::ChromeForTesting, false);
         }
-        if let Ok(entries) = fs::read_dir(home.join("Library/Caches/ms-playwright")) {
-            let mut revs: Vec<(u64, String, PathBuf)> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let path = e.path();
-                    let name = path.is_dir().then(|| path.file_name()?.to_str().map(str::to_owned))??;
-                    let rev = name.strip_prefix("chromium-")?.parse::<u64>().unwrap_or(0);
-                    let bin = ["chrome-mac-arm64", "chrome-mac-x64", "chrome-mac"]
-                        .iter()
-                        .find_map(|sub| find_known_app_in(&path.join(sub)))?;
-                    Some((rev, name, bin))
-                })
-                .collect();
-            revs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, name, bin) in revs {
-                push_candidate(&mut out, &mut seen, &bin, format!("playwright-{name}"), Some(format!("Chrome for Testing ({name})")), RuntimeKind::ChromeForTesting, false);
+        let pw_root = if cfg!(target_os = "windows") {
+            dirs::cache_dir().map(|c| c.join("ms-playwright"))
+        } else {
+            Some(home.join("Library/Caches/ms-playwright"))
+        };
+        if let Some(pw_dir) = pw_root {
+            if let Ok(entries) = fs::read_dir(pw_dir) {
+                let subdirs: &[&str] = if cfg!(target_os = "windows") {
+                    &["chrome-win64", "chrome-win"]
+                } else {
+                    &["chrome-mac-arm64", "chrome-mac-x64", "chrome-mac"]
+                };
+                let mut revs: Vec<(u64, String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let name = path.is_dir().then(|| path.file_name()?.to_str().map(str::to_owned))??;
+                        let rev = name.strip_prefix("chromium-")?.parse::<u64>().unwrap_or(0);
+                        let bin = subdirs
+                            .iter()
+                            .find_map(|sub| find_known_app_in(&path.join(sub)))?;
+                        Some((rev, name, bin))
+                    })
+                    .collect();
+                revs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, name, bin) in revs {
+                    push_candidate(&mut out, &mut seen, &bin, format!("playwright-{name}"), Some(format!("Chrome for Testing ({name})")), RuntimeKind::ChromeForTesting, false);
+                }
             }
         }
     }
 
-    // 5. /Applications CfT and Stock Chromium
+    // 5. /Applications CfT and Stock Chromium (macOS)
+    #[cfg(target_os = "macos")]
     for (id, label, kind, rel) in [
         ("applications-cft", "Google Chrome for Testing", RuntimeKind::ChromeForTesting, KNOWN_APP_RELS[0]),
         ("applications-chromium", "Chromium", RuntimeKind::StockChromium, KNOWN_APP_RELS[1]),
@@ -446,16 +474,12 @@ async fn install_runtime_archive(
     Ok(make_runtime_info(runtime_id, display_name(&probed), probed, spec.kind, &final_bin, Some(exec_sha), true))
 }
 
-/// Downloads, two-layer SHA-256 verifies, and atomically installs Patched Chromium 155 (macOS arm64).
+/// Downloads, SHA-256 verifies, and atomically installs Patched Chromium 155 (macOS arm64 / Windows x64).
 pub async fn download_patched_chromium(
     data_dir: &Path,
     on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
 ) -> Result<RuntimeInfo, RuntimeError> {
-    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
-        return Err(RuntimeError::DownloadFailed("Patched Chromium 155 currently supports macOS Apple Silicon (arm64)".into()));
-    }
-    install_runtime_archive(
-        data_dir,
+    let spec = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         RuntimeInstallSpec {
             url: PATCHED_CHROMIUM_DOWNLOAD_URL,
             dir_name: PATCHED_CHROMIUM_DIR_NAME,
@@ -470,10 +494,29 @@ pub async fn download_patched_chromium(
             chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT,
             max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
             max_unpacked_bytes: MAX_UNPACKED_RUNTIME_BYTES,
-        },
-        on_progress,
-    )
-    .await
+        }
+    } else if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+        RuntimeInstallSpec {
+            url: PATCHED_CHROMIUM_WIN_DOWNLOAD_URL,
+            dir_name: PATCHED_CHROMIUM_DIR_NAME,
+            version: PATCHED_CHROMIUM_VERSION,
+            kind: RuntimeKind::PatchedChromium,
+            expected_archive_sha: Some(PATCHED_CHROMIUM_WIN_ARCHIVE_SHA256),
+            expected_archive_size: Some(PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE),
+            archive_root: Some(PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT),
+            executable_rel: Some(PATCHED_CHROMIUM_WIN_EXECUTABLE_REL),
+            expected_exec_sha: None,
+            throttle_progress: true,
+            chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT,
+            max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
+            max_unpacked_bytes: MAX_UNPACKED_RUNTIME_BYTES,
+        }
+    } else {
+        return Err(RuntimeError::DownloadFailed(
+            "Patched Chromium 155 currently supports macOS Apple Silicon (arm64) and Windows x64".into(),
+        ));
+    };
+    install_runtime_archive(data_dir, spec, on_progress).await
 }
 
 /// Downloads the latest stable Chrome for Testing, unpacks with `ditto`, and installs atomically.
@@ -542,12 +585,25 @@ pub fn prune_unused_runtimes(data_dir: &Path, active_binary_paths: &[String]) ->
             continue;
         }
         let canon = canonicalize_or_abs(&path);
-        if !active.iter().any(|bin| bin == &canon || bin.starts_with(&canon)) {
+        if !active.iter().any(|bin| is_same_or_inside_dir(bin, &canon)) {
             fs::remove_dir_all(&path)?;
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+fn is_same_or_inside_dir(path: &Path, dir: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let p = path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let d = dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        p == d || p.strip_prefix(&d).is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path == dir || path.starts_with(dir)
+    }
 }
 
 fn patched_display_name(hint: &str, probed: Option<&str>) -> String {
@@ -706,14 +762,115 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Some(hit);
     }
-    let trimmed = run_command_with_timeout(bin, &["--version"], Duration::from_secs(3), true)?.trim().to_owned();
+    let from_cli = run_command_with_timeout(bin, &["--version"], Duration::from_secs(3), true)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    #[cfg(target_os = "windows")]
+    let resolved = from_cli
+        .or_else(|| probe_windows_manifest_version(bin))
+        .or_else(|| probe_windows_pe_version(bin));
+    #[cfg(not(target_os = "windows"))]
+    let resolved = from_cli;
+
+    let trimmed = resolved?;
     if trimmed.is_empty() { return None; }
     if let Ok(mut c) = cache.lock() { c.insert(key, trimmed.clone()); }
     Some(trimmed)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_chromium_exe_name(bin: &Path) -> bool {
+    bin.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("chrome.exe") || n.eq_ignore_ascii_case("chromium.exe"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn probe_windows_manifest_version(bin: &Path) -> Option<String> {
+    if !is_windows_chromium_exe_name(bin) {
+        return None;
+    }
+    let parent = bin.parent()?;
+    let mut best: Option<([u32; 4], String)> = None;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name
+            .len()
+            .checked_sub(".manifest".len())
+            .filter(|&idx| name[idx..].eq_ignore_ascii_case(".manifest"))
+            .map(|idx| &name[..idx])
+        else {
+            continue;
+        };
+        let parts: Vec<&str> = stem.split('.').collect();
+        if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(a) = parts[0].parse::<u32>() else { continue };
+        let Ok(b) = parts[1].parse::<u32>() else { continue };
+        let Ok(c) = parts[2].parse::<u32>() else { continue };
+        let Ok(d) = parts[3].parse::<u32>() else { continue };
+        if a == 0 {
+            continue;
+        }
+        let key = [a, b, c, d];
+        if best.as_ref().is_none_or(|(prev, _)| key > *prev) {
+            best = Some((key, stem.to_owned()));
+        }
+    }
+    best.map(|(_, ver)| format!("Chromium {ver}"))
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_pe_version(bin: &Path) -> Option<String> {
+    const PS_SCRIPT: &str = r#"$vi = (Get-Item -LiteralPath $env:ADB_PROBE_PATH).VersionInfo; $ver = $vi.ProductVersion; if ($ver) { $name = if ($vi.ProductName) { $vi.ProductName } elseif ($vi.FileDescription) { $vi.FileDescription } else { '' }; "$name $ver".Trim() }"#;
+    let out = run_command_with_env_timeout(
+        Path::new("powershell.exe"),
+        &["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT],
+        &[("ADB_PROBE_PATH", bin.as_os_str())],
+        Duration::from_secs(4),
+        true,
+    )?
+    .trim()
+    .to_owned();
+    if out.is_empty() {
+        return None;
+    }
+    let lower = out.to_ascii_lowercase();
+    if !lower.contains("chrome") && !lower.contains("chromium") && is_windows_chromium_exe_name(bin) && is_valid_cft_version(&out) {
+        return Some(format!("Chromium {out}"));
+    }
+    Some(out)
+}
+
 fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration, require_success: bool) -> Option<String> {
-    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    run_command_with_env_timeout(bin, args, &[], timeout, require_success)
+}
+
+fn run_command_with_env_timeout(
+    bin: &Path,
+    args: &[&str],
+    envs: &[(&str, &std::ffi::OsStr)],
+    timeout: Duration,
+    require_success: bool,
+) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let shared_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
     let reader_buf = shared_buf.clone();
@@ -759,7 +916,7 @@ fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration, requir
 }
 
 fn check_zip_unpacked_size_within_limit(zip_path: &Path, limit: u64) -> Result<u64, RuntimeError> {
-    let mut archive = zip::ZipArchive::new(File::open(zip_path)?)
+    let mut archive = zip::ZipArchive::new(io::BufReader::with_capacity(256 * 1024, File::open(zip_path)?))
         .map_err(|e| RuntimeError::UnpackFailed(format!("invalid runtime zip archive: {e}")))?;
     let mut total = 0u64;
     for i in 0..archive.len() {
@@ -812,13 +969,33 @@ fn unpack_runtime_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), RuntimeErr
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut archive = zip::ZipArchive::new(File::open(zip_path)?).map_err(|e| RuntimeError::UnpackFailed(e.to_string()))?;
+        let reader = io::BufReader::with_capacity(256 * 1024, File::open(zip_path)?);
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| RuntimeError::UnpackFailed(e.to_string()))?;
         for i in 0..archive.len() {
             let mut e = archive.by_index(i).map_err(|e| RuntimeError::UnpackFailed(e.to_string()))?;
-            let out = dest_dir.join(e.enclosed_name().ok_or_else(|| RuntimeError::UnpackFailed("zip slip".into()))?);
-            if e.is_dir() { fs::create_dir_all(&out)?; } else {
-                if let Some(p) = out.parent() { fs::create_dir_all(p)?; }
-                io::copy(&mut e, &mut File::create(&out)?)?;
+            let rel = e
+                .enclosed_name()
+                .ok_or_else(|| RuntimeError::UnpackFailed("zip slip".into()))?;
+            if e.is_symlink() {
+                continue;
+            }
+            let out = dest_dir.join(rel);
+            if e.is_dir() {
+                fs::create_dir_all(&out)?;
+            } else {
+                if let Some(p) = out.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                let mut writer = io::BufWriter::with_capacity(256 * 1024, File::create(&out)?);
+                io::copy(&mut e, &mut writer)?;
+                writer.flush()?;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(mode) = e.unix_mode() {
+                    if mode & 0o111 != 0 {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+                    }
+                }
             }
         }
         Ok(())
@@ -842,9 +1019,26 @@ mod tests {
 
     fn write_fake_bin(path: &Path, ver: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, format!("#!/bin/sh\necho '{ver}'\n")).unwrap();
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
+        {
+            fs::write(path, format!("#!/bin/sh\necho '{ver}'\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
+                fs::write(path, format!("@echo off\r\necho {ver}\r\n")).unwrap();
+            } else {
+                fs::write(path, b"MZ-fake-chrome-binary").unwrap();
+                if is_windows_chromium_exe_name(path) {
+                    if let Some(tok) = ver.split_whitespace().find(|t| t.split('.').count() == 4 && is_valid_cft_version(t)) {
+                        fs::write(path.parent().unwrap().join(format!("{tok}.manifest")), b"<assembly/>").unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -853,17 +1047,39 @@ mod tests {
         assert_eq!(extract_chromium_major("Chromium 155.0.8059.85"), Some(155));
         assert_eq!((extract_chromium_major("145.0.7632.0"), extract_chromium_major("unknown")), (Some(145), None));
 
-        for bad in ["/Applications/AliasMode.app/Contents/MacOS/AliasMode", "/Users/u/Library/Application Support/com.aliasmode.desktop/runtimes/c", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] {
+        for bad in [
+            "/Applications/AliasMode.app/Contents/MacOS/AliasMode",
+            "/Users/u/Library/Application Support/com.aliasmode.desktop/runtimes/c",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Users\Alice\AppData\Local\Google\Chrome\Application\chrome.exe",
+            r"C:\Users\Alice\AppData\Local\AliasMode\chrome.exe",
+        ] {
             assert!(is_forbidden_runtime_path(Path::new(bad)), "{bad}");
         }
-        for ok in ["/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "/Users/u/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"] {
+        for ok in [
+            "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "/Users/u/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            r"C:\Users\Alice\AppData\Roaming\com.antidebrowser.desktop\runtimes\patched-chromium-155.0.8059.85\chrome.exe",
+            r"C:\Users\Alice\AppData\Local\ms-playwright\chromium-1255\chrome-win64\chrome.exe",
+        ] {
             assert!(!is_forbidden_runtime_path(Path::new(ok)), "{ok}");
         }
 
         let tmp = TempDirGuard::new("prio");
-        write_fake_bin(&tmp.path().join("runtimes/cft-135.0.0.1/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 135.0.0.1");
-        write_fake_bin(&tmp.path().join("runtimes/cft-136.0.0.2/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 136.0.0.2");
-        write_fake_bin(&tmp.path().join("runtimes/patched-chromium-155.0.8059.85").join(KNOWN_APP_RELS[1]), "Chromium 155.0.8059.85");
+        #[cfg(not(target_os = "windows"))]
+        {
+            write_fake_bin(&tmp.path().join("runtimes/cft-135.0.0.1/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 135.0.0.1");
+            write_fake_bin(&tmp.path().join("runtimes/cft-136.0.0.2/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 136.0.0.2");
+            write_fake_bin(&tmp.path().join("runtimes/patched-chromium-155.0.8059.85").join(KNOWN_APP_RELS[1]), "Chromium 155.0.8059.85");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            write_fake_bin(&tmp.path().join("runtimes/cft-135.0.0.1/chrome-win64/chrome.exe"), "Google Chrome for Testing 135.0.0.1");
+            write_fake_bin(&tmp.path().join("runtimes/cft-136.0.0.2/chrome-win64/chrome.exe"), "Google Chrome for Testing 136.0.0.2");
+            write_fake_bin(&tmp.path().join("runtimes/patched-chromium-155.0.8059.85/chrome.exe"), "Chromium 155.0.8059.85");
+        }
 
         let found = discover_runtimes(tmp.path(), None);
         assert_eq!((found[0].id.as_str(), found[0].kind, found[0].name.as_str()), ("managed-patched-chromium-155.0.8059.85", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME));
@@ -873,14 +1089,27 @@ mod tests {
         assert_eq!(prune_unused_runtimes(tmp.path(), &[found[0].executable_path.clone()]).unwrap(), 2);
         assert!(tmp.path().join("runtimes/patched-chromium-155.0.8059.85").is_dir() && !tmp.path().join("runtimes/cft-135.0.0.1").exists());
 
-        let bundle = tmp.path().join("My Builds/Chromium.app");
-        let bin = bundle.join("Contents/MacOS/Chromium");
-        write_fake_bin(&bin, "Chromium 140.0.0.1");
-        assert_eq!(resolve_custom_runtime_binary(&bundle), Some(bin.clone()));
-        assert_eq!(resolve_custom_runtime_binary(bundle.parent().unwrap()), Some(bin.clone()));
-        assert_eq!(resolve_custom_runtime_binary(&bin), Some(bin.clone()));
-        assert_eq!(resolve_custom_runtime_binary(Path::new("/Applications/Google Chrome.app")), None);
-        assert!(discover_runtimes(tmp.path(), Some(&bundle.to_string_lossy())).iter().any(|r| r.id == "custom" && Path::new(&r.executable_path) == canonicalize_or_abs(&bin)));
+        #[cfg(not(target_os = "windows"))]
+        {
+            let bundle = tmp.path().join("My Builds/Chromium.app");
+            let bin = bundle.join("Contents/MacOS/Chromium");
+            write_fake_bin(&bin, "Chromium 140.0.0.1");
+            assert_eq!(resolve_custom_runtime_binary(&bundle), Some(bin.clone()));
+            assert_eq!(resolve_custom_runtime_binary(bundle.parent().unwrap()), Some(bin.clone()));
+            assert_eq!(resolve_custom_runtime_binary(&bin), Some(bin.clone()));
+            assert_eq!(resolve_custom_runtime_binary(Path::new("/Applications/Google Chrome.app")), None);
+            assert!(discover_runtimes(tmp.path(), Some(&bundle.to_string_lossy())).iter().any(|r| r.id == "custom" && Path::new(&r.executable_path) == canonicalize_or_abs(&bin)));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let custom_dir = tmp.path().join("My Builds");
+            let bin = custom_dir.join("chrome.exe");
+            write_fake_bin(&bin, "Chromium 140.0.0.1");
+            assert_eq!(resolve_custom_runtime_binary(&custom_dir), Some(bin.clone()));
+            assert_eq!(resolve_custom_runtime_binary(&bin), Some(bin.clone()));
+            assert_eq!(resolve_custom_runtime_binary(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")), None);
+            assert!(discover_runtimes(tmp.path(), Some(&custom_dir.to_string_lossy())).iter().any(|r| r.id == "custom" && crate::process_macos::paths_match(Path::new(&r.executable_path), &canonicalize_or_abs(&bin))));
+        }
     }
 
     #[tokio::test]
@@ -890,13 +1119,30 @@ mod tests {
 
         let tmp = TempDirGuard::new("dl-patched");
         let src = tmp.path().join("src_zip");
-        let fake_bin = src.join(PATCHED_CHROMIUM_ARCHIVE_ROOT).join(PATCHED_CHROMIUM_EXECUTABLE_REL);
+        let (archive_root, exec_rel) = if cfg!(target_os = "windows") {
+            (PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT, PATCHED_CHROMIUM_WIN_EXECUTABLE_REL)
+        } else {
+            (PATCHED_CHROMIUM_ARCHIVE_ROOT, PATCHED_CHROMIUM_EXECUTABLE_REL)
+        };
+        let fake_bin = src.join(archive_root).join(exec_rel);
         write_fake_bin(&fake_bin, "Chromium 155.0.8059.85");
         let exec_sha = compute_file_sha256(&fake_bin).unwrap();
         let zip_path = tmp.path().join("fixture.zip");
         #[cfg(target_os = "macos")]
         assert!(Command::new("/usr/bin/ditto").args(["-c", "-k", "--sequesterRsrc"]).arg(&src).arg(&zip_path).status().unwrap().success());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(format!("{archive_root}/{exec_rel}"), opts).unwrap();
+            zw.write_all(&fs::read(&fake_bin).unwrap()).unwrap();
+            let manifest_path = fake_bin.parent().unwrap().join("155.0.8059.85.manifest");
+            zw.start_file(format!("{archive_root}/155.0.8059.85.manifest"), opts).unwrap();
+            zw.write_all(&fs::read(&manifest_path).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         return;
 
         let archive_bytes = fs::read(&zip_path).unwrap();
@@ -915,26 +1161,33 @@ mod tests {
 
         let data_dir = tmp.path().join("app_data");
         let url = format!("http://{addr}/patched.zip");
-        fn mk<'a>(url: &'a str, asha: &'a str, archive_size: u64, exec_sha: &'a str) -> RuntimeInstallSpec<'a> {
+        fn mk<'a>(
+            url: &'a str,
+            asha: &'a str,
+            archive_size: u64,
+            archive_root: &'a str,
+            exec_rel: &'a str,
+            exec_sha: &'a str,
+        ) -> RuntimeInstallSpec<'a> {
             RuntimeInstallSpec {
                 url, dir_name: PATCHED_CHROMIUM_DIR_NAME, version: PATCHED_CHROMIUM_VERSION, kind: RuntimeKind::PatchedChromium,
                 expected_archive_sha: Some(asha), expected_archive_size: Some(archive_size),
-                archive_root: Some(PATCHED_CHROMIUM_ARCHIVE_ROOT), executable_rel: Some(PATCHED_CHROMIUM_EXECUTABLE_REL),
+                archive_root: Some(archive_root), executable_rel: Some(exec_rel),
                 expected_exec_sha: Some(exec_sha), throttle_progress: true,
                 chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT, max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
                 max_unpacked_bytes: MAX_UNPACKED_RUNTIME_BYTES,
             }
         }
         let bad_sha = "0".repeat(64);
-        assert!(matches!(install_runtime_archive(&data_dir, mk(&url, &bad_sha, archive_size, &exec_sha), |_| {}).await, Err(RuntimeError::ChecksumMismatch { .. })));
+        assert!(matches!(install_runtime_archive(&data_dir, mk(&url, &bad_sha, archive_size, archive_root, exec_rel, &exec_sha), |_| {}).await, Err(RuntimeError::ChecksumMismatch { .. })));
 
-        let info = install_runtime_archive(&data_dir, mk(&url, &archive_sha, archive_size, &exec_sha), |_| {}).await.unwrap();
+        let info = install_runtime_archive(&data_dir, mk(&url, &archive_sha, archive_size, archive_root, exec_rel, &exec_sha), |_| {}).await.unwrap();
         assert_eq!((info.id.as_str(), info.kind, info.name.as_str(), info.sha256.as_deref()),
             ("managed-patched-chromium-155.0.8059.85", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME, Some(exec_sha.as_str())));
-        assert!(data_dir.join("runtimes").join(PATCHED_CHROMIUM_DIR_NAME).join(PATCHED_CHROMIUM_EXECUTABLE_REL).is_file());
+        assert!(data_dir.join("runtimes").join(PATCHED_CHROMIUM_DIR_NAME).join(exec_rel).is_file());
         srv.abort();
 
-        let cached = install_runtime_archive(&data_dir, mk("http://127.0.0.1:1/unreachable.zip", &archive_sha, archive_size, &exec_sha), |_| {}).await.unwrap();
+        let cached = install_runtime_archive(&data_dir, mk("http://127.0.0.1:1/unreachable.zip", &archive_sha, archive_size, archive_root, exec_rel, &exec_sha), |_| {}).await.unwrap();
         assert_eq!((cached.id, cached.sha256), (info.id, info.sha256));
     }
 
@@ -945,11 +1198,11 @@ mod tests {
         fs::write(&txt, b"hello world").unwrap();
         assert!(!discover_runtimes(tmp.path(), Some(&txt.to_string_lossy())).iter().any(|r| r.id == "custom"));
 
-        let fake_tool = tmp.path().join("my-tool");
+        let fake_tool = tmp.path().join(if cfg!(windows) { "my-tool.cmd" } else { "my-tool" });
         write_fake_bin(&fake_tool, "GNU coreutils 9.1");
         assert!(!discover_runtimes(tmp.path(), Some(&fake_tool.to_string_lossy())).iter().any(|r| r.id == "custom"));
 
-        let good_chrome = tmp.path().join("my-chromium");
+        let good_chrome = tmp.path().join(if cfg!(windows) { "my-chromium.cmd" } else { "my-chromium" });
         write_fake_bin(&good_chrome, "Chromium 142.0.7000.1");
         assert!(discover_runtimes(tmp.path(), Some(&good_chrome.to_string_lossy())).iter().any(|r| r.id == "custom" && r.version.contains("142.0.7000.1")));
         assert!(validate_custom_runtime_path(&txt).is_err());
@@ -1037,27 +1290,23 @@ mod tests {
         }
 
         // 11c. run_command_with_timeout must handle >64KB stdout without deadlock
-        let big_out = tmp.path().join("big-stdout.sh");
-        fs::write(&big_out, "#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 4000; i++) print \"Chromium 136.0.0.1 line_padding_1234567890\" }'\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let big_out = tmp.path().join("big-stdout.sh");
+            fs::write(&big_out, "#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 4000; i++) print \"Chromium 136.0.0.1 line_padding_1234567890\" }'\n").unwrap();
             fs::set_permissions(&big_out, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let out = run_command_with_timeout(&big_out, &[], Duration::from_secs(3), true);
-        assert!(out.as_ref().is_some_and(|s| s.len() > 100_000), "expected >100KB output without deadlock, got {:?}", out.map(|s| s.len()));
+            let out = run_command_with_timeout(&big_out, &[], Duration::from_secs(3), true);
+            assert!(out.as_ref().is_some_and(|s| s.len() > 100_000), "expected >100KB output without deadlock, got {:?}", out.map(|s| s.len()));
 
-        // Timeout with a grandchild holding stdout open must still return promptly
-        let hang_sh = tmp.path().join("hang-grandchild.sh");
-        fs::write(&hang_sh, "#!/bin/sh\nsleep 30\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+            // Timeout with a grandchild holding stdout open must still return promptly
+            let hang_sh = tmp.path().join("hang-grandchild.sh");
+            fs::write(&hang_sh, "#!/bin/sh\nsleep 30\n").unwrap();
             fs::set_permissions(&hang_sh, fs::Permissions::from_mode(0o755)).unwrap();
+            let t_hang = Instant::now();
+            assert!(run_command_with_timeout(&hang_sh, &[], Duration::from_millis(200), false).is_none());
+            assert!(t_hang.elapsed() < Duration::from_secs(2), "timeout blocked waiting on grandchild stdout: {:?}", t_hang.elapsed());
         }
-        let t_hang = Instant::now();
-        assert!(run_command_with_timeout(&hang_sh, &[], Duration::from_millis(200), false).is_none());
-        assert!(t_hang.elapsed() < Duration::from_secs(2), "timeout blocked waiting on grandchild stdout: {:?}", t_hang.elapsed());
 
         // 11a. Corrupted existing CfT on disk (fails --version probe) must be deleted and reinstalled
         #[cfg(target_os = "macos")]
@@ -1141,8 +1390,13 @@ mod tests {
 
         // 1. Existing managed runtime is preserved when replacement download fails (no early remove_dir_all)
         let data_dir = tmp.path().join("app_data");
+        let (archive_root, exec_rel) = if cfg!(target_os = "windows") {
+            (PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT, PATCHED_CHROMIUM_WIN_EXECUTABLE_REL)
+        } else {
+            (PATCHED_CHROMIUM_ARCHIVE_ROOT, PATCHED_CHROMIUM_EXECUTABLE_REL)
+        };
         let existing_dir = data_dir.join("runtimes").join(PATCHED_CHROMIUM_DIR_NAME);
-        let existing_bin = existing_dir.join(PATCHED_CHROMIUM_EXECUTABLE_REL);
+        let existing_bin = existing_dir.join(exec_rel);
         write_fake_bin(&existing_bin, "Chromium 155.0.8059.85");
         let wrong_sha = "f".repeat(64);
         let dl_err = install_runtime_archive(
@@ -1154,8 +1408,8 @@ mod tests {
                 kind: RuntimeKind::PatchedChromium,
                 expected_archive_sha: None,
                 expected_archive_size: None,
-                archive_root: Some(PATCHED_CHROMIUM_ARCHIVE_ROOT),
-                executable_rel: Some(PATCHED_CHROMIUM_EXECUTABLE_REL),
+                archive_root: Some(archive_root),
+                executable_rel: Some(exec_rel),
                 expected_exec_sha: Some(&wrong_sha),
                 throttle_progress: false,
                 chunk_idle_timeout: Duration::from_millis(400),
@@ -1173,20 +1427,31 @@ mod tests {
 
         // 2. Broken managed Patched Chromium is excluded so working CfT wins priority
         let prio_dir = tmp.path().join("prio_data");
-        let broken_patched = prio_dir
-            .join("runtimes/patched-chromium-155.0.8059.85")
-            .join(KNOWN_APP_RELS[1]);
-        fs::create_dir_all(broken_patched.parent().unwrap()).unwrap();
-        fs::write(&broken_patched, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
+        #[cfg(not(target_os = "windows"))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&broken_patched, fs::Permissions::from_mode(0o755)).unwrap();
+            let broken_patched = prio_dir
+                .join("runtimes/patched-chromium-155.0.8059.85")
+                .join(KNOWN_APP_RELS[1]);
+            fs::create_dir_all(broken_patched.parent().unwrap()).unwrap();
+            fs::write(&broken_patched, "#!/bin/sh\nexit 1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&broken_patched, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let good_cft = prio_dir
+                .join("runtimes/cft-136.0.0.5/chrome-mac-arm64")
+                .join(KNOWN_APP_RELS[0]);
+            write_fake_bin(&good_cft, "Google Chrome for Testing 136.0.0.5");
         }
-        let good_cft = prio_dir
-            .join("runtimes/cft-136.0.0.5/chrome-mac-arm64")
-            .join(KNOWN_APP_RELS[0]);
-        write_fake_bin(&good_cft, "Google Chrome for Testing 136.0.0.5");
+        #[cfg(target_os = "windows")]
+        {
+            let broken_patched = prio_dir.join("runtimes/patched-chromium-155.0.8059.85/chrome.exe");
+            fs::create_dir_all(broken_patched.parent().unwrap()).unwrap();
+            fs::write(&broken_patched, b"not-a-valid-exe").unwrap();
+            let good_cft = prio_dir.join("runtimes/cft-136.0.0.5/chrome-win64/chrome.exe");
+            write_fake_bin(&good_cft, "Google Chrome for Testing 136.0.0.5");
+        }
         let discovered = discover_runtimes(&prio_dir, None);
         assert!(
             !discovered.iter().any(|r| r.id == "managed-patched-chromium-155.0.8059.85"),
@@ -1196,24 +1461,24 @@ mod tests {
         assert_eq!(active.id, "managed-cft-136.0.0.5");
 
         // 3. run_command_with_timeout must NOT hang when parent exits 0 but grandchild keeps stdout open
-        let gc_sh = tmp.path().join("grandchild-stdout.sh");
-        fs::write(&gc_sh, "#!/bin/sh\necho 'Chromium 141.0.0.1'\nsleep 5 &\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
+            let gc_sh = tmp.path().join("grandchild-stdout.sh");
+            fs::write(&gc_sh, "#!/bin/sh\necho 'Chromium 141.0.0.1'\nsleep 5 &\nexit 0\n").unwrap();
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&gc_sh, fs::Permissions::from_mode(0o755)).unwrap();
+            let t0 = Instant::now();
+            let out = run_command_with_timeout(&gc_sh, &[], Duration::from_secs(3), true);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "run_command_with_timeout hung on grandchild holding stdout: {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                out.as_deref().is_some_and(|s| s.contains("Chromium 141.0.0.1")),
+                "expected captured version before grandchild timeout, got {out:?}"
+            );
         }
-        let t0 = Instant::now();
-        let out = run_command_with_timeout(&gc_sh, &[], Duration::from_secs(3), true);
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "run_command_with_timeout hung on grandchild holding stdout: {:?}",
-            t0.elapsed()
-        );
-        assert!(
-            out.as_deref().is_some_and(|s| s.contains("Chromium 141.0.0.1")),
-            "expected captured version before grandchild timeout, got {out:?}"
-        );
 
         // 4. Zip bomb / oversized declared uncompressed size rejected BEFORE unpacking
         let bomb_zip = tmp.path().join("bomb.zip");
@@ -1276,5 +1541,39 @@ mod tests {
             }
             other => panic!("expected UnpackFailed for oversized zip, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn windows_manifest_version_probe_and_patched_constants() {
+        assert!(PATCHED_CHROMIUM_WIN_DOWNLOAD_URL.ends_with("windows-x64.zip"));
+        assert_eq!(PATCHED_CHROMIUM_WIN_ARCHIVE_SHA256.len(), 64);
+        assert_eq!(PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE, 203_517_665);
+        assert_eq!(PATCHED_CHROMIUM_WIN_EXECUTABLE_REL, "chrome.exe");
+
+        let tmp = TempDirGuard::new("win-manifest");
+        let win_dir = tmp.path().join("win-rt");
+        fs::create_dir_all(&win_dir).unwrap();
+        let chrome_exe = win_dir.join("chrome.exe");
+        fs::write(&chrome_exe, b"MZ").unwrap();
+        assert_eq!(probe_windows_manifest_version(&chrome_exe), None);
+
+        fs::write(win_dir.join("unrelated.manifest"), b"<assembly/>").unwrap();
+        fs::write(win_dir.join("155.0.8059.85.manifest"), b"<assembly/>").unwrap();
+        assert_eq!(
+            probe_windows_manifest_version(&chrome_exe).as_deref(),
+            Some("Chromium 155.0.8059.85")
+        );
+
+        let tool_exe = win_dir.join("my-tool.exe");
+        fs::write(&tool_exe, b"MZ").unwrap();
+        assert_eq!(probe_windows_manifest_version(&tool_exe), None);
+
+        let chromium_exe = win_dir.join("chromium.exe");
+        fs::write(&chromium_exe, b"MZ").unwrap();
+        fs::write(win_dir.join("156.0.1.2.manifest"), b"<assembly/>").unwrap();
+        assert_eq!(
+            probe_windows_manifest_version(&chromium_exe).as_deref(),
+            Some("Chromium 156.0.1.2")
+        );
     }
 }

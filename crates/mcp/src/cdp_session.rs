@@ -8,12 +8,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::RangeInclusive;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
 use antidebrowser_core::local_api::default_data_dir;
 use antidebrowser_core::models::{PacingConfig, PacingMode};
+use antidebrowser_core::process_macos::strip_windows_verbatim_prefix;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -1891,8 +1892,10 @@ pub(crate) fn validate_upload_paths_with_roots(
         let p = Path::new(t);
         if !p.exists() { return Err(CdpSessionError::InvalidArgument(format!("file does not exist: {t}"))); }
         if !p.is_file() { return Err(CdpSessionError::InvalidArgument(format!("path is not a regular file: {t}"))); }
-        let canon = std::fs::canonicalize(p)
-            .map_err(|e| CdpSessionError::InvalidArgument(format!("failed to resolve file '{t}': {e}")))?;
+        let canon = strip_windows_verbatim_prefix(
+            std::fs::canonicalize(p)
+                .map_err(|e| CdpSessionError::InvalidArgument(format!("failed to resolve file '{t}': {e}")))?,
+        );
         if let Some(reason) = is_forbidden_upload_path(&canon, home_dir, data_dirs) {
             return Err(CdpSessionError::InvalidArgument(format!(
                 "refusing to upload protected file '{t}' ({reason})"
@@ -1902,48 +1905,161 @@ pub(crate) fn validate_upload_paths_with_roots(
     }).collect()
 }
 
+fn normalize_upload_path_slash(path: &Path) -> String {
+    let stripped = strip_windows_verbatim_prefix(path.to_path_buf());
+    let s = stripped.to_string_lossy().replace('\\', "/");
+    if s.len() > 1 {
+        s.trim_end_matches('/').to_owned()
+    } else {
+        s
+    }
+}
+
+fn is_windows_style_path(norm_slash: &str) -> bool {
+    let b = norm_slash.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || norm_slash.starts_with("//")
+}
+
+fn strip_slash_prefix<'a>(path: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let matched = if case_insensitive {
+        path.len() >= prefix.len()
+            && path.is_char_boundary(prefix.len())
+            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+    } else {
+        path.starts_with(prefix)
+    };
+    if !matched {
+        return None;
+    }
+    let rest = &path[prefix.len()..];
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+fn norm_has_prefix(path: &str, prefix: &str, case_insensitive: bool) -> bool {
+    strip_slash_prefix(path, prefix, case_insensitive).is_some()
+}
+
+fn is_windows_system_config_path(norm_slash: &str) -> bool {
+    let lower = norm_slash.to_ascii_lowercase();
+    if let Some(after_drive) = lower.as_bytes().first().filter(|b| b.is_ascii_alphabetic()).and_then(|_| lower.get(1..)) {
+        if let Some(rest) = after_drive.strip_prefix(":/") {
+            if rest == "windows/system32/config" || rest.starts_with("windows/system32/config/") {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(sys_root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+        let cfg = normalize_upload_path_slash(&PathBuf::from(sys_root).join("System32").join("config"));
+        if norm_has_prefix(norm_slash, &cfg, true) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_forbidden_upload_path(
     canon: &Path,
     home_dir: Option<&Path>,
     data_dirs: &[PathBuf],
 ) -> Option<&'static str> {
-    if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
-        if name.starts_with("antidebrowser.sqlite") {
+    let norm = normalize_upload_path_slash(canon);
+    let case_insensitive = cfg!(target_os = "windows") || is_windows_style_path(&norm);
+
+    if let Some(name) = norm.rsplit('/').next().filter(|s| !s.is_empty()) {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.starts_with("antidebrowser.sqlite") {
             return Some("AntiDebrowser database");
         }
-        if name == "agent-runtime.json" {
+        if lower_name == "agent-runtime.json" {
             return Some("AntiDebrowser runtime descriptor");
         }
     }
     for sys in ["/etc", "/private/etc", "/var/db", "/private/var/db"] {
-        if canon.starts_with(sys) {
+        if norm_has_prefix(&norm, sys, false) {
             return Some("system configuration directory");
         }
     }
+    if is_windows_system_config_path(&norm) {
+        return Some("system configuration directory");
+    }
     for dir in data_dirs {
-        if canon.starts_with(dir) {
+        let norm_dir = normalize_upload_path_slash(dir);
+        if norm_has_prefix(&norm, &norm_dir, case_insensitive) {
             return Some("AntiDebrowser data directory");
         }
         if let Ok(canon_dir) = std::fs::canonicalize(dir) {
-            if canon.starts_with(&canon_dir) {
+            let norm_canon_dir = normalize_upload_path_slash(&canon_dir);
+            if norm_has_prefix(&norm, &norm_canon_dir, case_insensitive) {
                 return Some("AntiDebrowser data directory");
             }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir)
+        {
+            for sub in [
+                "com.antidebrowser.desktop",
+                "Google/Chrome",
+                "Chromium",
+                "Microsoft/Edge",
+                "BraveSoftware",
+                "Vivaldi",
+                "Opera Software",
+            ] {
+                let target = normalize_upload_path_slash(&local.join(sub));
+                if norm_has_prefix(&norm, &target, true) {
+                    return Some("sensitive Windows browser/app directory");
+                }
+            }
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_dir)
+        {
+            for sub in [
+                "com.antidebrowser.desktop",
+                "Opera Software",
+                "Mozilla/Firefox",
+            ] {
+                let target = normalize_upload_path_slash(&roaming.join(sub));
+                if norm_has_prefix(&norm, &target, true) {
+                    return Some("sensitive Windows browser/app directory");
+                }
+            }
+        }
+    }
+
     if let Some(home) = home_dir {
-        let mut homes = vec![home.to_path_buf()];
+        let mut homes = vec![normalize_upload_path_slash(home)];
         if let Ok(ch) = std::fs::canonicalize(home) {
-            if ch != home { homes.push(ch); }
+            let nch = normalize_upload_path_slash(&ch);
+            if nch != homes[0] {
+                homes.push(nch);
+            }
         }
         for h in homes {
-            let Ok(rel) = canon.strip_prefix(&h) else { continue };
-            if let Some(Component::Normal(first)) = rel.components().next() {
-                let first = first.to_string_lossy();
+            let Some(rel) = strip_slash_prefix(&norm, &h, case_insensitive) else { continue };
+            if let Some(first) = rel.split('/').next().filter(|s| !s.is_empty()) {
+                let first_lower = first.to_ascii_lowercase();
                 if matches!(
-                    first.as_ref(),
+                    first_lower.as_str(),
                     ".ssh" | ".aws" | ".gnupg" | ".kube" | ".codex" | ".gemini" | ".netrc" | ".env"
                         | ".git-credentials" | ".npmrc" | ".pypirc" | ".docker" | ".dsh" | ".password-store"
-                ) || first.starts_with(".claude")
+                ) || first_lower.starts_with(".claude")
                 {
                     return Some("sensitive home credential path");
                 }
@@ -1978,8 +2094,18 @@ pub(crate) fn is_forbidden_upload_path(
                 "Library/Application Support/Mozilla",
                 "Library/Application Support/Safari",
                 "Library/Application Support/com.operasoftware.Opera",
+                "AppData/Local/com.antidebrowser.desktop",
+                "AppData/Roaming/com.antidebrowser.desktop",
+                "AppData/Local/Google/Chrome",
+                "AppData/Local/Chromium",
+                "AppData/Local/Microsoft/Edge",
+                "AppData/Local/BraveSoftware",
+                "AppData/Local/Vivaldi",
+                "AppData/Local/Opera Software",
+                "AppData/Roaming/Opera Software",
+                "AppData/Roaming/Mozilla/Firefox",
             ] {
-                if rel.starts_with(sub) {
+                if norm_has_prefix(rel, sub, true) {
                     return Some("sensitive home directory");
                 }
             }
@@ -2957,5 +3083,52 @@ mod tests {
             PacingMode::Careful,
             "global Careful override must not be weakened by domain Normal session override"
         );
+    }
+
+    #[test]
+    fn upload_path_guard_blocks_windows_verbatim_browsers_secrets_and_system_config() {
+        let win_home = Path::new(r"C:\Users\Alice");
+        let win_data = vec![PathBuf::from(r"C:\Users\Alice\AppData\Roaming\com.antidebrowser.desktop")];
+
+        for blocked in [
+            r"\\?\C:\Users\Alice\AppData\Local\com.antidebrowser.desktop\antidebrowser.sqlite",
+            r"\\?\C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Cookies",
+            r"c:\users\alice\appdata\local\chromium\User Data\Default\Login Data",
+            r"\\?\C:\Users\Alice\AppData\Local\Microsoft\Edge\User Data\Default\Cookies",
+            r"C:\Users\Alice\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Cookies",
+            r"C:\Users\Alice\AppData\Local\Vivaldi\User Data\Default\Cookies",
+            r"C:\Users\Alice\AppData\Local\Opera Software\Opera Stable\Cookies",
+            r"C:\Users\Alice\AppData\Roaming\Opera Software\Opera Stable\Login Data",
+            r"C:\Users\Alice\AppData\Roaming\Mozilla\Firefox\Profiles\p1\logins.json",
+            r"\\?\C:\Windows\System32\config\SAM",
+            r"c:\windows\system32\config\SYSTEM",
+            r"\\?\C:\Users\Alice\.SSH\id_ed25519",
+            r"C:\Users\Alice\.aws\credentials",
+            r"C:\Users\Alice\.gnupg\secring.gpg",
+            r"C:\Users\Alice\.kube\config",
+            r"C:\Users\Alice\.codex\secrets\token.txt",
+            r"C:\Users\Alice\.Claude-second\auth.json",
+            r"C:\Users\Alice\.gemini\oauth.json",
+            r"C:\Users\Alice\.git-credentials",
+            r"C:\Users\Alice\.npmrc",
+            r"C:\Users\Alice\.docker\config.json",
+            r"C:\Users\Alice\.dsh\config",
+        ] {
+            assert!(
+                is_forbidden_upload_path(Path::new(blocked), Some(win_home), &win_data).is_some(),
+                "must block Windows sensitive path {blocked}"
+            );
+        }
+
+        for allowed in [
+            r"\\?\C:\Users\Alice\Downloads\photo.png",
+            r"C:\Users\Alice\Documents\report.pdf",
+            r"C:\Work\project\data.csv",
+        ] {
+            assert!(
+                is_forbidden_upload_path(Path::new(allowed), Some(win_home), &win_data).is_none(),
+                "must allow normal Windows path {allowed}"
+            );
+        }
     }
 }

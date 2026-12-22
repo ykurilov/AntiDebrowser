@@ -29,7 +29,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use antidebrowser_core::process_macos::inspect_process;
 
 struct LiveTestGuard {
@@ -327,7 +327,7 @@ async fn live_e2e_socks5_relay_argv_hygiene_and_webrtc_attestation() {
     let ls = launcher.start_profile(&ps.id, headless_opts()).await.unwrap();
     let (pid, dp, rp) = (ls.runtime.pid.unwrap(), ls.runtime.debug_port.unwrap(), ls.runtime.relay_port.unwrap());
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let pi = inspect_process(pid).unwrap();
         assert!(pi.argv.iter().any(|a| a == &format!("--proxy-server=http://127.0.0.1:{rp}")));

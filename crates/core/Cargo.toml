@@ -28,7 +28,6 @@ chrono.workspace = true
 iana-time-zone.workspace = true
 secrecy.workspace = true
 zip.workspace = true
-libc.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 rand.workspace = true
@@ -37,3 +36,9 @@ p256.workspace = true
 der.workspace = true
 spki.workspace = true
 prost.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+sysinfo.workspace = true
