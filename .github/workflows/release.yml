@@ -126,7 +126,7 @@ jobs:
           fi
           echo "Using macOS Tauri config: ${CONF}"
 
-          pnpm --dir ui exec tauri build --config "$CONF" --bundles app,dmg
+          ./ui/node_modules/.bin/tauri build --config "$CONF" --bundles app,dmg
 
       - name: Verify macOS app bundle, sidecar, codesign & stage canonical artifacts
         shell: bash
