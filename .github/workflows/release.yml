@@ -683,7 +683,7 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           trap 'rm -f ~/.ssh/deploy_key' EXIT
 
-          ssh-keyscan -H 187.77.126.60 >> ~/.ssh/known_hosts
+          printf '%s\n' "187.77.126.60 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFFmt7x63enpu9JTPoyV7Ajh2BHVvdxLd6yemlaf7th7" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
           echo "Triggering remote release deploy for ${RELEASE_TAG}..."
@@ -691,6 +691,7 @@ jobs:
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=30 \
+            -o ConnectionAttempts=3 \
             yury@187.77.126.60 "${RELEASE_TAG}"
 
           echo "Verifying live https://antidebrowser.kurilov.cloud/downloads/latest.json ..."
