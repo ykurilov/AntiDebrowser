@@ -432,7 +432,27 @@ async fn commit_staged_extension(
 
     let existing_extensions = state.store.list_extensions()?;
     if !manifest_has_key(staged_dir) && !record.source.is_empty() {
-        if let Some(existing) = existing_extensions.iter().find(|e| e.source == record.source) {
+        if record.source.starts_with("zip:") {
+            if let Some(existing) = existing_extensions.iter().find(|e| {
+                e.source == record.source
+                    && e.name.trim().eq_ignore_ascii_case(record.name.trim())
+            }) {
+                record.id = existing.id.clone();
+            } else if existing_extensions.iter().any(|e| e.id == record.id)
+                || ext_root.join(&record.id).exists()
+            {
+                let base_id = record.id.clone();
+                loop {
+                    let candidate = format!("{base_id}-{:08x}", rand::random::<u32>());
+                    if !existing_extensions.iter().any(|e| e.id == candidate)
+                        && !ext_root.join(&candidate).exists()
+                    {
+                        record.id = candidate;
+                        break;
+                    }
+                }
+            }
+        } else if let Some(existing) = existing_extensions.iter().find(|e| e.source == record.source) {
             record.id = existing.id.clone();
         }
     }
@@ -1013,7 +1033,7 @@ pub async fn install_available_update(
             let version = update.version.clone();
             *state.cached_update.lock().await = Some((Instant::now(), update));
             return Err(CommandError::msg(format!(
-                "Вышла более новая версия v{} — обновите страницу уведомления и подтвердите установку",
+                "Вышла более новая версия v{} — подтвердите установку новой версии",
                 version
             )));
         }

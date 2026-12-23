@@ -572,7 +572,7 @@ export function App() {
     availableUpdate.version &&
     (dismissedUpdateVersion !== availableUpdate.version || installingUpdate),
   );
-  updatePollSkipRef.current = showUpdateBanner || installingUpdate || checkingUpdate;
+  updatePollSkipRef.current = installingUpdate || checkingUpdate;
   const updateProgressPct = updateProgress?.total_bytes
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
     : null;
