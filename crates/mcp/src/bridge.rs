@@ -20,9 +20,10 @@ use thiserror::Error;
 use tokio::process::Command;
 use url::form_urlencoded;
 
-const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(3500);
+const HEALTH_RETRY_DELAY: Duration = Duration::from_millis(300);
 const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(30);
-const OPEN_PROFILE_TIMEOUT: Duration = Duration::from_secs(90);
+const OPEN_PROFILE_TIMEOUT: Duration = Duration::from_secs(150);
 const AUTOSTART_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -130,6 +131,12 @@ pub struct LocalApiBridge {
     client: reqwest::Client,
     cached_descriptor: Option<RuntimeDescriptor>,
     api_timeout: Duration,
+    health_timeout: Duration,
+    autostart_wait_timeout: Duration,
+    #[cfg(test)]
+    test_process_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    test_launch_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LocalApiBridge {
@@ -144,7 +151,19 @@ impl LocalApiBridge {
 
     pub fn new(data_dir: PathBuf, no_autostart: bool) -> Self {
         let client = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).build().expect("reqwest client");
-        Self { data_dir, no_autostart, client, cached_descriptor: None, api_timeout: DEFAULT_API_TIMEOUT }
+        Self {
+            data_dir,
+            no_autostart,
+            client,
+            cached_descriptor: None,
+            api_timeout: DEFAULT_API_TIMEOUT,
+            health_timeout: HEALTH_TIMEOUT,
+            autostart_wait_timeout: AUTOSTART_WAIT_TIMEOUT,
+            #[cfg(test)]
+            test_process_running: None,
+            #[cfg(test)]
+            test_launch_calls: None,
+        }
     }
 
     pub fn data_dir(&self) -> &Path { &self.data_dir }
@@ -155,11 +174,17 @@ impl LocalApiBridge {
         copy
     }
 
-    async fn try_read_and_probe(&mut self) -> Option<RuntimeDescriptor> {
-        let desc = read_runtime_descriptor(&self.data_dir)?;
-        self.probe_health(&desc).await.ok()?;
+    async fn try_read_and_probe_result(&mut self) -> Result<Option<RuntimeDescriptor>, BridgeError> {
+        let Some(desc) = read_runtime_descriptor(&self.data_dir) else {
+            return Ok(None);
+        };
+        self.probe_health(&desc).await?;
         self.cached_descriptor = Some(desc.clone());
-        Some(desc)
+        Ok(Some(desc))
+    }
+
+    async fn try_read_and_probe(&mut self) -> Option<RuntimeDescriptor> {
+        self.try_read_and_probe_result().await.ok().flatten()
     }
 
     pub async fn ensure_ready(&mut self) -> Result<RuntimeDescriptor, BridgeError> {
@@ -169,62 +194,116 @@ impl LocalApiBridge {
             }
             self.cached_descriptor = None;
         }
-        if let Some(desc) = self.try_read_and_probe().await {
-            return Ok(desc);
+        match self.try_read_and_probe_result().await {
+            Ok(Some(desc)) => return Ok(desc),
+            Err(BridgeError::ConnectFailed(_) | BridgeError::TransportAfterSend(_)) => {
+                tokio::time::sleep(HEALTH_RETRY_DELAY).await;
+                if let Some(desc) = self.try_read_and_probe().await {
+                    return Ok(desc);
+                }
+            }
+            Ok(None) | Err(_) => {}
         }
         if self.no_autostart {
             return Err(BridgeError::NotRunning(self.data_dir.to_string_lossy().into_owned()));
         }
-        self.launch_app_background().await?;
-        let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
+        if self.is_app_process_running().await {
+            tracing::info!("AntiDebrowser process is already running; waiting for local API without relaunching");
+        } else {
+            self.launch_app_background().await?;
+        }
+        let deadline = Instant::now() + self.autostart_wait_timeout;
         while Instant::now() < deadline {
             if let Some(desc) = self.try_read_and_probe().await {
                 return Ok(desc);
             }
             tokio::time::sleep(AUTOSTART_POLL_INTERVAL).await;
         }
-        Err(BridgeError::AutostartTimeout(AUTOSTART_WAIT_TIMEOUT))
+        Err(BridgeError::AutostartTimeout(self.autostart_wait_timeout))
     }
 
     async fn probe_health(&self, desc: &RuntimeDescriptor) -> Result<HealthResponse, BridgeError> {
-        let health: HealthResponse = parse_json(self.send_once(desc, Method::GET, "/v1/health", None, HEALTH_TIMEOUT).await?)?;
+        let health: HealthResponse = parse_json(self.send_once(desc, Method::GET, "/v1/health", None, self.health_timeout).await?)?;
         if !health.ok {
             return Err(BridgeError::Api { status: 503, code: "not_ready".into(), message: "AntiDebrowser reported ok=false".into() });
         }
         Ok(health)
     }
 
+    async fn is_app_process_running(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ref flag) = self.test_process_running {
+            return flag.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(desc) = read_runtime_descriptor(&self.data_dir) {
+            if desc.pid > 0 && is_pid_running_antidebrowser(desc.pid).await {
+                return true;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_macos_antidebrowser_running_by_pgrep().await {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn launch_app_background(&self) -> Result<(), BridgeError> {
+        #[cfg(test)]
+        if let Some(ref calls) = self.test_launch_calls {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
         let app_path = find_app_bundle().ok_or(BridgeError::AppBundleNotFound)?;
         tracing::info!(app = %app_path.display(), "soft-launching AntiDebrowser.app in background");
         #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = Command::new("open");
-            c.args(["-g", "-a"]).arg(&app_path).args(["--args", "--background"]);
-            c
-        };
+        {
+            match resolve_macos_launch_plan(&app_path) {
+                MacLaunchPlan::DirectBinary(bin_path) => {
+                    tracing::info!(bin = %bin_path.display(), "spawning AntiDebrowser binary directly in background");
+                    let mut cmd = Command::new(&bin_path);
+                    cmd.arg("--background")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0);
+                    cmd.spawn().map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
+                }
+                MacLaunchPlan::OpenAppBundle(bundle_path) => {
+                    tracing::warn!(app = %bundle_path.display(), "direct binary missing inside .app bundle; falling back to open -g -a");
+                    let mut cmd = Command::new("open");
+                    cmd.args(["-g", "-a"])
+                        .arg(&bundle_path)
+                        .args(["--args", "--background"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let status = cmd.status().await.map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
+                    if !status.success() {
+                        return Err(BridgeError::LaunchFailed(format!("`open -g -a {}` exited with {status}", bundle_path.display())));
+                    }
+                }
+            }
+            return Ok(());
+        }
         #[cfg(not(target_os = "macos"))]
-        let mut cmd = {
-            let mut c = Command::new(&app_path);
-            c.arg("--background");
+        {
+            let mut cmd = Command::new(&app_path);
+            cmd.arg("--background")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            cmd.process_group(0);
             #[cfg(target_os = "windows")]
             {
                 const CREATE_NO_WINDOW: u32 = 0x08000000;
-                c.creation_flags(CREATE_NO_WINDOW);
+                cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            c
-        };
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(target_os = "macos")]
-        {
-            let status = cmd.status().await.map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
-            if !status.success() {
-                return Err(BridgeError::LaunchFailed(format!("`open -g -a {}` exited with {status}", app_path.display())));
-            }
+            cmd.spawn().map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
+            Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
-        cmd.spawn().map_err(|e| BridgeError::LaunchFailed(e.to_string()))?;
-        Ok(())
     }
 
     async fn request_json(&mut self, method: Method, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value, BridgeError> {
@@ -270,7 +349,7 @@ impl LocalApiBridge {
     // --- High-level API operations ---
 
     pub async fn health(&mut self) -> Result<HealthResponse, BridgeError> {
-        self.request_typed(Method::GET, "/v1/health", None, HEALTH_TIMEOUT).await
+        self.request_typed(Method::GET, "/v1/health", None, self.health_timeout).await
     }
 
     pub async fn list_profiles(&mut self, query: Option<&str>, group: Option<&str>, keep_open: Option<bool>) -> Result<ProfilesListResponse, BridgeError> {
@@ -303,7 +382,21 @@ impl LocalApiBridge {
     }
 
     pub async fn open_profile(&mut self, id: &str, headless: bool, sync_geoip: bool) -> Result<OpenProfileResponse, BridgeError> {
-        self.request_typed(Method::POST, &profile_path(id, "/open"), Some(json!({ "headless": headless, "sync_geoip": sync_geoip })), OPEN_PROFILE_TIMEOUT).await
+        self.open_profile_with_request_id(id, headless, sync_geoip, None).await
+    }
+
+    pub async fn open_profile_with_request_id(
+        &mut self,
+        id: &str,
+        headless: bool,
+        sync_geoip: bool,
+        client_request_id: Option<&str>,
+    ) -> Result<OpenProfileResponse, BridgeError> {
+        let mut body = json!({ "headless": headless, "sync_geoip": sync_geoip });
+        if let Some(req_id) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["client_request_id"] = Value::String(req_id.to_owned());
+        }
+        self.request_typed(Method::POST, &profile_path(id, "/open"), Some(body), OPEN_PROFILE_TIMEOUT).await
     }
 
     pub async fn close_profile(&mut self, id: &str) -> Result<CloseProfileResponse, BridgeError> {
@@ -312,6 +405,15 @@ impl LocalApiBridge {
 
     pub async fn close_profile_if_instance(&mut self, id: &str, started_at: i64) -> Result<CloseProfileResponse, BridgeError> {
         self.request_typed(Method::POST, &profile_path(id, "/close"), Some(json!({ "expected_started_at": started_at })), self.api_timeout).await
+    }
+
+    pub async fn close_profile_if_request(&mut self, id: &str, expected_request_id: &str) -> Result<CloseProfileResponse, BridgeError> {
+        self.request_typed(
+            Method::POST,
+            &profile_path(id, "/close"),
+            Some(json!({ "expected_request_id": expected_request_id })),
+            self.api_timeout,
+        ).await
     }
 
     pub async fn profile_status(&mut self, id: &str) -> Result<ProfileStatusResponse, BridgeError> {
@@ -421,6 +523,75 @@ fn find_app_bundle() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacLaunchPlan {
+    DirectBinary(PathBuf),
+    OpenAppBundle(PathBuf),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_launch_plan(app_path: &Path) -> MacLaunchPlan {
+    if app_path.is_file() {
+        return MacLaunchPlan::DirectBinary(app_path.to_path_buf());
+    }
+    let macos_dir = app_path.join("Contents").join("MacOS");
+    for name in ["antidebrowser", "AntiDebrowser"] {
+        let candidate = macos_dir.join(name);
+        if candidate.is_file() {
+            return MacLaunchPlan::DirectBinary(candidate);
+        }
+    }
+    MacLaunchPlan::OpenAppBundle(app_path.to_path_buf())
+}
+
+#[cfg(unix)]
+async fn is_pid_running_antidebrowser(pid: u32) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout);
+    is_antidebrowser_app_comm(&comm)
+}
+
+#[cfg(not(unix))]
+async fn is_pid_running_antidebrowser(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+async fn is_macos_antidebrowser_running_by_pgrep() -> bool {
+    Command::new("pgrep")
+        .args(["-ix", "antidebrowser"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+fn is_antidebrowser_app_comm(comm: &str) -> bool {
+    let trimmed = comm.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    name.eq_ignore_ascii_case("antidebrowser") || name.eq_ignore_ascii_case("antidebrowser.exe")
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn windows_app_bundle_candidates(
     exe_dir: Option<&Path>,
@@ -523,5 +694,133 @@ mod tests {
         assert_eq!(cands[1], PathBuf::from(r"C:\Tools\mcp").join("antidebrowser.exe"));
         assert_eq!(cands[2], PathBuf::from(r"C:\Users\Alice\AppData\Local").join("AntiDebrowser").join("AntiDebrowser.exe"));
         assert_eq!(cands[3], PathBuf::from(r"C:\Program Files").join("AntiDebrowser").join("AntiDebrowser.exe"));
+    }
+
+    #[test]
+    fn macos_launch_plan_prefers_direct_binary_and_process_comm_excludes_mcp() {
+        assert_eq!(HEALTH_TIMEOUT, Duration::from_millis(3500));
+        assert_eq!(OPEN_PROFILE_TIMEOUT, Duration::from_secs(150));
+
+        let root = std::env::temp_dir().join(format!("antidebrowser-mcp-launch-plan-{}", uuid::Uuid::new_v4()));
+        let bundle = root.join("AntiDebrowser.app");
+        let macos_dir = bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+
+        // Without direct binary, falls back to OpenAppBundle.
+        assert_eq!(resolve_macos_launch_plan(&bundle), MacLaunchPlan::OpenAppBundle(bundle.clone()));
+
+        // With Contents/MacOS/antidebrowser present, resolves to DirectBinary (never `open -a`).
+        let bin = macos_dir.join("antidebrowser");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(resolve_macos_launch_plan(&bundle), MacLaunchPlan::DirectBinary(bin.clone()));
+        assert_eq!(resolve_macos_launch_plan(&bin), MacLaunchPlan::DirectBinary(bin));
+
+        // Process name check must match the desktop app binary, never `antidebrowser-mcp` or test binaries.
+        assert!(is_antidebrowser_app_comm("antidebrowser"));
+        assert!(is_antidebrowser_app_comm("/Applications/AntiDebrowser.app/Contents/MacOS/antidebrowser"));
+        assert!(is_antidebrowser_app_comm("AntiDebrowser.exe"));
+        assert!(!is_antidebrowser_app_comm("antidebrowser-mcp"));
+        assert!(!is_antidebrowser_app_comm("/tmp/target/debug/deps/antidebrowser_mcp-12345"));
+        assert!(!is_antidebrowser_app_comm("/bin/zsh"));
+        assert!(!is_antidebrowser_app_comm(""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_retries_health_and_never_relaunches_already_running_process() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use antidebrowser_core::local_api::write_runtime_descriptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn start_flaky_health_server(fail_first_n: usize) -> (PathBuf, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let data_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-flaky-health-{}", uuid::Uuid::new_v4()));
+            write_runtime_descriptor(&data_dir, &RuntimeDescriptor {
+                protocol: 1, app_version: "test".into(), generation: "g".repeat(64),
+                nonce: "n".repeat(64), port, pid: 0, started_at: 0, readiness: "ready".into(),
+            }).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let h = hits_bg.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let n = h.fetch_add(1, Ordering::SeqCst);
+                        if n < fail_first_n {
+                            drop(sock);
+                            return;
+                        }
+                        let body = json!({
+                            "ok": true, "app_version": "test", "pid": 42, "generation": "g", "active_profiles": 0
+                        }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (data_dir, hits, task)
+        }
+
+        // 1. Single transient drop: retry after 300ms recovers BEFORE any autostart decision.
+        let (dir1, hits1, task1) = start_flaky_health_server(1).await;
+        let launch_calls_1 = Arc::new(AtomicUsize::new(0));
+        let mut bridge1 = LocalApiBridge::new(dir1.clone(), false);
+        bridge1.health_timeout = Duration::from_millis(500);
+        bridge1.test_process_running = Some(Arc::new(AtomicBool::new(false)));
+        bridge1.test_launch_calls = Some(launch_calls_1.clone());
+        let desc1 = bridge1.ensure_ready().await.unwrap();
+        assert_eq!(desc1.protocol, 1);
+        assert_eq!(hits1.load(Ordering::SeqCst), 2, "must perform exactly 1 retry after transient failure");
+        assert_eq!(launch_calls_1.load(Ordering::SeqCst), 0, "must not launch app when retry succeeds");
+        task1.abort();
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Process is already running while initial + retry healthcheck fail:
+        //    must NOT call launch_app_background (no `open -a` / no second instance), just wait for healthcheck.
+        let (dir2, hits2, task2) = start_flaky_health_server(3).await;
+        let launch_calls_2 = Arc::new(AtomicUsize::new(0));
+        let mut bridge2 = LocalApiBridge::new(dir2.clone(), false);
+        bridge2.health_timeout = Duration::from_millis(500);
+        bridge2.autostart_wait_timeout = Duration::from_secs(5);
+        bridge2.test_process_running = Some(Arc::new(AtomicBool::new(true)));
+        bridge2.test_launch_calls = Some(launch_calls_2.clone());
+        let desc2 = bridge2.ensure_ready().await.unwrap();
+        assert_eq!(desc2.protocol, 1);
+        assert!(hits2.load(Ordering::SeqCst) >= 4);
+        assert_eq!(launch_calls_2.load(Ordering::SeqCst), 0, "must never launch when AntiDebrowser process is already running");
+        task2.abort();
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn open_and_close_propagate_client_and_expected_request_id() {
+        let fake = FakeLocalApi::start(|route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, json!({
+                "profile_id": "p1", "name": "P1", "debug_port": null, "ws_url": "ws://127.0.0.1:1/x",
+                "already_open": false, "owned_by_connection": true, "keep_open": false, "headless": true, "started_at": 123
+            })),
+            "POST /v1/profiles/p1/close" => FakeReply::Json(200, json!({
+                "profile_id": "p1", "closed": true, "kept_open": false, "keep_open": false, "instance_changed": false
+            })),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut bridge = LocalApiBridge::new(fake.data_dir.clone(), true);
+        let opened = bridge.open_profile_with_request_id("p1", true, false, Some("req-abc-1")).await.unwrap();
+        assert_eq!(opened.profile_id, "p1");
+        let closed = bridge.close_profile_if_request("p1", "req-abc-1").await.unwrap();
+        assert!(closed.closed);
+
+        let reqs = fake.requests();
+        assert_eq!(reqs[0].0, "POST /v1/profiles/p1/open");
+        assert_eq!(reqs[0].1["client_request_id"].as_str(), Some("req-abc-1"));
+        assert_eq!(reqs[1].0, "POST /v1/profiles/p1/close");
+        assert_eq!(reqs[1].1["expected_request_id"].as_str(), Some("req-abc-1"));
     }
 }
