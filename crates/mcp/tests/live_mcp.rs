@@ -89,6 +89,7 @@ impl McpStdioClient {
         let mut child = Command::new(env!("CARGO_BIN_EXE_antidebrowser-mcp"))
             .env("ANTIDEBROWSER_DATA_DIR", data_dir)
             .env("ANTIDEBROWSER_NO_AUTOSTART", "1")
+            .env("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN", "1")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -183,6 +184,7 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
 
 #[tokio::test]
 async fn live_mcp_end_to_end_against_real_chromium() {
+    std::env::set_var("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN", "1");
     let data_dir = std::env::temp_dir().join(format!("antidebrowser-live-mcp-{}", Uuid::new_v4()));
     fs::create_dir_all(&data_dir).unwrap();
     if discover_runtimes(&data_dir, None).is_empty() {
@@ -209,6 +211,24 @@ async fn live_mcp_end_to_end_against_real_chromium() {
     }
 }
 
+fn assert_no_cdp_transport_keys(val: &Value, context: &str) {
+    match val {
+        Value::Object(map) => {
+            assert!(!map.contains_key("ws_url"), "{context} must not expose 'ws_url': {val}");
+            assert!(!map.contains_key("debug_port"), "{context} must not expose 'debug_port': {val}");
+            for (k, v) in map {
+                assert_no_cdp_transport_keys(v, &format!("{context}.{k}"));
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                assert_no_cdp_transport_keys(item, &format!("{context}[{idx}]"));
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Launcher>) {
     let mut mcp = McpStdioClient::spawn(data_dir);
 
@@ -230,6 +250,8 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     let listed_res = mcp.call("antidebrowser_profiles_list", json!({ "group": "E2E" })).await;
     assert!(!tool_text(&listed_res).contains("p_hidden_secret") && !tool_text(&listed_res).contains("u_hidden"));
+    let listed_json: Value = serde_json::from_str(tool_text(&listed_res)).unwrap();
+    assert_no_cdp_transport_keys(&listed_json, "antidebrowser_profiles_list");
     mcp.call("antidebrowser_profile_update", json!({ "profile_id": normal_id, "clear_proxy": true })).await;
 
     let keep_id = mcp.call_json("antidebrowser_profile_create", json!({
@@ -238,8 +260,14 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     // 3. Open normal profile headless & drive main fixture page
     let opened = mcp.call_json("antidebrowser_browser_open", json!({ "profile_id": normal_id, "headless": true })).await;
+    assert_no_cdp_transport_keys(&opened, "antidebrowser_browser_open");
     assert_eq!((opened["owned_by_connection"].as_bool(), opened["keep_open"].as_bool(), opened["headless"].as_bool()), (Some(true), Some(false), Some(true)));
-    let normal_port = opened["debug_port"].as_u64().unwrap() as u16;
+    let normal_port = launcher.runtime_view(&normal_id).await.and_then(|v| v.debug_port).expect("normal profile debug_port");
+
+    let selected = mcp.call_json("antidebrowser_browser_select", json!({ "profile_id": normal_id })).await;
+    assert_no_cdp_transport_keys(&selected, "antidebrowser_browser_select");
+    let status = mcp.call_json("antidebrowser_browser_status", json!({ "profile_id": normal_id })).await;
+    assert_no_cdp_transport_keys(&status, "antidebrowser_browser_status");
 
     assert_eq!(mcp.call_json("browser_navigate", json!({ "url": format!("http://127.0.0.1:{site_port}/") })).await["title"], "AntiDebrowser MCP Lab");
     let snap = mcp.call("browser_snapshot", json!({})).await;
@@ -289,8 +317,9 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     // 6. keep_open stays windowed & alive on close and EOF; normal profile closes on close and EOF
     let opened_keep = mcp.call_json("antidebrowser_browser_open", json!({ "profile_id": keep_id, "headless": true })).await;
+    assert_no_cdp_transport_keys(&opened_keep, "antidebrowser_browser_open(keep_open)");
     assert_eq!((opened_keep["keep_open"].as_bool(), opened_keep["headless"].as_bool(), opened_keep["owned_by_connection"].as_bool()), (Some(true), Some(false), Some(false)));
-    let keep_port = opened_keep["debug_port"].as_u64().unwrap() as u16;
+    let keep_port = launcher.runtime_view(&keep_id).await.and_then(|v| v.debug_port).expect("keep_open profile debug_port");
 
     let closed_keep = mcp.call_json("antidebrowser_browser_close", json!({ "profile_id": keep_id })).await;
     assert_eq!((closed_keep["closed"].as_bool(), closed_keep["kept_open"].as_bool()), (Some(false), Some(true)));
@@ -301,8 +330,9 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert!(fetch_cdp_version(normal_port, Duration::from_millis(600)).await.is_err());
 
     let reopened = mcp.call_json("antidebrowser_browser_open", json!({ "profile_id": normal_id, "headless": true })).await;
+    assert_no_cdp_transport_keys(&reopened, "antidebrowser_browser_open(reopened)");
     assert_eq!(reopened["owned_by_connection"], true);
-    let reopened_port = reopened["debug_port"].as_u64().unwrap() as u16;
+    let reopened_port = launcher.runtime_view(&normal_id).await.and_then(|v| v.debug_port).expect("reopened profile debug_port");
 
     mcp.close_stdin_and_wait().await;
     assert!(fetch_cdp_version(reopened_port, Duration::from_millis(600)).await.is_err());

@@ -291,6 +291,7 @@ impl CdpBrowserSession {
         } else {
             return Err(CdpSessionError::Connection("neither ws_url nor debug_port was provided".into()));
         };
+        let resolved_ws = validate_cdp_ws_url(&resolved_ws, debug_port)?;
 
         let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&resolved_ws))
             .await
@@ -1984,6 +1985,63 @@ fn is_windows_system_config_path(norm_slash: &str) -> bool {
     false
 }
 
+fn validate_cdp_ws_url(raw: &str, debug_port: Option<u16>) -> Result<String, CdpSessionError> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| CdpSessionError::Connection(format!("invalid CDP WebSocket URL: {e}")))?;
+    if parsed.scheme() != "ws" {
+        return Err(CdpSessionError::Connection(format!(
+            "refusing CDP WebSocket URL with non-ws scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CdpSessionError::Connection(
+            "refusing CDP WebSocket URL containing userinfo".into(),
+        ));
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !is_loopback {
+        return Err(CdpSessionError::Connection(format!(
+            "refusing CDP WebSocket URL with non-loopback host '{:?}'",
+            parsed.host_str()
+        )));
+    }
+    if let Some(expected_port) = debug_port {
+        if parsed.port() != Some(expected_port) {
+            return Err(CdpSessionError::Connection(format!(
+                "CDP WebSocket URL port {:?} does not match expected debug_port {expected_port}",
+                parsed.port()
+            )));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_sensitive_secret_filename(lower_name: &str) -> bool {
+    if lower_name == ".env" || lower_name.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        lower_name,
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json"
+    ) {
+        return true;
+    }
+    if lower_name.starts_with("service-account") && lower_name.ends_with(".json") {
+        return true;
+    }
+    matches!(
+        lower_name.rsplit('.').next(),
+        Some("pem" | "key" | "p12" | "pfx" | "kdbx" | "jks" | "keystore" | "ppk")
+    ) && lower_name.contains('.')
+}
+
 pub(crate) fn is_forbidden_upload_path(
     canon: &Path,
     home_dir: Option<&Path>,
@@ -1999,6 +2057,9 @@ pub(crate) fn is_forbidden_upload_path(
         }
         if lower_name == "agent-runtime.json" {
             return Some("AntiDebrowser runtime descriptor");
+        }
+        if is_sensitive_secret_filename(&lower_name) {
+            return Some("sensitive credential or secret file");
         }
     }
     for sys in ["/etc", "/private/etc", "/var/db", "/private/var/db"] {
@@ -2037,6 +2098,7 @@ pub(crate) fn is_forbidden_upload_path(
                 "BraveSoftware",
                 "Vivaldi",
                 "Opera Software",
+                "1Password",
             ] {
                 let target = normalize_upload_path_slash(&local.join(sub));
                 if norm_has_prefix(&norm, &target, true) {
@@ -2053,6 +2115,13 @@ pub(crate) fn is_forbidden_upload_path(
                 "com.antidebrowser.desktop",
                 "Opera Software",
                 "Mozilla/Firefox",
+                "Telegram Desktop",
+                "Discord",
+                "Slack",
+                "1Password",
+                "Bitwarden",
+                "KeePassXC",
+                "rclone",
             ] {
                 let target = normalize_upload_path_slash(&roaming.join(sub));
                 if norm_has_prefix(&norm, &target, true) {
@@ -2078,20 +2147,31 @@ pub(crate) fn is_forbidden_upload_path(
                     first_lower.as_str(),
                     ".ssh" | ".aws" | ".gnupg" | ".kube" | ".codex" | ".gemini" | ".netrc" | ".env"
                         | ".git-credentials" | ".npmrc" | ".pypirc" | ".docker" | ".dsh" | ".password-store"
+                        | ".zsh_history" | ".bash_history" | ".python_history" | ".node_repl_history" | ".lesshst"
+                        | ".pgpass" | ".my.cnf" | ".vault-token" | ".s3cfg" | ".boto"
                 ) || first_lower.starts_with(".claude")
                 {
                     return Some("sensitive home credential path");
                 }
             }
             for sub in [
-                ".config/soniox",
+                ".config/rclone",
+                ".config/aws",
+                ".config/sops",
+                ".config/1Password",
+                ".config/Bitwarden",
+                ".config/Tabby",
                 ".config/gh",
                 ".config/gcloud",
                 ".config/hub",
                 ".config/op",
                 ".local/share/keyrings",
+                "Library/Group Containers",
+                "Library/Messages",
+                "Library/Mail",
                 "Library/Keychains",
                 "Library/Cookies",
+                "Library/Accounts",
                 "Library/Safari",
                 "Library/Containers",
                 "Library/Application Support/com.antidebrowser.desktop",
@@ -2113,6 +2193,16 @@ pub(crate) fn is_forbidden_upload_path(
                 "Library/Application Support/Mozilla",
                 "Library/Application Support/Safari",
                 "Library/Application Support/com.operasoftware.Opera",
+                "Library/Application Support/Telegram Desktop",
+                "Library/Application Support/Slack",
+                "Library/Application Support/Discord",
+                "Library/Application Support/1Password",
+                "Library/Application Support/Bitwarden",
+                "Library/Application Support/KeePassXC",
+                "Library/Application Support/Cursor",
+                "Library/Application Support/Claude",
+                "Library/Application Support/Code",
+                "Library/Application Support/Antigravity",
                 "AppData/Local/com.antidebrowser.desktop",
                 "AppData/Roaming/com.antidebrowser.desktop",
                 "AppData/Local/Google/Chrome",
@@ -2121,8 +2211,16 @@ pub(crate) fn is_forbidden_upload_path(
                 "AppData/Local/BraveSoftware",
                 "AppData/Local/Vivaldi",
                 "AppData/Local/Opera Software",
+                "AppData/Local/1Password",
                 "AppData/Roaming/Opera Software",
                 "AppData/Roaming/Mozilla/Firefox",
+                "AppData/Roaming/Telegram Desktop",
+                "AppData/Roaming/Discord",
+                "AppData/Roaming/Slack",
+                "AppData/Roaming/1Password",
+                "AppData/Roaming/Bitwarden",
+                "AppData/Roaming/KeePassXC",
+                "AppData/Roaming/rclone",
             ] {
                 if norm_has_prefix(rel, sub, true) {
                     return Some("sensitive home directory");
@@ -2656,7 +2754,7 @@ mod tests {
             fake_home.join(".claude-edu/auth.json"),
             fake_home.join(".claudeam/auth.json"),
             fake_home.join(".gemini/oauth.json"),
-            fake_home.join(".config/soniox/.env"),
+            fake_home.join(".config/rclone/rclone.conf"),
             fake_home.join(".config/gh/hosts.yml"),
             fake_home.join(".netrc"),
             fake_home.join(".env"),
@@ -2710,7 +2808,7 @@ mod tests {
                 "must allow normal file {}", ok_file.display()
             );
         }
-        assert!(is_forbidden_upload_path(Path::new("/Volumes/YurySSD/work/file.png"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_none());
+        assert!(is_forbidden_upload_path(Path::new("/Volumes/Work/file.png"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3253,5 +3351,202 @@ mod tests {
         assert!(s_all_blank.evaluate("1+1").await.is_ok(), "all-blank placeholder tabs must auto-select first tab");
         assert_eq!(s_all_blank.active_target_id(), Some("T1"));
         s_all_blank.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn cdp_connect_enforces_strict_loopback_ws_url_and_port() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let invalid_cases = [
+            ("ws://attacker.example:9333/devtools/browser/1", None),
+            ("ws://192.168.1.5:9333/devtools/browser/1", None),
+            ("ws://127.0.0.2:9333/devtools/browser/1", None),
+            ("ws://localhost.evil.com:9333/devtools/browser/1", None),
+            ("wss://127.0.0.1:9333/devtools/browser/1", None),
+            ("http://127.0.0.1:9333/devtools/browser/1", None),
+            ("ws://127.0.0.1:9333/devtools/browser/1", Some(9444)),
+            ("ws://127.0.0.1/devtools/browser/1", Some(80)),
+            ("ws://user:pass@127.0.0.1:9333/devtools/browser/1", None),
+            ("not a url", None),
+        ];
+
+        for (bad_url, port) in invalid_cases {
+            let t0 = Instant::now();
+            let err = CdpBrowserSession::connect(bad_url, port).await.err()
+                .unwrap_or_else(|| panic!("must reject invalid CDP ws_url '{bad_url}' (port={port:?})"));
+            assert!(
+                matches!(err, CdpSessionError::Connection(_)),
+                "expected Connection error before network dial for '{bad_url}' (port={port:?}), got {err:?}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "rejection of '{bad_url}' should happen immediately without dialing"
+            );
+        }
+
+        // Valid loopback forms (127.0.0.1, ::1, localhost) pass validation with matching or None port.
+        for (ok_url, port) in [
+            ("ws://127.0.0.1:9222/devtools/browser/1", None),
+            ("ws://127.0.0.1:9222/devtools/browser/1", Some(9222)),
+            ("ws://[::1]:9222/devtools/browser/1", Some(9222)),
+            ("ws://localhost:9222/devtools/browser/1", Some(9222)),
+        ] {
+            assert!(
+                validate_cdp_ws_url(ok_url, port).is_ok(),
+                "must accept valid loopback CDP ws_url '{ok_url}' (port={port:?})"
+            );
+        }
+
+        // Valid loopback ws_url with matching debug_port connects normally.
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let port = url::Url::parse(&cdp.ws_url).unwrap().port().unwrap();
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, Some(port)).await.unwrap();
+        assert_eq!(session.ws_url(), cdp.ws_url);
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn upload_path_guard_blocks_messengers_password_managers_histories_and_secret_filenames() {
+        let root = std::env::temp_dir().join(format!("adb-upload-sec-{}", uuid::Uuid::new_v4()));
+        let fake_home = root.join("home");
+        let fake_data = root.join("app-data");
+        let downloads = fake_home.join("Downloads");
+        let documents = fake_home.join("Documents");
+        let tmp_dir = root.join("tmp-work");
+
+        let blocked_home_paths = [
+            // macOS Library databases & containers
+            "Library/Group Containers/2BUA8C4S2C.com.1password/t/sqlite.db",
+            "Library/Messages/chat.db",
+            "Library/Mail/V10/Envelope Index",
+            "Library/Keychains/login.keychain-db",
+            "Library/Cookies/Cookies.binarycookies",
+            "Library/Accounts/Accounts4.sqlite",
+            // macOS Library/Application Support messengers, password managers, IDEs
+            "Library/Application Support/Telegram Desktop/tdata/key_datas",
+            "Library/Application Support/Slack/Cookies",
+            "Library/Application Support/Discord/Local Storage/leveldb/000003.log",
+            "Library/Application Support/1Password/data.sqlite",
+            "Library/Application Support/Bitwarden/data.json",
+            "Library/Application Support/KeePassXC/keepassxc.ini",
+            "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+            "Library/Application Support/Claude/config.json",
+            "Library/Application Support/Code/User/globalStorage/state.vscdb",
+            "Library/Application Support/Antigravity/session.json",
+            // Shell histories & dotfiles in $HOME
+            ".zsh_history",
+            ".bash_history",
+            ".python_history",
+            ".node_repl_history",
+            ".lesshst",
+            ".pgpass",
+            ".my.cnf",
+            ".netrc",
+            ".vault-token",
+            ".s3cfg",
+            ".boto",
+            // Sensitive .config subdirs
+            ".config/rclone/rclone.conf",
+            ".config/aws/credentials",
+            ".config/sops/age/keys.txt",
+            ".config/1Password/settings/settings.json",
+            ".config/Bitwarden/data.json",
+            ".config/Tabby/config.yaml",
+            // AI agent configs in $HOME
+            ".codex/auth.json",
+            ".claude/settings.json",
+            ".claude.json",
+            ".gemini/oauth_creds.json",
+        ];
+
+        for rel in blocked_home_paths {
+            let f = fake_home.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, b"secret").unwrap();
+            let res = validate_upload_paths_with_roots(
+                &[f.to_string_lossy().into_owned()],
+                Some(&fake_home),
+                std::slice::from_ref(&fake_data),
+            );
+            assert!(res.is_err(), "must reject sensitive home file {}", f.display());
+        }
+
+        // Cross-platform Windows AppData messenger & password manager paths.
+        let win_home = Path::new(r"C:\Users\Alice");
+        for win_path in [
+            r"C:\Users\Alice\AppData\Roaming\Telegram Desktop\tdata\key_datas",
+            r"C:\Users\Alice\AppData\Roaming\Discord\Local Storage\leveldb\000003.log",
+            r"C:\Users\Alice\AppData\Roaming\Slack\Cookies",
+            r"C:\Users\Alice\AppData\Roaming\1Password\data.sqlite",
+            r"C:\Users\Alice\AppData\Roaming\Bitwarden\data.json",
+            r"C:\Users\Alice\AppData\Roaming\KeePassXC\keepassxc.ini",
+            r"C:\Users\Alice\AppData\Roaming\rclone\rclone.conf",
+            r"C:\Users\Alice\AppData\Local\1Password\data.sqlite",
+        ] {
+            assert!(
+                is_forbidden_upload_path(Path::new(win_path), Some(win_home), std::slice::from_ref(&fake_data)).is_some(),
+                "must reject Windows sensitive path {win_path}"
+            );
+        }
+
+        // Secret filenames and extensions must be blocked in ANY folder (Documents, Downloads, /tmp, Volumes).
+        let secret_filenames = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "cert.pem",
+            "server.key",
+            "bundle.p12",
+            "cert.pfx",
+            "wallet.kdbx",
+            "trust.jks",
+            "app.keystore",
+            "deploy.ppk",
+            "credentials.json",
+            "service-account.json",
+            "service-account-prod.json",
+        ];
+        for dir in [&tmp_dir, &documents, &downloads] {
+            std::fs::create_dir_all(dir).unwrap();
+            for fname in secret_filenames {
+                let f = dir.join(fname);
+                std::fs::write(&f, b"secret").unwrap();
+                let res = validate_upload_paths_with_roots(
+                    &[f.to_string_lossy().into_owned()],
+                    Some(&fake_home),
+                    std::slice::from_ref(&fake_data),
+                );
+                assert!(res.is_err(), "must reject secret filename {}", f.display());
+            }
+        }
+        assert!(
+            is_forbidden_upload_path(Path::new("/Volumes/Work/project/.env"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_some(),
+            "must reject .env on mounted volume"
+        );
+
+        // Normal media files in /tmp, Downloads, Documents, and Volumes remain allowed.
+        for ok_file in [
+            tmp_dir.join("photo.png"),
+            downloads.join("photo.png"),
+            downloads.join("video.mp4"),
+            documents.join("report.pdf"),
+        ] {
+            std::fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+            std::fs::write(&ok_file, b"ok").unwrap();
+            let res = validate_upload_paths_with_roots(
+                &[ok_file.to_string_lossy().into_owned()],
+                Some(&fake_home),
+                std::slice::from_ref(&fake_data),
+            );
+            assert!(res.is_ok(), "must allow normal file {}", ok_file.display());
+        }
+        assert!(is_forbidden_upload_path(Path::new("/Volumes/Work/file.png"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
