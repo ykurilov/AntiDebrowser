@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 use antidebrowser_core::cdp::{fetch_cdp_version, graceful_browser_close, CdpError};
 use antidebrowser_core::launcher::{LaunchOptions, Launcher};
 use antidebrowser_core::models::{
-    AppSettings, ProfileCreateInput, ProfileLifecycleState, ProxyScheme, ProxySpec, RedactedString,
+    AppSettings, CloseCleanupPolicy, ProfileCreateInput, ProfileLifecycleState, ProfileUpdateInput,
+    ProxyScheme, ProxySpec, RedactedString,
 };
 use antidebrowser_core::process_macos::{find_profile_dir_holders, send_sigkill};
 use antidebrowser_core::profile_id::resolve_profile_dir;
 use antidebrowser_core::runtime::{discover_runtimes, is_forbidden_runtime_path};
+use antidebrowser_core::session_restore::read_saved_session;
 use antidebrowser_core::store::Store;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -393,4 +395,161 @@ async fn live_e2e_focus_recreates_window_when_zero_pages_and_detects_external_ex
     launcher.wait_for_cache_clear(&prof.id).await;
     let dir = resolve_profile_dir(&launcher.profiles_root(), &prof.id).unwrap();
     assert!(find_profile_dir_holders(&dir).unwrap_or_default().is_empty());
+}
+
+#[tokio::test]
+async fn live_e2e_background_launch_preserves_saved_tabs_and_respects_clear_tabs() {
+    let mut guard = LiveTestGuard::new("e2e_bg_session_restore");
+    let (store, launcher) = setup_store_and_launcher(&guard);
+    let http_cancel = CancellationToken::new();
+    guard.register_cancel(http_cancel.clone());
+    let (http_port, http_srv) = start_test_http_server(http_cancel.clone()).await;
+
+    let prof = store
+        .create_profile(
+            ProfileCreateInput {
+                id: Some("p_e2e_bg_sess1".into()),
+                name: "E2E BG Session Restore".into(),
+                ..Default::default()
+            },
+            136,
+            8,
+        )
+        .unwrap();
+    guard.register_profile(&prof.id);
+
+    let bg_opts = LaunchOptions { headless: false, automation_client: true, sync_geoip: false };
+    let expected_urls = vec![
+        format!("http://127.0.0.1:{http_port}/tab1"),
+        format!("http://127.0.0.1:{http_port}/tab2"),
+        format!("http://127.0.0.1:{http_port}/tab3"),
+    ];
+
+    // 1. First background launch: open 3 real tabs, remove initial about:blank, stop cleanly.
+    let dp1 = launcher.start_profile(&prof.id, bg_opts).await.unwrap().runtime.debug_port.unwrap();
+    let mut cdp1 = CdpTestClient::connect(dp1).await.unwrap();
+    let initial_blanks = page_target_ids(&cdp1.rpc("Target.getTargets", json!({}), None).await.unwrap());
+    for u in &expected_urls {
+        cdp1.rpc("Target.createTarget", json!({ "url": u, "background": true }), None).await.unwrap();
+    }
+    for blank_id in initial_blanks {
+        let _ = cdp1.rpc("Target.closeTarget", json!({ "targetId": blank_id }), None).await;
+    }
+    let dir = resolve_profile_dir(&launcher.profiles_root(), &prof.id).unwrap();
+    // Wait for Chromium's SessionService save debounce (~2.5s) to flush Session_* to disk.
+    let flush_dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < flush_dl {
+        if read_saved_session(&dir).tab_count() >= expected_urls.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(cdp1);
+    assert!(launcher.stop_profile(&prof.id, false).await.unwrap().closed);
+    launcher.wait_for_cache_clear(&prof.id).await;
+
+    let sess_files: Vec<_> = std::fs::read_dir(dir.join("Default").join("Sessions"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+        .collect();
+    let parsed_mid = read_saved_session(&dir);
+    assert_eq!(
+        parsed_mid.tab_count(),
+        expected_urls.len(),
+        "expected Chromium to persist {} tabs in Default/Sessions before restart; files={sess_files:?}, parsed={parsed_mid:?}",
+        expected_urls.len()
+    );
+
+    // 2. Second background launch: all 3 user tabs must be restored without stray about:blank.
+    let dp2 = launcher.start_profile(&prof.id, bg_opts).await.unwrap().runtime.debug_port.unwrap();
+    let mut cdp2 = CdpTestClient::connect(dp2).await.unwrap();
+    let dl = Instant::now() + Duration::from_secs(8);
+    let mut page_urls: Vec<String> = Vec::new();
+    while Instant::now() < dl {
+        let t = cdp2.rpc("Target.getTargets", json!({}), None).await.unwrap();
+        page_urls = t
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("page"))
+            .filter_map(|i| i.get("url").and_then(Value::as_str).map(str::to_owned))
+            .filter(|u| !u.starts_with("devtools://"))
+            .collect();
+        if expected_urls.iter().all(|u| page_urls.contains(u)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for u in &expected_urls {
+        assert!(page_urls.contains(u), "expected restored tab {u} in {page_urls:?}");
+    }
+    assert!(!page_urls.iter().any(|u| u == "about:blank"), "unexpected stray about:blank in {page_urls:?}");
+
+    // 3. Agent opens its own 4th tab and closes only it -> all 3 user tabs remain intact.
+    let agent_url = format!("http://127.0.0.1:{http_port}/agent-work");
+    let agent_tid = cdp2
+        .rpc("Target.createTarget", json!({ "url": &agent_url, "background": true }), None)
+        .await
+        .unwrap()["targetId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    cdp2.rpc("Target.closeTarget", json!({ "targetId": agent_tid }), None).await.unwrap();
+    // Wait for Chromium's SessionService save debounce (~2.5s) to record the closed agent tab.
+    let flush2_dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < flush2_dl {
+        let flat: Vec<String> = read_saved_session(&dir).windows.into_iter().flat_map(|w| w.tabs).collect();
+        if expected_urls.iter().all(|u| flat.contains(u)) && !flat.contains(&agent_url) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(cdp2);
+
+    assert!(launcher.stop_profile(&prof.id, false).await.unwrap().closed);
+    launcher.wait_for_cache_clear(&prof.id).await;
+
+    // 4. Saved SNSS on disk still preserves all 3 user tabs (without the closed agent tab).
+    let saved_after = read_saved_session(&dir);
+    let saved_flat: Vec<String> = saved_after.windows.into_iter().flat_map(|w| w.tabs).collect();
+    for u in &expected_urls {
+        assert!(saved_flat.contains(u), "expected {u} persisted in SNSS after stop, got {saved_flat:?}");
+    }
+    assert!(!saved_flat.contains(&agent_url), "closed agent tab must not remain in saved session: {saved_flat:?}");
+
+    // 5. With clear_tabs=true, background launch must NOT restore previous tabs.
+    store
+        .update_profile(
+            &prof.id,
+            ProfileUpdateInput {
+                close_cleanup: Some(CloseCleanupPolicy { clear_tabs: true, ..Default::default() }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dp3 = launcher.start_profile(&prof.id, bg_opts).await.unwrap().runtime.debug_port.unwrap();
+    let mut cdp3 = CdpTestClient::connect(dp3).await.unwrap();
+    let t3 = cdp3.rpc("Target.getTargets", json!({}), None).await.unwrap();
+    let urls3: Vec<String> = t3
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| i.get("type").and_then(Value::as_str) == Some("page"))
+        .filter_map(|i| i.get("url").and_then(Value::as_str).map(str::to_owned))
+        .filter(|u| !u.starts_with("devtools://"))
+        .collect();
+    assert_eq!(urls3, vec!["about:blank".to_owned()], "clear_tabs=true must skip session restore and open about:blank");
+    drop(cdp3);
+
+    assert!(launcher.stop_profile(&prof.id, false).await.unwrap().closed);
+    launcher.wait_for_cache_clear(&prof.id).await;
+    assert!(find_profile_dir_holders(&dir).unwrap_or_default().is_empty());
+    http_cancel.cancel();
+    http_srv.abort();
 }

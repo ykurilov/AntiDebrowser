@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
 use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
+use crate::session_restore::SavedSession;
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
 const PROBE_URL: &str = "https://fingerprint.antidebrowser.invalid/?probe=1";
@@ -123,22 +124,82 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
     }
 }
 
-/// Ensures a Chromium instance launched with `--no-startup-window` has at least one
-/// background page window (`newWindow: true, background: true`) without stealing OS focus.
-pub async fn ensure_background_window_via_cdp(debug_port: u16, timeout: Duration) -> Result<(), CdpError> {
+/// Ensures a Chromium instance launched with `--no-startup-window` has background page windows
+/// without stealing OS focus, restoring `saved_session` tabs when available or falling back to a
+/// single `about:blank` background window.
+pub async fn ensure_background_window_via_cdp(
+    debug_port: u16,
+    saved_session: &SavedSession,
+    timeout: Duration,
+) -> Result<(), CdpError> {
     let deadline = Instant::now() + timeout;
     let mut conn = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline).await?;
     let targets = conn.call("Target.getTargets", json!({}), None, deadline).await?;
-    if pick_page_target_id(&targets).is_some() {
+    let existing_pages = list_non_devtools_pages(&targets);
+
+    if saved_session.is_empty() {
+        if !existing_pages.is_empty() {
+            return Ok(());
+        }
+        conn.call(
+            "Target.createTarget",
+            json!({ "url": "about:blank", "newWindow": true, "background": true }),
+            None,
+            deadline,
+        )
+        .await?;
         return Ok(());
     }
-    conn.call(
-        "Target.createTarget",
-        json!({ "url": "about:blank", "newWindow": true, "background": true }),
-        None,
-        deadline,
-    )
-    .await?;
+
+    // If Chromium already has real non-blank pages open, never duplicate them.
+    if existing_pages.iter().any(|(_, url)| !is_blank_placeholder_url(url)) {
+        return Ok(());
+    }
+    let placeholder_ids: Vec<String> = existing_pages.into_iter().map(|(id, _)| id).collect();
+
+    let mut created_any = false;
+    'outer: for window in &saved_session.windows {
+        let mut window_opened = false;
+        for url in &window.tabs {
+            let params = if !window_opened {
+                json!({ "url": url, "newWindow": true, "background": true })
+            } else {
+                json!({ "url": url, "background": true })
+            };
+            match conn.call("Target.createTarget", params, None, deadline).await {
+                Ok(_) => {
+                    window_opened = true;
+                    created_any = true;
+                }
+                Err(err @ (CdpError::WebSocket(_) | CdpError::Timeout(_))) => {
+                    tracing::warn!(debug_port, url = %url, error = %err, "aborting session restore due to CDP transport/timeout error");
+                    break 'outer;
+                }
+                Err(err) => {
+                    tracing::warn!(debug_port, url = %url, error = %err, "failed to restore saved tab via CDP; continuing");
+                }
+            }
+        }
+    }
+
+    if created_any {
+        for blank_id in placeholder_ids {
+            let _ = conn
+                .call("Target.closeTarget", json!({ "targetId": blank_id }), None, deadline)
+                .await;
+        }
+        return Ok(());
+    }
+
+    if placeholder_ids.is_empty() {
+        conn.call(
+            "Target.createTarget",
+            json!({ "url": "about:blank", "newWindow": true, "background": true }),
+            None,
+            deadline,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -683,6 +744,31 @@ fn pick_page_target_id(targets: &Value) -> Option<String> {
         .get("targetId")?.as_str().map(str::to_owned)
 }
 
+fn list_non_devtools_pages(targets: &Value) -> Vec<(String, String)> {
+    targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            if t.get("type").and_then(Value::as_str) != Some("page") {
+                return None;
+            }
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.starts_with("devtools://") {
+                return None;
+            }
+            let id = t.get("targetId").and_then(Value::as_str)?.to_owned();
+            Some((id, url.to_owned()))
+        })
+        .collect()
+}
+
+fn is_blank_placeholder_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
 fn parse_observed_fingerprint(val: &Value) -> Result<ObservedFingerprint, CdpError> {
     let o = val.as_object().ok_or_else(|| CdpError::InvalidResponse("probe result is not a JSON object".into()))?;
     let s = |k: &str| o.get(k)?.as_str().filter(|v| !v.is_empty()).map(str::to_owned);
@@ -1050,5 +1136,126 @@ mod tests {
         assert!(!sent_err.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"")), "must not pass targetId to createIsolatedWorld");
         assert!(!sent_err.iter().any(|m| m.contains("\"Runtime.evaluate\"")), "must not fall back to MAIN world evaluate");
         assert!(sent_err.iter().any(|m| m.contains("\"Target.detachFromTarget\"")), "must still detach session");
+    }
+
+    #[tokio::test]
+    async fn ensure_background_window_restores_saved_session_or_falls_back_to_about_blank() {
+        use crate::session_restore::SavedWindow;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_bg_cdp(
+            initial_targets: Value,
+            fail_urls: Vec<&'static str>,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+            let (http, ws_l) = (
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            );
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut calls = Vec::new();
+                let mut counter = 0u32;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            calls.push(req.clone());
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
+                                "Target.createTarget" => {
+                                    let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+                                    if fail_urls.contains(&url) {
+                                        json!({ "id": id, "error": { "code": -32000, "message": "failed to create target" } })
+                                    } else {
+                                        counter += 1;
+                                        json!({ "id": id, "result": { "targetId": format!("t-{counter}") } })
+                                    }
+                                }
+                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        }
+                    }
+                }
+                let _ = tx.send(calls);
+            });
+            (http_port, rx)
+        }
+
+        // 1. Empty saved session -> creates single about:blank background window
+        let (p1, rx1) = spawn_bg_cdp(json!([]), vec![]).await;
+        ensure_background_window_via_cdp(p1, &SavedSession::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let calls1 = rx1.await.unwrap();
+        let creates1: Vec<_> = calls1.iter().filter(|c| c["method"] == "Target.createTarget").collect();
+        assert_eq!(creates1.len(), 1);
+        assert_eq!(creates1[0]["params"], json!({ "url": "about:blank", "newWindow": true, "background": true }));
+
+        // 2. Saved multi-window session -> opens each window with newWindow:true for first tab and background:true for rest, no about:blank
+        let saved = SavedSession {
+            windows: vec![
+                SavedWindow { tabs: vec!["https://example.com/".into(), "https://example.org/".into()] },
+                SavedWindow { tabs: vec!["https://iana.org/".into()] },
+            ],
+        };
+        let (p2, rx2) = spawn_bg_cdp(json!([]), vec![]).await;
+        ensure_background_window_via_cdp(p2, &saved, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let calls2 = rx2.await.unwrap();
+        let creates2: Vec<_> = calls2.iter().filter(|c| c["method"] == "Target.createTarget").collect();
+        assert_eq!(creates2.len(), 3);
+        assert_eq!(creates2[0]["params"], json!({ "url": "https://example.com/", "newWindow": true, "background": true }));
+        assert_eq!(creates2[1]["params"], json!({ "url": "https://example.org/", "background": true }));
+        assert_eq!(creates2[2]["params"], json!({ "url": "https://iana.org/", "newWindow": true, "background": true }));
+
+        // 3. Existing stray about:blank gets closed after restoring real tabs
+        let (p3, rx3) = spawn_bg_cdp(
+            json!([{ "targetId": "blank-0", "type": "page", "url": "about:blank" }]),
+            vec![],
+        )
+        .await;
+        ensure_background_window_via_cdp(p3, &saved, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let calls3 = rx3.await.unwrap();
+        assert!(calls3.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-0"));
+
+        // 4. If every saved tab fails to create, falls back to about:blank
+        let fail_saved = SavedSession {
+            windows: vec![SavedWindow { tabs: vec!["https://bad.example/".into()] }],
+        };
+        let (p4, rx4) = spawn_bg_cdp(json!([]), vec!["https://bad.example/"]).await;
+        ensure_background_window_via_cdp(p4, &fail_saved, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let calls4 = rx4.await.unwrap();
+        let creates4: Vec<_> = calls4.iter().filter(|c| c["method"] == "Target.createTarget").collect();
+        assert_eq!(creates4.len(), 2);
+        assert_eq!(creates4[1]["params"], json!({ "url": "about:blank", "newWindow": true, "background": true }));
     }
 }

@@ -49,6 +49,7 @@ use crate::proxy::{
     RelayStartError,
 };
 use crate::runtime::{compute_file_sha256, resolve_active_runtime, RuntimeError};
+use crate::session_restore::{read_saved_session, SavedSession};
 use crate::store::{Store, StoreError};
 
 pub const DEBUG_PORT_MIN: u16 = 9333;
@@ -151,6 +152,10 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
     !profile.fingerprint.timezone_manual && !has_non_empty(check.and_then(|c| c.geo.as_ref()).and_then(|g| g.timezone.as_deref()))
 }
 
+fn should_restore_session_via_cdp(spec: &ChromiumCommandSpec, close_cleanup: &CloseCleanupPolicy) -> bool {
+    spec.needs_background_window_init && !close_cleanup.clear_tabs
+}
+
 /// Pure function assembling Chromium's exact argv and environment variables.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chromium_command_spec(
@@ -186,7 +191,7 @@ pub fn build_chromium_command_spec(
     if headless && !runtime.capabilities.supports_native_fingerprint_flags {
         args.push("--disable-blink-features=AutomationControlled".into());
     }
-    args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials".into());
+    args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage".into());
     if cfg!(target_os = "macos") {
         args.push("--use-mock-keychain".into());
     }
@@ -455,6 +460,16 @@ impl Launcher {
             effective_headless, has_restorable_session(&user_data_dir), exit_ip.as_deref(), host_logical_cores(),
             background_launch,
         );
+        // Read previous SNSS session strictly BEFORE spawning Chromium so `--no-startup-window`
+        // cannot overwrite `Default/Sessions/Session_*` with a fresh empty session first.
+        let saved_session = if should_restore_session_via_cdp(&spec, &profile.close_cleanup) {
+            let dir_for_session = user_data_dir.clone();
+            tokio::task::spawn_blocking(move || read_saved_session(&dir_for_session))
+                .await
+                .unwrap_or_default()
+        } else {
+            SavedSession::default()
+        };
 
         let binary_sha256 = runtime.sha256.clone().or_else(|| compute_file_sha256(&spec.program).ok()).unwrap_or_default();
         let loaded_extension_ids = profile.extensions.clone();
@@ -521,8 +536,13 @@ impl Launcher {
         };
 
         if spec.needs_background_window_init {
-            if let Err(err) = ensure_background_window_via_cdp(debug_port, Duration::from_secs(5)).await {
-                tracing::warn!(profile_id, debug_port, error = %err, "failed to create initial background window via CDP");
+            let init_timeout = if saved_session.is_empty() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(15)
+            };
+            if let Err(err) = ensure_background_window_via_cdp(debug_port, &saved_session, init_timeout).await {
+                tracing::warn!(profile_id, debug_port, error = %err, "failed to create initial background window / restore session via CDP");
             }
         }
 
@@ -1780,7 +1800,7 @@ mod tests {
         assert!(spec.env_set.iter().any(|(k, v)| k == "GOOGLE_API_KEY" && v == "no"));
         assert!(spec.env_set.iter().any(|(k, v)| k == "TZ" && v == &profile.fingerprint.timezone));
         assert!(spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_ID".into()) && spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_SECRET".into()));
-        assert_eq!(spec.args.iter().filter(|a| a.starts_with("--disable-features=")).collect::<Vec<_>>(), vec!["--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials"]);
+        assert_eq!(spec.args.iter().filter(|a| a.starts_with("--disable-features=")).collect::<Vec<_>>(), vec!["--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage"]);
         if cfg!(target_os = "macos") { assert!(spec.args.contains(&"--use-mock-keychain".into())); }
         assert!(spec.args.contains(&"--proxy-server=http://127.0.0.1:51234".into()));
         assert!(!spec.args.iter().any(|a| a.contains("secret_user") || a.contains("super_secret_password_999")));
@@ -1855,6 +1875,14 @@ mod tests {
         assert!(!bg_hl.needs_background_window_init);
         assert!(!bg_hl.args.contains(&"--no-startup-window".into()));
         assert!(bg_hl.args.contains(&"--headless=new".into()));
+
+        // 4. CDP session restoration is enabled only for background windowed launches without clear_tabs.
+        let keep_tabs = CloseCleanupPolicy::default();
+        let clear_tabs = CloseCleanupPolicy { clear_tabs: true, ..Default::default() };
+        assert!(!should_restore_session_via_cdp(&manual_sess, &keep_tabs));
+        assert!(should_restore_session_via_cdp(&bg_sess, &keep_tabs));
+        assert!(!should_restore_session_via_cdp(&bg_sess, &clear_tabs));
+        assert!(!should_restore_session_via_cdp(&bg_hl, &keep_tabs));
     }
 
     #[tokio::test]
