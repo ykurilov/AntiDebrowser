@@ -17,6 +17,7 @@ pub mod proxy;
 pub mod runtime;
 pub mod session_restore;
 pub mod store;
+pub mod vault;
 
 /// Application bundle identifier used for macOS App Support directory layout.
 pub const APP_IDENTIFIER: &str = "com.antidebrowser.desktop";

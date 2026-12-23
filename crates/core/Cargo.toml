@@ -36,9 +36,15 @@ p256.workspace = true
 der.workspace = true
 spki.workspace = true
 prost.workspace = true
+aes-gcm.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 sysinfo.workspace = true
+windows-sys.workspace = true

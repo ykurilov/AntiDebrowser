@@ -1,4 +1,4 @@
-//! Parallel GeoIP resolution (MaxMind GeoJS priority vs ip-api + IPv6 fallback) with 60s TTL cache.
+//! Parallel HTTPS-only GeoIP resolution (MaxMind GeoJS priority vs ipinfo + IPv6 fallback) with 60s TTL cache.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,7 +26,7 @@ impl Default for GeoIpEndpoints {
         Self {
             primary_url: "https://get.geojs.io/v1/ip/geo.json".into(),
             primary_timeout: Duration::from_secs(4),
-            secondary_url: "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,timezone,lat,lon,isp,query".into(),
+            secondary_url: "https://ipinfo.io/json".into(),
             secondary_timeout: Duration::from_secs(10),
             ipv6_fallback_url: "https://v6.ipinfo.io/json".into(),
             ipv6_fallback_timeout: Duration::from_secs(10),
@@ -80,7 +80,7 @@ impl GeoIpCache {
     }
 }
 
-/// Races GeoJS (primary, MaxMind priority) with ip-api (secondary), then falls back to `v6.ipinfo`.
+/// Races GeoJS (primary, MaxMind priority) with ipinfo (secondary, HTTPS), then falls back to `v6.ipinfo`.
 pub async fn lookup_exit_geoip(
     local_proxy_url: Option<&str>,
     cache_key: Option<&str>,
@@ -101,7 +101,7 @@ pub async fn lookup_exit_geoip(
     let client = builder.build().ok()?;
 
     let primary = fetch_geojs(&client, &endpoints.primary_url, endpoints.primary_timeout);
-    let secondary = fetch_ip_api(&client, &endpoints.secondary_url, endpoints.secondary_timeout);
+    let secondary = fetch_ipinfo(&client, &endpoints.secondary_url, endpoints.secondary_timeout, "ipinfo");
     tokio::pin!(primary);
     tokio::pin!(secondary);
 
@@ -117,7 +117,7 @@ pub async fn lookup_exit_geoip(
     };
 
     if resolved.is_none() && !endpoints.ipv6_fallback_url.is_empty() {
-        resolved = fetch_v6_ipinfo(&client, &endpoints.ipv6_fallback_url, endpoints.ipv6_fallback_timeout).await;
+        resolved = fetch_ipinfo(&client, &endpoints.ipv6_fallback_url, endpoints.ipv6_fallback_timeout, "v6.ipinfo").await;
     }
     if let (Some(info), Some(key), Some(c)) = (&resolved, cache_key, cache) {
         c.insert(key.to_owned(), info.clone());
@@ -125,8 +125,19 @@ pub async fn lookup_exit_geoip(
     resolved
 }
 
+fn is_allowed_geoip_url(url: &str, allow_test_http: bool) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("https://") {
+        return true;
+    }
+    allow_test_http && trimmed.starts_with("http://")
+}
+
 async fn fetch_json_obj(client: &reqwest::Client, url: &str, timeout: Duration) -> Option<serde_json::Map<String, Value>> {
-    if url.is_empty() {
+    if !is_allowed_geoip_url(url, cfg!(test)) {
         return None;
     }
     let resp = tokio::time::timeout(timeout, client.get(url).send()).await.ok()?.ok()?;
@@ -182,19 +193,7 @@ async fn fetch_geojs(client: &reqwest::Client, url: &str, timeout: Duration) -> 
     ))
 }
 
-async fn fetch_ip_api(client: &reqwest::Client, url: &str, timeout: Duration) -> Option<GeoIpInfo> {
-    let o = fetch_json_obj(client, url, timeout).await?;
-    if o.get("status").and_then(Value::as_str) != Some("success") {
-        return None;
-    }
-    Some(build_geo_info(
-        canonical_ip(o.get("query")?.as_str()?)?, j_str(&o, "countryCode"), j_str(&o, "country"),
-        j_str(&o, "regionName"), j_str(&o, "city"), j_str(&o, "timezone"), j_str(&o, "isp"),
-        (j_f64(&o, "lat"), j_f64(&o, "lon")), "ip-api",
-    ))
-}
-
-async fn fetch_v6_ipinfo(client: &reqwest::Client, url: &str, timeout: Duration) -> Option<GeoIpInfo> {
+async fn fetch_ipinfo(client: &reqwest::Client, url: &str, timeout: Duration, source: &str) -> Option<GeoIpInfo> {
     let o = fetch_json_obj(client, url, timeout).await?;
     let coords = o
         .get("loc")
@@ -205,7 +204,7 @@ async fn fetch_v6_ipinfo(client: &reqwest::Client, url: &str, timeout: Duration)
     Some(build_geo_info(
         canonical_ip(o.get("ip")?.as_str()?)?, j_str(&o, "country"), None,
         j_str(&o, "region"), j_str(&o, "city"), j_str(&o, "timezone"), j_str(&o, "org"),
-        coords, "v6.ipinfo",
+        coords, source,
     ))
 }
 
@@ -250,18 +249,26 @@ mod tests {
 
     #[tokio::test]
     async fn race_priority_fallback_ipv6_and_negative_cache() {
+        let defaults = GeoIpEndpoints::default();
+        for url in [&defaults.primary_url, &defaults.secondary_url, &defaults.ipv6_fallback_url] {
+            assert!(url.starts_with("https://"), "GeoIP default endpoint must use HTTPS: {url}");
+            assert!(!url.contains("ip-api.com"), "insecure ip-api.com endpoint must be removed: {url}");
+        }
+        assert!(is_allowed_geoip_url("https://get.geojs.io/v1/ip/geo.json", false));
+        assert!(!is_allowed_geoip_url("http://ip-api.com/json/", false));
+
         let (p, _) = spawn_mock_json(r#"{"ip":"198.51.100.10","country_code":"DE","country":"Germany","city":"Frankfurt","timezone":"Europe/Berlin","latitude":"50.1109","longitude":"8.6821","organization_name":"Hetzner"}"#, Duration::from_millis(80), "200 OK").await;
-        let (s, _) = spawn_mock_json(r#"{"status":"success","query":"198.51.100.10","country":"United States","countryCode":"US","regionName":"California","city":"Los Angeles","timezone":"America/Los_Angeles","lat":34.05,"lon":-118.24,"isp":"FastNet"}"#, Duration::from_millis(10), "200 OK").await;
+        let (s, _) = spawn_mock_json(r#"{"ip":"198.51.100.10","country":"US","region":"California","city":"Los Angeles","timezone":"America/Los_Angeles","loc":"34.05,-118.24","org":"FastNet"}"#, Duration::from_millis(10), "200 OK").await;
 
         let primary_win = lookup_exit_geoip(None, None, None, &ep(p, 500, s.clone(), String::new())).await.unwrap();
         assert_eq!((primary_win.source.as_str(), primary_win.city.as_deref(), primary_win.locale.as_deref(), primary_win.latitude), ("geojs", Some("Frankfurt"), Some("de"), Some(50.1109)));
 
         let (p_slow, _) = spawn_mock_json(r#"{"ip":"198.51.100.10","country_code":"DE","timezone":"Europe/Berlin"}"#, Duration::from_millis(600), "200 OK").await;
         let sec_win = lookup_exit_geoip(None, None, None, &ep(p_slow, 100, s, String::new())).await.unwrap();
-        assert_eq!((sec_win.source.as_str(), sec_win.country_code.as_deref(), sec_win.locale.as_deref()), ("ip-api", Some("US"), Some("en-US")));
+        assert_eq!((sec_win.source.as_str(), sec_win.country_code.as_deref(), sec_win.locale.as_deref()), ("ipinfo", Some("US"), Some("en-US")));
 
         let (p_err, p_hits) = spawn_mock_json("err", Duration::ZERO, "500 Internal Server Error").await;
-        let (s_err, _) = spawn_mock_json(r#"{"status":"fail"}"#, Duration::ZERO, "200 OK").await;
+        let (s_err, _) = spawn_mock_json(r#"{"error":"rate_limit"}"#, Duration::ZERO, "200 OK").await;
         let (v6, v6_hits) = spawn_mock_json(r#"{"ip":"2001:0DB8::1","country":"NL","region":"North Holland","city":"Amsterdam","timezone":"Europe/Amsterdam","loc":"52.3676,4.9041","org":"AS12345"}"#, Duration::ZERO, "200 OK").await;
         let cache = GeoIpCache::new();
         assert!(lookup_exit_geoip(None, Some("k"), Some(&cache), &ep(p_err.clone(), 200, s_err.clone(), String::new())).await.is_none());

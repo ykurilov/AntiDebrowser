@@ -2,7 +2,7 @@
 //! and SOCKS5 (RFC 1928/1929) upstreams with structured failure telemetry and instant kill-switch.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::{ProxyFailureReason, ProxyScheme, ProxySpec};
-use crate::proxy::ip::strip_brackets;
+use crate::proxy::ip::{parse_ipv4_lenient, strip_brackets};
 use crate::proxy::socks5::{connect_tcp_classified, open_socks5_tunnel};
 
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -216,6 +216,18 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<RelayContext>)
         let _ = write_error_response(&mut client, 400, "Bad Request").await;
         return;
     };
+    if !is_loopback_host(&ctx.proxy.host) {
+        let target_host = if req.method.eq_ignore_ascii_case("CONNECT") {
+            parse_authority_host_port(&req.target, 443).map(|(h, _)| h)
+        } else {
+            extract_http_target(&req).map(|(h, _, _)| h)
+        };
+        if target_host.as_deref().is_some_and(is_forbidden_ssrf_target) {
+            tracing::warn!(target = ?target_host, "relay blocked SSRF target toward loopback/link-local/metadata");
+            let _ = write_error_response(&mut client, 403, "Forbidden").await;
+            return;
+        }
+    }
     match ctx.proxy.scheme {
         ProxyScheme::Http => handle_http_or_https_proxy(client, req, rest, ctx, false).await,
         ProxyScheme::Https => handle_http_or_https_proxy(client, req, rest, ctx, true).await,
@@ -517,6 +529,46 @@ fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(Stri
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = strip_brackets(host.trim()).trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        };
+    }
+    parse_ipv4_lenient(trimmed).is_some_and(|v4| v4.is_loopback())
+}
+
+fn is_forbidden_ssrf_target(host: &str) -> bool {
+    let trimmed = strip_brackets(host.trim()).trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+    {
+        return true;
+    }
+    if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+        let mapped_forbidden = v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified());
+        return v6.is_loopback() || v6.is_unspecified() || is_link_local || mapped_forbidden;
+    }
+    if let Some(v4) = parse_ipv4_lenient(trimmed) {
+        return v4.is_loopback() || v4.is_link_local() || v4.is_unspecified();
+    }
+    false
+}
+
 fn extract_http_target(req: &ParsedHttpRequest) -> Option<(String, u16, String)> {
     if req.target.starts_with("http://") || req.target.starts_with("https://") {
         let parsed = url::Url::parse(&req.target).ok()?;
@@ -539,7 +591,7 @@ mod tests {
     use crate::models::RedactedString;
 
     fn local_spec(scheme: ProxyScheme, port: u16, user: &str, pass: &str) -> ProxySpec {
-        ProxySpec { scheme, host: "127.0.0.1".into(), port, username: user.into(), password: RedactedString::new(pass) }
+        ProxySpec { scheme, host: "127.0.0.1".into(), port, username: user.into(), password: RedactedString::new(pass), has_password: !pass.is_empty() }
     }
 
     async fn read_head_str(stream: &mut TcpStream) -> String {
@@ -728,5 +780,51 @@ mod tests {
         assert!(read_head_str(&mut c).await.starts_with("HTTP/1.1 502 "));
         assert_eq!(r407.take_last_failure().unwrap().http_status, Some(407));
         r407.close();
+    }
+
+    #[tokio::test]
+    async fn blocks_ssrf_targets_when_upstream_is_not_loopback() {
+        // Non-loopback upstream (unreachable TEST-NET-2 IP); SSRF check must reject with 403 immediately
+        // without waiting for an upstream TCP connect timeout.
+        let remote_spec = ProxySpec {
+            scheme: ProxyScheme::Http,
+            host: "198.51.100.10".into(),
+            port: 8080,
+            username: "u".into(),
+            password: RedactedString::new("p"),
+            has_password: true,
+        };
+        let relay = ProxyRelayHandle::start_with_timeout(remote_spec, 0, Duration::from_secs(5)).await.unwrap();
+
+        for connect_target in [
+            "127.0.0.1:9333",
+            "127.1.2.3:80",
+            "[::1]:9333",
+            "[::ffff:127.0.0.1]:80",
+            "localhost:8080",
+            "sub.localhost:8080",
+            "169.254.169.254:80",
+            "metadata.google.internal:80",
+            "0.0.0.0:80",
+            "[fe80::1]:80",
+        ] {
+            let (_, resp) = send_connect_and_read(&relay, connect_target).await;
+            assert!(resp.starts_with("HTTP/1.1 403 "), "CONNECT {connect_target} must be blocked with 403, got: {resp}");
+        }
+
+        for http_url in [
+            "http://127.0.0.1:12345/v1/health",
+            "http://localhost:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:9333/json/version",
+        ] {
+            let mut c = TcpStream::connect(("127.0.0.1", relay.port())).await.unwrap();
+            c.write_all(format!("GET {http_url} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).await.unwrap();
+            let resp = read_head_str(&mut c).await;
+            assert!(resp.starts_with("HTTP/1.1 403 "), "GET {http_url} must be blocked with 403, got: {resp}");
+        }
+
+        assert!(relay.last_failure().is_none());
+        relay.close();
     }
 }

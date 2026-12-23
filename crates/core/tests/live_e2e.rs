@@ -65,6 +65,9 @@ impl Drop for LiveTestGuard {
 }
 
 fn setup_store_and_launcher(guard: &LiveTestGuard) -> (Arc<Store>, Launcher) {
+    // Allow mock keychain & deterministic test vault key when live_e2e runs headless over SSH on iMac.
+    std::env::set_var("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN", "1");
+    std::env::set_var("ANTIDEBROWSER_VAULT_TEST_KEY", "antidebrowser-live-e2e-test-vault-key");
     let rt = discover_runtimes(guard.path(), None)
         .into_iter()
         .find(|r| !is_forbidden_runtime_path(Path::new(&r.executable_path)))
@@ -321,7 +324,7 @@ async fn live_e2e_socks5_relay_argv_hygiene_and_webrtc_attestation() {
     let (store, launcher) = setup_store_and_launcher(&guard);
     let ps = store.create_profile(ProfileCreateInput {
         id: Some("p_e2e_socks5".into()), name: "E2E SOCKS5 Relay".into(),
-        proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: socks_port, username: "socks_user".into(), password: RedactedString::new("s3cr3t:p@ss") }),
+        proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: socks_port, username: "socks_user".into(), password: RedactedString::new("s3cr3t:p@ss"), has_password: true }),
         ..Default::default()
     }, 136, 8).unwrap();
     guard.register_profile(&ps.id);

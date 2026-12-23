@@ -44,6 +44,7 @@ pub struct ProxySpec {
     pub port: u16,
     #[serde(default)] pub username: String,
     #[serde(default)] pub password: RedactedString,
+    #[serde(default)] pub has_password: bool,
 }
 
 impl ProxySpec {
@@ -54,7 +55,7 @@ impl ProxySpec {
             format!("{}:{}", self.host, self.port)
         }
     }
-    pub fn has_auth(&self) -> bool { !self.username.is_empty() || !self.password.is_empty() }
+    pub fn has_auth(&self) -> bool { !self.username.is_empty() || !self.password.is_empty() || self.has_password }
     pub fn to_safe_summary(&self) -> ProxySummary {
         ProxySummary {
             scheme: self.scheme, host: self.host.clone(), port: self.port,
@@ -292,6 +293,18 @@ pub struct Profile {
     pub created_at: i64,
     pub updated_at: i64,
     pub last_open_at: Option<i64>,
+}
+
+impl Profile {
+    /// Returns a UI-safe clone with any proxy password cleared while preserving `has_password`.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut cloned = self.clone();
+        if let Some(ref mut proxy) = cloned.proxy {
+            proxy.has_password = !proxy.password.is_empty() || proxy.has_password;
+            proxy.password = RedactedString::default();
+        }
+        cloned
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -641,10 +654,10 @@ mod tests {
         assert!(RedactedString::default().is_empty());
 
         for (spec, hp, disp, auth) in [
-            (ProxySpec { scheme: ProxyScheme::Http, host: "203.0.113.10".into(), port: 8080, username: "alice".into(), password: RedactedString::new("top-secret") }, "203.0.113.10:8080", "http://203.0.113.10:8080", true),
-            (ProxySpec { scheme: ProxyScheme::Https, host: "proxy.example.com".into(), port: 8443, username: String::new(), password: RedactedString::default() }, "proxy.example.com:8443", "https://proxy.example.com:8443", false),
-            (ProxySpec { scheme: ProxyScheme::Socks5, host: "2001:db8::1".into(), port: 1080, username: "bob".into(), password: RedactedString::new("pw") }, "[2001:db8::1]:1080", "socks5://[2001:db8::1]:1080", true),
-            (ProxySpec { scheme: ProxyScheme::Socks5, host: "[::1]".into(), port: 1080, username: String::new(), password: RedactedString::default() }, "[::1]:1080", "socks5://[::1]:1080", false),
+            (ProxySpec { scheme: ProxyScheme::Http, host: "203.0.113.10".into(), port: 8080, username: "alice".into(), password: RedactedString::new("top-secret"), has_password: true }, "203.0.113.10:8080", "http://203.0.113.10:8080", true),
+            (ProxySpec { scheme: ProxyScheme::Https, host: "proxy.example.com".into(), port: 8443, username: String::new(), password: RedactedString::default(), has_password: false }, "proxy.example.com:8443", "https://proxy.example.com:8443", false),
+            (ProxySpec { scheme: ProxyScheme::Socks5, host: "2001:db8::1".into(), port: 1080, username: "bob".into(), password: RedactedString::new("pw"), has_password: true }, "[2001:db8::1]:1080", "socks5://[2001:db8::1]:1080", true),
+            (ProxySpec { scheme: ProxyScheme::Socks5, host: "[::1]".into(), port: 1080, username: String::new(), password: RedactedString::default(), has_password: false }, "[::1]:1080", "socks5://[::1]:1080", false),
         ] {
             assert_eq!((spec.host_port().as_str(), spec.has_auth(), spec.to_safe_summary().display.as_str()), (hp, auth, disp));
             assert!(!spec.to_safe_summary().display.contains("top-secret") && !format!("{spec:?}").contains("top-secret"));
@@ -673,7 +686,7 @@ mod tests {
             id: "prof_01".into(), serial: 1, custom_no: Some("A-100".into()),
             name: "Main Workspace".into(), group_name: "Clients".into(),
             tags: vec!["google".into(), "warm".into()], notes: "Test notes".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.7".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass:with:colons") }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.7".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass:with:colons"), has_password: true }),
             proxy_error: None,
             last_proxy_check: Some(ProxyCheckResult {
                 status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
@@ -705,6 +718,14 @@ mod tests {
         let parsed: Profile = serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
         assert_eq!(parsed, profile);
         assert_eq!(parsed.proxy.as_ref().unwrap().password.expose(), "pass:with:colons");
+        let redacted = profile.redacted_for_ui();
+        let redacted_proxy = redacted.proxy.as_ref().unwrap();
+        assert!(redacted_proxy.has_password);
+        assert!(redacted_proxy.password.is_empty());
+        assert!(redacted_proxy.has_auth());
+        let redacted_json = serde_json::to_string(&redacted).unwrap();
+        assert!(!redacted_json.contains("pass:with:colons"));
+        assert!(redacted_json.contains("\"has_password\":true"));
 
         let settings = AppSettings { theme: ThemePreference::Dark, active_runtime_id: Some("cft-136".into()), data_dir: "/tmp/app".into(), default_agent_profile_id: Some("p_abc".into()), ..Default::default() };
         assert_eq!(serde_json::from_str::<AppSettings>(&serde_json::to_string(&settings).unwrap()).unwrap(), settings);

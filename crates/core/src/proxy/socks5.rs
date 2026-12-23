@@ -267,7 +267,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn make_spec(port: u16, user: &str, pass: &str) -> ProxySpec {
-        ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port, username: user.into(), password: RedactedString::new(pass) }
+        ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port, username: user.into(), password: RedactedString::new(pass), has_password: !pass.is_empty() }
     }
 
     #[tokio::test]

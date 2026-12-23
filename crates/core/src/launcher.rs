@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
@@ -33,14 +34,14 @@ use crate::locale;
 use crate::models::{
     CloseCleanupPolicy, FingerprintConfig, FingerprintVerdict, GeoIpInfo, GeolocationConfig,
     LaunchRecord, ObservedFingerprint, Profile, ProfileLifecycleState, ProfileRuntimeView,
-    ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus, RuntimeInfo, WebRtcPolicy,
+    ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, ProxyStatus, RuntimeInfo, WebRtcPolicy,
 };
 use crate::prefs::{
     apply_close_cleanup_policy, clean_post_stop_caches, has_restorable_session,
     prepare_profile_preferences, write_file_atomic,
 };
 use crate::process_macos::{
-    canonicalize_or_abs, extract_arg_value, find_profile_dir_holders, send_sigkill,
+    canonicalize_or_abs, extract_arg_value, find_profile_dir_holders, send_sigkill, send_sigterm,
     verify_launch_owner, ProcessInfo,
 };
 use crate::profile_id::{resolve_profile_dir, ProfileIdError};
@@ -59,6 +60,7 @@ pub const DEBUG_PORT_MIN: u16 = 9333;
 pub const DEBUG_PORT_MAX: u16 = 9999;
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const PROTECTED_STARTUP_VERIFY_DURATION: Duration = Duration::from_millis(600);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 const TEARDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_CACHE_CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -255,6 +257,10 @@ async fn restore_session_after_launch(
     }
 }
 
+fn should_use_mock_keychain_with(is_test: bool, allow_env: Option<&str>) -> bool {
+    cfg!(target_os = "macos") && (is_test || allow_env == Some("1"))
+}
+
 /// Pure function assembling Chromium's exact argv and environment variables.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chromium_command_spec(
@@ -280,18 +286,22 @@ pub fn build_chromium_command_spec(
     ];
     let env_remove = vec!["GOOGLE_DEFAULT_CLIENT_ID".into(), "GOOGLE_DEFAULT_CLIENT_SECRET".into()];
     let (win_w, win_h) = compute_window_size(profile.fingerprint.screen_width, profile.fingerprint.screen_height);
+    let cdp_enabled = !profile.block_agent_access && debug_port > 0;
 
-    let mut args = vec![
-        format!("--user-data-dir={}", user_data_dir.display()),
-        format!("--remote-debugging-port={debug_port}"),
-        "--remote-debugging-address=127.0.0.1".into(),
-    ];
+    let mut args = vec![format!("--user-data-dir={}", user_data_dir.display())];
+    if cdp_enabled {
+        args.push(format!("--remote-debugging-port={debug_port}"));
+        args.push("--remote-debugging-address=127.0.0.1".into());
+    }
     // AutomationControlled ONLY in headless mode on non-patched runtimes (avoids windowed infobar).
     if headless && !runtime.capabilities.supports_native_fingerprint_flags {
         args.push("--disable-blink-features=AutomationControlled".into());
     }
     args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage".into());
-    if cfg!(target_os = "macos") {
+    if should_use_mock_keychain_with(
+        cfg!(test),
+        std::env::var("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN").ok().as_deref(),
+    ) {
         args.push("--use-mock-keychain".into());
     }
     args.extend([
@@ -306,6 +316,9 @@ pub fn build_chromium_command_spec(
     ]);
     if let Some(rp) = relay_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{rp}"));
+        args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into());
+        args.push("--disable-quic".into());
+        args.push("--proxy-bypass-list=<-loopback>".into());
     }
     if has_session {
         args.push("--restore-last-session".into());
@@ -321,7 +334,7 @@ pub fn build_chromium_command_spec(
     }
     let program = PathBuf::from(&runtime.executable_path);
     let mut needs_background_window_init = false;
-    if background_launch && !headless {
+    if background_launch && !headless && cdp_enabled {
         // Defer initial window creation so Chromium never activates itself on startup (even under `open -g`
         // on macOS, creating a startup window calls NSApp activateIgnoringOtherApps). Immediately after
         // CDP is ready, `ensure_background_window_via_cdp` creates an inactive window (`newWindow: true,
@@ -392,7 +405,7 @@ impl RunningProfileHandle {
             profile_id: self.profile_id.clone(),
             state: ProfileLifecycleState::Running,
             pid: Some(self.pid),
-            debug_port: Some(self.debug_port),
+            debug_port: (self.debug_port > 0).then_some(self.debug_port),
             relay_port: self.relay_port,
             needs_restart: self.relay_restore_failed || current_digest.is_some_and(|d| d != self.persona_digest),
             keep_open: self.keep_open,
@@ -618,7 +631,11 @@ impl Launcher {
         let settings = self.inner.store.get_settings(&self.inner.data_dir.to_string_lossy())?;
         let runtime = resolve_active_runtime(&self.inner.data_dir, &settings)?;
 
-        let debug_port = self.allocate_debug_port()?;
+        let debug_port = if profile.block_agent_access {
+            0
+        } else {
+            self.allocate_debug_port()?
+        };
         let (relay, warning, effective_headless, spec) = {
             let mut prepared = None;
             for prepare_attempt in 0..2 {
@@ -643,7 +660,7 @@ impl Launcher {
                 let effective_webrtc = effective_webrtc_policy(&profile);
                 let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
                 let effective_languages = effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
-                if let Err(err) = prepare_profile_preferences(&user_data_dir, effective_webrtc, &effective_languages, true) {
+                if let Err(err) = prepare_profile_preferences(&user_data_dir, effective_webrtc, &effective_languages, true, relay_port.is_some()) {
                     if let Some(r) = relay { r.close(); }
                     self.release_debug_port(debug_port);
                     return Err(LauncherError::Io(err));
@@ -689,6 +706,11 @@ impl Launcher {
                     if let Some(r) = relay { r.close(); }
                     self.release_debug_port(debug_port);
                     return Err(err);
+                }
+                if fresh.block_agent_access != profile.block_agent_access {
+                    if let Some(r) = relay { r.close(); }
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::LaunchFailed("Настройка защиты профиля от ИИ-агентов изменилась во время запуска; повторите запуск".into()));
                 }
                 let proxy_changed = fresh.proxy.as_ref().map(proxy_identity_key)
                     != profile.proxy.as_ref().map(proxy_identity_key);
@@ -790,7 +812,7 @@ impl Launcher {
         }
 
         let mut sv = state_view(profile_id, ProfileLifecycleState::Starting, profile.keep_open, None);
-        (sv.debug_port, sv.relay_port, sv.started_at) = (Some(debug_port), relay_port, Some(started_at));
+        (sv.debug_port, sv.relay_port, sv.started_at) = ((debug_port > 0).then_some(debug_port), relay_port, Some(started_at));
         self.broadcast_status(sv);
 
         if let Some(err) = self.launch_cancel_error(&launch_cancel) {
@@ -823,31 +845,48 @@ impl Launcher {
         let shutting_down = self.inner.shutting_down.clone();
         let updating_paused = self.inner.updating_paused.clone();
         let cancel_for_alive = launch_cancel.clone();
-        let wait_res = tokio::select! {
-            biased;
-            _ = shutdown_cancel.cancelled() => Err(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()))),
-            _ = launch_cancel.cancelled() => Err(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into()))),
-            res = wait_for_cdp_ready(debug_port, CDP_READY_TIMEOUT, || {
-                !shutting_down.load(Ordering::SeqCst)
-                    && !updating_paused.load(Ordering::SeqCst)
-                    && !cancel_for_alive.is_cancelled()
-                    && matches!(child.try_wait(), Ok(None))
-            }) => match res {
-                Ok(_) if self.launch_blocked_message().is_some() => {
-                    Err(LauncherError::LaunchFailed(self.launch_blocked_message().unwrap_or(SHUTTING_DOWN_MESSAGE).into()))
+        let ws_url = if debug_port == 0 {
+            let check_deadline = Instant::now() + PROTECTED_STARTUP_VERIFY_DURATION;
+            let mut startup_err: Option<LauncherError> = None;
+            while Instant::now() < check_deadline {
+                if let Some(err) = self.launch_cancel_error(&launch_cancel) {
+                    startup_err = Some(err);
+                    break;
                 }
-                Ok(_) if launch_cancel.is_cancelled() => Err(LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into())),
-                Ok(info) => Ok(info),
-                Err(_) if self.launch_blocked_message().is_some() => {
-                    Err(LauncherError::LaunchFailed(self.launch_blocked_message().unwrap_or(SHUTTING_DOWN_MESSAGE).into()))
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        startup_err = Some(LauncherError::LaunchFailed(format!(
+                            "Защищённый браузер завершился сразу после запуска ({status})"
+                        )));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        startup_err = Some(LauncherError::LaunchFailed(format!(
+                            "Не удалось проверить состояние защищённого браузера: {err}"
+                        )));
+                        break;
+                    }
                 }
-                Err(_) if launch_cancel.is_cancelled() => Err(LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into())),
-                Err(err) => Err(LauncherError::Cdp(err)),
+                let rem = check_deadline.saturating_duration_since(Instant::now());
+                let step = Duration::from_millis(100).min(rem);
+                if step.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_cancel.cancelled() => {
+                        startup_err = Some(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())));
+                        break;
+                    }
+                    _ = launch_cancel.cancelled() => {
+                        startup_err = Some(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into())));
+                        break;
+                    }
+                    _ = tokio::time::sleep(step) => {}
+                }
             }
-        };
-        let cdp_info = match wait_res {
-            Ok(info) => info,
-            Err(err) => {
+            if let Some(err) = startup_err {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 self.rollback_failed_launch_after_exit(
@@ -855,25 +894,68 @@ impl Launcher {
                 ).await;
                 return Err(err);
             }
+            String::new()
+        } else {
+            let wait_res = tokio::select! {
+                biased;
+                _ = shutdown_cancel.cancelled() => Err(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()))),
+                _ = launch_cancel.cancelled() => Err(self.launch_cancel_error(&launch_cancel).unwrap_or_else(|| LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into()))),
+                res = wait_for_cdp_ready(debug_port, CDP_READY_TIMEOUT, || {
+                    !shutting_down.load(Ordering::SeqCst)
+                        && !updating_paused.load(Ordering::SeqCst)
+                        && !cancel_for_alive.is_cancelled()
+                        && matches!(child.try_wait(), Ok(None))
+                }) => match res {
+                    Ok(_) if self.launch_blocked_message().is_some() => {
+                        Err(LauncherError::LaunchFailed(self.launch_blocked_message().unwrap_or(SHUTTING_DOWN_MESSAGE).into()))
+                    }
+                    Ok(_) if launch_cancel.is_cancelled() => Err(LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into())),
+                    Ok(info) => Ok(info),
+                    Err(_) if self.launch_blocked_message().is_some() => {
+                        Err(LauncherError::LaunchFailed(self.launch_blocked_message().unwrap_or(SHUTTING_DOWN_MESSAGE).into()))
+                    }
+                    Err(_) if launch_cancel.is_cancelled() => Err(LauncherError::LaunchFailed(LAUNCH_CANCELLED_MESSAGE.into())),
+                    Err(err) => Err(LauncherError::Cdp(err)),
+                }
+            };
+            match wait_res {
+                Ok(info) => info.web_socket_debugger_url,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    self.rollback_failed_launch_after_exit(
+                        profile_id, debug_port, relay, profile.keep_open, &user_data_dir, &profile.close_cleanup, err.to_string(),
+                    ).await;
+                    return Err(err);
+                }
+            }
         };
 
-        let persisted_pending = restore_session_after_launch(
-            profile_id,
-            debug_port,
-            &user_data_dir,
-            &saved_session,
-            spec.needs_background_window_init,
-            profile.close_cleanup.clear_tabs,
-            launch_cancel.clone(),
-        )
-        .await;
+        let persisted_pending = if debug_port > 0 {
+            restore_session_after_launch(
+                profile_id,
+                debug_port,
+                &user_data_dir,
+                &saved_session,
+                spec.needs_background_window_init,
+                profile.close_cleanup.clear_tabs,
+                launch_cancel.clone(),
+            )
+            .await
+        } else {
+            SavedSession::default()
+        };
 
         if let Some(err) = self.launch_cancel_error(&launch_cancel) {
             if !profile.close_cleanup.clear_tabs && persisted_pending.is_empty() && !saved_session.is_empty() {
                 let snapshot = saved_session.as_prelaunch_snapshot();
                 persist_pending_restore_outcome(&user_data_dir, &snapshot, false).await;
             }
-            let _ = graceful_browser_close(debug_port, Duration::from_secs(2)).await;
+            if debug_port > 0 {
+                let _ = graceful_browser_close(debug_port, Duration::from_secs(2)).await;
+            } else if pid > 0 {
+                let _ = tokio::task::spawn_blocking(move || send_sigterm(pid)).await;
+            }
             let exited_gracefully = matches!(
                 tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
                 Ok(Ok(_))
@@ -888,12 +970,12 @@ impl Launcher {
             return Err(err);
         }
 
-        let _ = self.inner.store.upsert_launch(&LaunchRecord { pid, ws_url: cdp_info.web_socket_debugger_url.clone(), ..provisional });
+        let _ = self.inner.store.upsert_launch(&LaunchRecord { pid, ws_url: ws_url.clone(), ..provisional });
         let _ = self.inner.store.touch_last_open(profile_id);
 
         let view = self
             .register_running_handle(
-                profile_id.into(), pid, debug_port, relay_port, cdp_info.web_socket_debugger_url, started_at,
+                profile_id.into(), pid, debug_port, relay_port, ws_url, started_at,
                 request_id, spec.program, user_data_dir, persona_digest.clone(), Some(launched_fingerprint), loaded_extension_ids,
                 effective_headless, profile.keep_open, false,
                 Some(child), relay, Some((profile.fingerprint.avail_width, profile.fingerprint.avail_height)), Some(&persona_digest),
@@ -1034,7 +1116,7 @@ impl Launcher {
             };
             let mut stopping = state_view(profile_id, ProfileLifecycleState::Stopping, keep_open, None);
             stopping.pid = pid;
-            stopping.debug_port = Some(debug_port);
+            stopping.debug_port = (debug_port > 0).then_some(debug_port);
             stopping.relay_port = relay_port;
             stopping.started_at = started_at;
             let guard = StoppingGuard::enter(&self.inner.stopping_profiles, profile_id, stopping.clone());
@@ -1057,22 +1139,43 @@ impl Launcher {
         let mut exited_cleanly = false;
         let mut skip_kill_due_to_scan_err = false;
         match owner_before_close {
-            (Ok(Some(_)), _) => {
-                let _ = graceful_browser_close(debug_port, Duration::from_secs(3)).await;
+            (Ok(Some(owner_pi)), _) => {
+                if debug_port == 0 {
+                    let owner_pid = owner_pi.pid;
+                    let _ = tokio::task::spawn_blocking(move || send_sigterm(owner_pid)).await;
+                    let graceful_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+                    while Instant::now() < graceful_deadline {
+                        let child_done = handle_opt.as_mut().and_then(|h| h.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+                        if !has_live_owner_blocking(&binary_path, 0, &user_data_dir).await {
+                            if child_done || handle_opt.as_ref().and_then(|h| h.child.as_ref()).is_none() {
+                                exited_cleanly = true;
+                                break;
+                            }
+                            if let Some(c) = handle_opt.as_mut().and_then(|h| h.child.as_mut()) {
+                                let _ = c.try_wait();
+                            }
+                            exited_cleanly = true;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                } else {
+                    let _ = graceful_browser_close(debug_port, Duration::from_secs(3)).await;
 
-                let graceful_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-                while Instant::now() < graceful_deadline {
-                    let child_done = handle_opt.as_mut().and_then(|h| h.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
-                    if child_done && !has_live_owner_blocking(&binary_path, debug_port, &user_data_dir).await {
-                        exited_cleanly = true;
-                        break;
+                    let graceful_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+                    while Instant::now() < graceful_deadline {
+                        let child_done = handle_opt.as_mut().and_then(|h| h.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+                        if child_done && !has_live_owner_blocking(&binary_path, debug_port, &user_data_dir).await {
+                            exited_cleanly = true;
+                            break;
+                        }
+                        match fetch_cdp_version(debug_port, Duration::from_millis(400)).await {
+                            Ok(_) | Err(CdpError::Timeout(_)) => {}
+                            Err(_) if !has_live_owner_blocking(&binary_path, debug_port, &user_data_dir).await => { exited_cleanly = true; break; }
+                            Err(_) => {}
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
-                    match fetch_cdp_version(debug_port, Duration::from_millis(400)).await {
-                        Ok(_) | Err(CdpError::Timeout(_)) => {}
-                        Err(_) if !has_live_owner_blocking(&binary_path, debug_port, &user_data_dir).await => { exited_cleanly = true; break; }
-                        Err(_) => {}
-                    }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
             (Ok(None), Some(Ok(holders))) if holders.is_empty() => {
@@ -1165,7 +1268,16 @@ impl Launcher {
         if !self.check_focus_alive_or_cleanup(profile_id, port, started_at, &bin, &dir).await {
             return Err(LauncherError::BrowserAlreadyClosed(profile_id.into()));
         }
-        match raise_browser_window(port, pid).await {
+        let effective_pid = if port == 0 && pid.is_none() {
+            let (b, d) = (bin.clone(), dir.clone());
+            tokio::task::spawn_blocking(move || verify_launch_owner(&b, 0, &d).ok().flatten().map(|pi| pi.pid))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            pid
+        };
+        match raise_browser_window(port, effective_pid).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 if !self.check_focus_alive_or_cleanup(profile_id, port, started_at, &bin, &dir).await {
@@ -1208,7 +1320,9 @@ impl Launcher {
             match verify_launch_owner_blocking(&launch).await {
                 Ok(Some(pi)) => {
                     let prof = self.inner.store.get_profile(&launch.profile_id)?;
-                    recovered.push(self.adopt_survivor(launch, pi, prof).await);
+                    if let Some(view) = self.adopt_survivor(launch, pi, prof).await {
+                        recovered.push(view);
+                    }
                 }
                 Ok(None) => {
                     self.cleanup_dead_launch(&launch.profile_id, launch.debug_port, PathBuf::from(launch.user_data_dir));
@@ -1524,9 +1638,47 @@ impl Launcher {
         false
     }
 
+    /// Verifies that `profile_id` is currently running with a CDP port owned by our Chromium binary.
+    pub async fn verify_running_cdp_owner(&self, profile_id: &str) -> Result<u16, LauncherError> {
+        let meta = self.inner.running.read().await.get(profile_id).map(|h| {
+            (h.debug_port, h.binary_path.clone(), h.user_data_dir.clone())
+        });
+        let Some((debug_port, binary_path, user_data_dir)) = meta else {
+            return Err(LauncherError::NotRunning(profile_id.into()));
+        };
+        if debug_port == 0 {
+            return Err(LauncherError::NotRunning(profile_id.into()));
+        }
+        let owner = tokio::task::spawn_blocking(move || verify_launch_owner(&binary_path, debug_port, &user_data_dir))
+            .await
+            .map_err(|e| LauncherError::LaunchFailed(format!("OS owner check task failed: {e}")))?;
+        match owner {
+            Ok(Some(_)) => Ok(debug_port),
+            Ok(None) => Err(LauncherError::NotRunning(profile_id.into())),
+            Err(_) => Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into())),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn insert_test_running_handle(&self, profile: &Profile, started_at: i64) {
         self.insert_test_running_handle_with_request(profile, started_at, None).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_running_handle_on_port(&self, profile: &Profile, started_at: i64, debug_port: u16) {
+        let h = RunningProfileHandle {
+            profile_id: profile.id.clone(), pid: 4242, debug_port, relay_port: None,
+            ws_url: format!("ws://127.0.0.1:{debug_port}/devtools/browser/test"), started_at,
+            launch_request_id: None,
+            binary_path: PathBuf::from("/bin/bash"), user_data_dir: self.profiles_root().join(&profile.id),
+            persona_digest: current_persona_digest(profile),
+            launched_fingerprint: Some(profile.fingerprint.clone()),
+            loaded_extension_ids: profile.extensions.clone(),
+            headless: false, keep_open: profile.keep_open,
+            relay_restore_failed: false, child: None, relay: None, cancel_token: CancellationToken::new(),
+            window_fit_task: None, exit_watcher_task: None,
+        };
+        self.inner.running.write().await.insert(profile.id.clone(), h);
     }
 
     #[cfg(test)]
@@ -1648,7 +1800,7 @@ impl Launcher {
         current_digest: Option<&str>,
     ) -> ProfileRuntimeView {
         let cancel_token = CancellationToken::new();
-        let window_fit_task = (!headless).then(|| {
+        let window_fit_task = (!headless && debug_port > 0).then(|| {
             window_fit_bounds.map(|(w, h)| spawn_window_fit_watcher(debug_port, w, h, cancel_token.clone()))
         }).flatten();
         let exit_watcher_task = Some(self.spawn_external_exit_watcher(
@@ -1710,11 +1862,17 @@ impl Launcher {
         profile_id: &str,
     ) -> Result<(u16, Option<FingerprintConfig>), LauncherError> {
         if let Some(h) = self.inner.running.read().await.get(profile_id) {
+            if h.debug_port == 0 {
+                return Err(LauncherError::LaunchFailed("Аттестация через CDP недоступна для защищённого профиля (CDP отключён)".into()));
+            }
             return Ok((h.debug_port, h.launched_fingerprint.clone()));
         }
         let Some(launch) = self.inner.store.get_launch(profile_id)? else {
             return Err(LauncherError::NotRunning(profile_id.into()));
         };
+        if launch.debug_port == 0 {
+            return Err(LauncherError::LaunchFailed("Аттестация через CDP недоступна для защищённого профиля (CDP отключён)".into()));
+        }
         match verify_launch_owner_blocking(&launch).await {
             Ok(Some(_)) => {
                 let fp = serde_json::from_str::<FingerprintConfig>(&launch.persona_json).ok();
@@ -1773,7 +1931,7 @@ impl Launcher {
         let keep_open = self.inner.store.get_profile(profile_id).ok().flatten().is_some_and(|p| p.keep_open);
         let mut view = state_view(profile_id, ProfileLifecycleState::Starting, keep_open, None);
         if let Ok(Some(l)) = self.inner.store.get_launch(profile_id) {
-            view.debug_port = Some(l.debug_port);
+            view.debug_port = (l.debug_port > 0).then_some(l.debug_port);
             view.relay_port = l.relay_port;
             view.started_at = Some(l.started_at);
         } else if let Ok(starting) = self.inner.starting_profiles.lock() {
@@ -1808,7 +1966,7 @@ impl Launcher {
             Some(true) => OwnerCheck::Dead,
             Some(false) => OwnerCheck::Alive,
             None => {
-                if fetch_cdp_version(debug_port, EXISTING_CDP_PROBE_TIMEOUT).await.is_ok() {
+                if debug_port > 0 && fetch_cdp_version(debug_port, EXISTING_CDP_PROBE_TIMEOUT).await.is_ok() {
                     OwnerCheck::Alive
                 } else {
                     tokio::task::spawn_blocking(move || check_live_owner(&binary_path, debug_port, &user_data_dir))
@@ -1845,8 +2003,10 @@ impl Launcher {
         match verify_launch_owner_blocking(&launch).await {
             Ok(Some(pi)) => {
                 let hl = launch.headless;
-                let view = self.adopt_survivor(launch, pi, Some(profile.clone())).await;
-                attach_outcome(profile, view, hl, options).map(Some)
+                if let Some(view) = self.adopt_survivor(launch, pi, Some(profile.clone())).await {
+                    return attach_outcome(profile, view, hl, options).map(Some);
+                }
+                Ok(None)
             }
             Ok(None) => {
                 self.cleanup_dead_launch(&profile.id, launch.debug_port, PathBuf::from(launch.user_data_dir));
@@ -1859,9 +2019,9 @@ impl Launcher {
         }
     }
 
-    async fn adopt_survivor(&self, launch: LaunchRecord, pi: ProcessInfo, profile_opt: Option<Profile>) -> ProfileRuntimeView {
+    async fn adopt_survivor(&self, launch: LaunchRecord, pi: ProcessInfo, profile_opt: Option<Profile>) -> Option<ProfileRuntimeView> {
         let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
-        let active_proxy = launch_active_proxy(&launch.persona_json).unwrap_or_else(|| profile_opt.as_ref().and_then(|p| p.proxy.clone()));
+        let active_proxy = resolve_survivor_proxy(&launch.persona_json, profile_opt.as_ref().and_then(|p| p.proxy.as_ref()));
 
         let mut relay_restore_failed = false;
         let relay = match (launch.relay_port, active_proxy) {
@@ -1869,20 +2029,42 @@ impl Launcher {
             (Some(rp), Some(spec)) => match ProxyRelayHandle::start(spec, rp).await {
                 Ok(r) => Some(r),
                 Err(err) => {
-                    tracing::warn!(profile_id = %launch.profile_id, relay_port = rp, error = %err, "failed to re-bind survivor relay");
+                    tracing::warn!(profile_id = %launch.profile_id, relay_port = rp, error = %err, "failed to re-bind survivor relay; forcibly stopping survivor Chromium");
                     relay_restore_failed = true;
                     None
                 }
             },
             (Some(rp), None) => {
-                tracing::warn!(profile_id = %launch.profile_id, relay_port = rp, "survivor relay proxy unknown");
+                tracing::warn!(profile_id = %launch.profile_id, relay_port = rp, "survivor relay proxy unknown or credentials changed; forcibly stopping survivor Chromium");
                 relay_restore_failed = true;
                 None
             }
         };
 
-        let ws_url = fetch_cdp_version(launch.debug_port, Duration::from_secs(2))
-            .await.map(|v| v.web_socket_debugger_url).unwrap_or_else(|_| launch.ws_url.clone());
+        if relay_restore_failed {
+            let bin = PathBuf::from(&launch.binary_path);
+            let dir = PathBuf::from(&launch.user_data_dir);
+            let pid = pi.pid;
+            let _ = tokio::task::spawn_blocking(move || send_sigkill(pid)).await;
+            kill_profile_processes_blocking(&bin, launch.debug_port, &dir).await;
+            let kill_deadline = Instant::now() + TEARDOWN_KILL_TIMEOUT;
+            while Instant::now() < kill_deadline {
+                if !has_live_owner_blocking(&bin, launch.debug_port, &dir).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            self.cleanup_dead_launch(&launch.profile_id, launch.debug_port, dir);
+            self.broadcast_error(&launch.profile_id, keep_open, RELAY_RESTORE_FAILED_MESSAGE.into());
+            return None;
+        }
+
+        let ws_url = if launch.debug_port == 0 {
+            String::new()
+        } else {
+            fetch_cdp_version(launch.debug_port, Duration::from_secs(2))
+                .await.map(|v| v.web_socket_debugger_url).unwrap_or_else(|_| launch.ws_url.clone())
+        };
         let _ = self.inner.store.upsert_launch(&LaunchRecord { pid: pi.pid, ws_url: ws_url.clone(), ..launch.clone() });
         self.reserve_explicit_port(launch.debug_port);
 
@@ -1891,12 +2073,12 @@ impl Launcher {
         let launched_fp = serde_json::from_str::<FingerprintConfig>(&launch.persona_json).ok();
         let loaded_exts = launch_loaded_extensions(&launch.persona_json)
             .unwrap_or_else(|| profile_opt.as_ref().map(|p| p.extensions.clone()).unwrap_or_default());
-        self.register_running_handle(
+        Some(self.register_running_handle(
             launch.profile_id, pi.pid, launch.debug_port, launch.relay_port, ws_url, launch.started_at,
             None, PathBuf::from(launch.binary_path), PathBuf::from(launch.user_data_dir), launch.persona_digest,
             launched_fp, loaded_exts,
-            launch.headless, keep_open, relay_restore_failed, None, relay, bounds, cur_digest.as_deref(),
-        ).await
+            launch.headless, keep_open, false, None, relay, bounds, cur_digest.as_deref(),
+        ).await)
     }
 
     #[cfg(test)]
@@ -2064,7 +2246,7 @@ impl Launcher {
         let check = ProxyCheckResult {
             status: ProxyStatus::Working, failure_reason: None,
             diagnostic_message: "Автоматически определено при запуске".into(),
-            exit_ip: Some(geo.ip.clone()), direct_ip: prev.and_then(|c| c.direct_ip.clone()),
+            exit_ip: Some(geo.ip.clone()), direct_ip: None,
             rotating, latency_ms: prev.and_then(|c| c.latency_ms), geo: Some(geo),
             attempts: Vec::new(), checked_at: Utc::now().timestamp_millis(),
         };
@@ -2098,9 +2280,11 @@ impl Launcher {
     }
 
     fn reserve_explicit_port(&self, port: u16) {
+        if port == 0 { return; }
         if let Ok(mut r) = self.inner.reserved_ports.lock() { r.insert(port); }
     }
     fn release_debug_port(&self, port: u16) {
+        if port == 0 { return; }
         if let Ok(mut r) = self.inner.reserved_ports.lock() { r.remove(&port); }
     }
 
@@ -2253,7 +2437,11 @@ fn validate_launchable(profile: &Profile) -> Result<(), LauncherError> {
 }
 
 fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
-    if profile.proxy.is_some() { WebRtcPolicy::DisableNonProxiedUdp } else { profile.webrtc_policy }
+    match profile.webrtc_policy {
+        WebRtcPolicy::Disabled => WebRtcPolicy::Disabled,
+        _ if profile.proxy.is_some() => WebRtcPolicy::DisableNonProxiedUdp,
+        other => other,
+    }
 }
 
 fn effective_launch_languages(effective_locale: &str, stored_languages: &[String]) -> Vec<String> {
@@ -2268,6 +2456,46 @@ fn current_persona_digest(profile: &Profile) -> String {
     compute_persona_digest(&profile.fingerprint, profile.proxy.as_ref(), profile.webrtc_policy, &profile.extensions)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LaunchActiveProxyMeta {
+    proxy_scheme: ProxyScheme,
+    proxy_host: String,
+    proxy_port: u16,
+    has_auth: bool,
+    proxy_auth_digest: String,
+}
+
+impl LaunchActiveProxyMeta {
+    fn from_spec(proxy: &ProxySpec) -> Self {
+        Self {
+            proxy_scheme: proxy.scheme,
+            proxy_host: proxy.host.clone(),
+            proxy_port: proxy.port,
+            has_auth: proxy.has_auth(),
+            proxy_auth_digest: compute_proxy_auth_digest(proxy),
+        }
+    }
+
+    fn matches_spec(&self, proxy: &ProxySpec) -> bool {
+        self.proxy_scheme == proxy.scheme
+            && self.proxy_host.eq_ignore_ascii_case(&proxy.host)
+            && self.proxy_port == proxy.port
+            && self.has_auth == proxy.has_auth()
+            && self.proxy_auth_digest == compute_proxy_auth_digest(proxy)
+    }
+}
+
+fn compute_proxy_auth_digest(proxy: &ProxySpec) -> String {
+    let payload = serde_json::json!([proxy.username, proxy.password.expose()]).to_string();
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 #[cfg(test)]
 fn launch_persona_json(fingerprint: &impl Serialize, active_proxy: Option<&ProxySpec>) -> String {
     launch_persona_json_with_extensions(fingerprint, active_proxy, &[])
@@ -2280,7 +2508,8 @@ fn launch_persona_json_with_extensions(
 ) -> String {
     let mut val = serde_json::to_value(fingerprint).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
     if let serde_json::Value::Object(ref mut map) = val {
-        map.insert(LAUNCH_ACTIVE_PROXY_KEY.into(), serde_json::to_value(active_proxy).unwrap_or(serde_json::Value::Null));
+        let proxy_meta = active_proxy.map(LaunchActiveProxyMeta::from_spec);
+        map.insert(LAUNCH_ACTIVE_PROXY_KEY.into(), serde_json::to_value(proxy_meta).unwrap_or(serde_json::Value::Null));
         map.insert(LAUNCH_LOADED_EXTENSIONS_KEY.into(), serde_json::to_value(loaded_extensions).unwrap_or(serde_json::Value::Null));
     }
     val.to_string()
@@ -2300,9 +2529,34 @@ fn advance_external_exit_streak(child_alive: bool, owner: OwnerCheck, streak: &m
     *streak >= EXTERNAL_EXIT_CONFIRM_TICKS
 }
 
-fn launch_active_proxy(persona_json: &str) -> Option<Option<ProxySpec>> {
+fn launch_active_proxy_meta(persona_json: &str) -> Option<Option<LaunchActiveProxyMeta>> {
     let val: serde_json::Value = serde_json::from_str(persona_json).ok()?;
     serde_json::from_value(val.as_object()?.get(LAUNCH_ACTIVE_PROXY_KEY)?.clone()).ok()
+}
+
+fn resolve_survivor_proxy(persona_json: &str, current_profile_proxy: Option<&ProxySpec>) -> Option<ProxySpec> {
+    match launch_active_proxy_meta(persona_json) {
+        Some(None) => None,
+        Some(Some(meta)) => {
+            if let Some(current) = current_profile_proxy {
+                if meta.matches_spec(current) {
+                    return Some(current.clone());
+                }
+            }
+            if !meta.has_auth {
+                return Some(ProxySpec {
+                    scheme: meta.proxy_scheme,
+                    host: meta.proxy_host,
+                    port: meta.proxy_port,
+                    username: String::new(),
+                    password: crate::models::RedactedString::default(),
+                    has_password: false,
+                });
+            }
+            None
+        }
+        None => current_profile_proxy.cloned(),
+    }
 }
 
 async fn await_cache_clear_rx(mut rx: CacheClearRx) -> Vec<String> {
@@ -2606,7 +2860,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let profile = store.create_profile(ProfileCreateInput {
             id: Some("p_spec_test01".into()), name: "Spec Profile".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "proxy.example.net".into(), port: 1080, username: "secret_user".into(), password: RedactedString::new("super_secret_password_999") }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "proxy.example.net".into(), port: 1080, username: "secret_user".into(), password: RedactedString::new("super_secret_password_999"), has_password: true }),
             platform_os: Some(PlatformOs::MacOs), webrtc_policy: Some(WebRtcPolicy::DefaultPublicInterfaceOnly), ..Default::default()
         }, 136, 8).unwrap();
         let (stock_rt, patched_rt, user_dir, ext_dirs) = (test_runtime(false), test_runtime(true), PathBuf::from("/tmp/antidebrowser/profiles/p_spec_test01"), vec![PathBuf::from("/tmp/antidebrowser/ext1")]);
@@ -2617,7 +2871,12 @@ mod tests {
         assert!(spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_ID".into()) && spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_SECRET".into()));
         assert_eq!(spec.args.iter().filter(|a| a.starts_with("--disable-features=")).collect::<Vec<_>>(), vec!["--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage"]);
         if cfg!(target_os = "macos") { assert!(spec.args.contains(&"--use-mock-keychain".into())); }
+        assert!(!should_use_mock_keychain_with(false, None), "--use-mock-keychain must be disabled in production without explicit opt-in");
+        assert_eq!(should_use_mock_keychain_with(false, Some("1")), cfg!(target_os = "macos"));
         assert!(spec.args.contains(&"--proxy-server=http://127.0.0.1:51234".into()));
+        assert!(spec.args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into()));
+        assert!(spec.args.contains(&"--disable-quic".into()));
+        assert!(spec.args.contains(&"--proxy-bypass-list=<-loopback>".into()));
         assert!(!spec.args.iter().any(|a| a.contains("secret_user") || a.contains("super_secret_password_999")));
         assert!(spec.args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()));
         assert!(spec.args.contains(&"--restore-last-session".into()) && spec.args.contains(&"--load-extension=/tmp/antidebrowser/ext1".into()) && spec.args.contains(&"--disable-extensions-except=/tmp/antidebrowser/ext1".into()));
@@ -2626,6 +2885,20 @@ mod tests {
         for bad in ["--enable-automation", "--no-sandbox", "--disable-background-timer-throttling", "--disable-window-occlusion", "--remote-debugging-port=0"] {
             assert!(!spec.args.iter().any(|a| a == bad), "{bad}");
         }
+
+        // Protected profile (block_agent_access = true) MUST NOT expose any CDP port or address
+        let mut protected = profile.clone();
+        protected.block_agent_access = true;
+        let prot_spec = build_chromium_command_spec(&stock_rt, &protected, &user_dir, 9455, Some(51234), &ext_dirs, false, false, None, 8, true);
+        assert!(!prot_spec.args.iter().any(|a| a.starts_with("--remote-debugging-port")));
+        assert!(!prot_spec.args.iter().any(|a| a.starts_with("--remote-debugging-address")));
+        assert!(!prot_spec.args.contains(&"--no-startup-window".into()));
+        assert!(!prot_spec.needs_background_window_init);
+
+        // WebRtcPolicy::Disabled stays Disabled even when proxy is configured
+        let mut rtc_off = profile.clone();
+        rtc_off.webrtc_policy = WebRtcPolicy::Disabled;
+        assert_eq!(effective_webrtc_policy(&rtc_off), WebRtcPolicy::Disabled);
 
         let stock_hl = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, true, false, None, 8, true);
         assert!(stock_hl.args.contains(&"--headless=new".into()) && stock_hl.args.contains(&"--disable-renderer-backgrounding".into()) && stock_hl.args.contains(&"--disable-blink-features=AutomationControlled".into()));
@@ -2783,7 +3056,7 @@ mod tests {
 
         let pp = store.create_profile(ProfileCreateInput {
             id: Some("p_live_proxy04".into()), name: "Proxy Relay".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: mock_port, username: "relayuser".into(), password: RedactedString::new("relaypass:42") }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: mock_port, username: "relayuser".into(), password: RedactedString::new("relaypass:42"), has_password: true }),
             ..Default::default()
         }, 136, 8).unwrap();
         let pl = launcher.start_profile(&pp.id, headless_opts()).await.unwrap();
@@ -2845,7 +3118,7 @@ mod tests {
 
         let p_ext = store.create_profile(ProfileCreateInput {
             name: "Ext".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "de-edge.proxynode.io".into(), port: 1080, username: "u".into(), password: RedactedString::new("p") }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "de-edge.proxynode.io".into(), port: 1080, username: "u".into(), password: RedactedString::new("p"), has_password: true }),
             ..Default::default()
         }, 136, 8).unwrap();
         assert!(should_auto_sync_geoip(&p_ext, &def));
@@ -2883,15 +3156,21 @@ mod tests {
         assert_eq!(classify_owner_check(Ok(None), || Err(err())), OwnerCheck::Unknown);
         assert_eq!(classify_owner_check(Err(err()), || Err(err())), OwnerCheck::Unknown);
 
-        // launch_persona_json
+        // launch_persona_json stores ONLY redacted proxy metadata + SHA-256 auth digest (never plaintext password!)
         let fp = crate::fingerprint::generate_fingerprint("p_persona01", PlatformOs::MacOs, 136, 8, None, None);
         let legacy = serde_json::to_string(&fp).unwrap();
-        assert_eq!((launch_active_proxy(&legacy), launch_active_proxy("{}"), launch_active_proxy("bad")), (None, None, None));
-        let proxy = ProxySpec { scheme: ProxyScheme::Socks5, host: "proxy.example.net".into(), port: 1080, username: "user".into(), password: RedactedString::new("pw-123") };
+        assert_eq!((launch_active_proxy_meta(&legacy), launch_active_proxy_meta("{}"), launch_active_proxy_meta("bad")), (None, None, None));
+        let proxy = ProxySpec { scheme: ProxyScheme::Socks5, host: "proxy.example.net".into(), port: 1080, username: "user".into(), password: RedactedString::new("pw-123"), has_password: true };
         let rec = launch_persona_json(&fp, Some(&proxy));
-        let restored = launch_active_proxy(&rec).unwrap().unwrap();
-        assert_eq!((restored.clone(), restored.password.expose()), (proxy, "pw-123"));
-        assert_eq!(launch_active_proxy(&launch_persona_json(&fp, None)), Some(None));
+        assert!(!rec.contains("pw-123"), "launches.persona_json must never contain plaintext proxy password");
+        let meta = launch_active_proxy_meta(&rec).unwrap().unwrap();
+        assert_eq!((meta.proxy_scheme, meta.proxy_host.as_str(), meta.proxy_port, meta.has_auth), (ProxyScheme::Socks5, "proxy.example.net", 1080, true));
+        assert!(meta.proxy_auth_digest.len() == 64 && meta.matches_spec(&proxy));
+        let changed_pw_proxy = ProxySpec { password: RedactedString::new("pw-999"), ..proxy.clone() };
+        assert!(!meta.matches_spec(&changed_pw_proxy), "password rotation must invalidate proxy_auth_digest");
+        assert_eq!(resolve_survivor_proxy(&rec, Some(&proxy)), Some(proxy.clone()));
+        assert_eq!(resolve_survivor_proxy(&rec, Some(&changed_pw_proxy)), None);
+        assert_eq!(launch_active_proxy_meta(&launch_persona_json(&fp, None)), Some(None));
         let (lv, rv): (Value, Value) = (serde_json::from_str(&legacy).unwrap(), serde_json::from_str(&rec).unwrap());
         for (k, v) in lv.as_object().unwrap() { assert_eq!(rv.get(k), Some(v), "{k}"); }
 
@@ -2952,19 +3231,21 @@ mod tests {
             let _ = store.delete_launch(&p2.id);
             let _ = f2.kill().await;
 
+            // When survivor's relay_port cannot be re-bound, adopt_survivor MUST forcibly terminate
+            // the survivor Chromium process instead of leaving it sending traffic to an unknown port.
             let p3 = test_profile(&store, "p_relay_lost01");
             let (_s3, dp3) = silent_listener();
             let (_occ, rp3) = silent_listener();
             let d3 = tmp.path().join("profiles").join(&p3.id); std::fs::create_dir_all(&d3).unwrap();
             let mut f3 = spawn_fake_browser(dp3, &d3).await;
-            let proxy = ProxySpec { scheme: ProxyScheme::Http, host: "proxy.example.net".into(), port: 8080, username: "u".into(), password: RedactedString::new("p") };
+            let proxy = ProxySpec { scheme: ProxyScheme::Http, host: "proxy.example.net".into(), port: 8080, username: "u".into(), password: RedactedString::new("p"), has_password: true };
+            store.update_profile(&p3.id, ProfileUpdateInput { proxy: Some(proxy.clone()), ..Default::default() }).unwrap();
             store.upsert_launch(&fake_launch(&p3, f3.id().unwrap(), dp3, Some(rp3), &d3, launch_persona_json(&p3.fingerprint, Some(&proxy)))).unwrap();
             let views = launcher.reconcile_survivors().await.unwrap();
-            assert_eq!(views.len(), 1);
-            assert!(views[0].needs_restart && views[0].error.as_deref() == Some(RELAY_RESTORE_FAILED_MESSAGE));
-            launcher.inner.running.write().await.remove(&p3.id);
-            let _ = store.delete_launch(&p3.id);
-            let _ = f3.kill().await;
+            assert!(views.is_empty(), "survivor with lost relay port must be forcibly stopped, not adopted");
+            assert!(store.get_launch(&p3.id).unwrap().is_none(), "launch record must be cleaned up after forced stop");
+            let exited = tokio::time::timeout(Duration::from_secs(3), f3.wait()).await;
+            assert!(exited.is_ok(), "survivor Chromium process must be terminated when relay port re-bind fails");
         }
 
         // Start busy before lock + refused once shutdown begins
@@ -3074,7 +3355,7 @@ mod tests {
         let stall_port = stall_proxy.local_addr().unwrap().port();
         let p_geo_mut = store.create_profile(ProfileCreateInput {
             id: Some("p_geo_mut00001".into()), name: "GeoMut".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: stall_port, username: String::new(), password: RedactedString::default() }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: stall_port, username: String::new(), password: RedactedString::default(), has_password: false }),
             ..Default::default()
         }, 136, 8).unwrap();
         let store_mut = store.clone();
@@ -3234,7 +3515,7 @@ mod tests {
         // 9c. Proxy change before relay creation when should_auto_sync_geoip == false must use fresh proxy
         let mut p_nogeo = store.create_profile(ProfileCreateInput {
             id: Some("p_nogeo_proxy1".into()), name: "NoGeo".into(),
-            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: 18080, username: String::new(), password: RedactedString::default() }),
+            proxy: Some(ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port: 18080, username: String::new(), password: RedactedString::default(), has_password: false }),
             ..Default::default()
         }, 136, 8).unwrap();
         assert!(!should_auto_sync_geoip(&p_nogeo, &LaunchOptions::default()));
@@ -3312,6 +3593,7 @@ mod tests {
                         port: stall_port,
                         username: String::new(),
                         password: RedactedString::default(),
+                        has_password: false,
                     }),
                     ..Default::default()
                 },
@@ -3606,34 +3888,36 @@ mod tests {
             initial_targets: Value,
             disconnect_on_create: Option<usize>,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
-            let http = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let ws_l = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut created_urls = Vec::new();
                 let mut creates = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else { break };
+                    let mut peek = [0u8; 512];
+                    let n = s.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.starts_with("GET /json/version") {
+                        let _ = s.read(&mut [0u8; 1024]).await;
+                        let body = json!({
+                            "Browser": "Chrome/155.0.0.0",
+                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/mock")
+                        })
+                        .to_string();
+                        let _ = s
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        continue;
+                    }
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(s).await {
                         while let Some(Ok(Message::Text(text))) = ws.next().await {
                             let req: Value = serde_json::from_str(&text).unwrap();
                             let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
@@ -3657,10 +3941,11 @@ mod tests {
                             }
                         }
                     }
+                    break;
                 }
                 let _ = tx.send(created_urls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         let user_dir = tmp.path().join("profiles/p_pending_replay");
@@ -4023,6 +4308,7 @@ mod tests {
                         port: stall_port,
                         username: String::new(),
                         password: RedactedString::default(),
+                        has_password: false,
                     }),
                     ..Default::default()
                 },
@@ -4100,6 +4386,7 @@ mod tests {
                             port: stall_port2,
                             username: String::new(),
                             password: RedactedString::default(),
+                            has_password: false,
                         }),
                         ..Default::default()
                     },
@@ -4269,42 +4556,33 @@ mod tests {
                 assert!(Instant::now() < dl, "fake chrome never wrote debug_port");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            let http = AsyncTcpListener::bind(("127.0.0.1", port)).await.unwrap();
-            let ws_l = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let ws_port = ws_l.local_addr().unwrap().port();
-            let sc_http = sc.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = sc_http.cancelled() => break,
-                        res = http.accept() => {
-                            let Ok((mut s, _)) = res else { break };
-                            let body = json!({
-                                "Browser": "Chrome/136.0.0.1",
-                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                            }).to_string();
-                            tokio::spawn(async move {
-                                let _ = s.read(&mut [0u8; 1024]).await;
-                                let _ = s.write_all(format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                ).as_bytes()).await;
-                            });
-                        }
-                    }
-                }
-            });
+            let listener = AsyncTcpListener::bind(("127.0.0.1", port)).await.unwrap();
             let first_tx = Arc::new(StdMutex::new(Some(first_tab_tx)));
             let create_count = Arc::new(AtomicU64::new(0));
             loop {
                 tokio::select! {
                     _ = sc.cancelled() => break,
-                    res = ws_l.accept() => {
-                        let Ok((stream, _)) = res else { break };
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break };
                         let ft = first_tx.clone();
                         let cc = create_count.clone();
                         let esf = esf.clone();
                         tokio::spawn(async move {
+                            let mut peek = [0u8; 512];
+                            let n = stream.peek(&mut peek).await.unwrap_or(0);
+                            let head = String::from_utf8_lossy(&peek[..n]);
+                            if head.starts_with("GET /json/version") {
+                                let _ = stream.read(&mut [0u8; 1024]).await;
+                                let body = json!({
+                                    "Browser": "Chrome/136.0.0.1",
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/mock")
+                                }).to_string();
+                                let _ = stream.write_all(format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                ).as_bytes()).await;
+                                return;
+                            }
                             let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let req: Value = serde_json::from_str(&text).unwrap();
@@ -4699,6 +4977,7 @@ mod tests {
                             port: stall_port,
                             username: String::new(),
                             password: RedactedString::default(),
+                            has_password: false,
                         }),
                         ..Default::default()
                     },
@@ -4861,6 +5140,7 @@ mod tests {
                             port: stall_port,
                             username: String::new(),
                             password: RedactedString::default(),
+                            has_password: false,
                         }),
                         ..Default::default()
                     },
@@ -4897,5 +5177,60 @@ mod tests {
                 "concurrent name change during GeoIP must update --aliasmode-window-label:\n{logged}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_protected_profile_launches_without_cdp_and_stops_via_sigterm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("sec-protected-launch");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let args_log = tmp.path().join("protected_args.txt");
+        let fake_chrome = tmp.path().join("fake-protected-chrome");
+        std::fs::write(
+            &fake_chrome,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 136.0.0.1'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\ntrap 'exit 0' TERM\nwhile true; do sleep 1; done\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        store
+            .save_settings(&AppSettings {
+                active_runtime_id: Some("custom".into()),
+                custom_chromium_path: Some(fake_chrome.to_string_lossy().into_owned()),
+                data_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let launcher = Arc::new(Launcher::new(store.clone(), tmp.path().to_path_buf()));
+        let prof = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_prot_nocdp01".into()),
+                    name: "ProtectedNoCdp".into(),
+                    block_agent_access: true,
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        let out = launcher.start_profile(&prof.id, LaunchOptions::default()).await.unwrap();
+        assert_eq!(out.runtime.state, ProfileLifecycleState::Running);
+        assert_eq!(out.runtime.debug_port, None, "protected profile must not expose debug_port");
+        assert_eq!(launcher.ws_url(&prof.id).await.as_deref(), Some(""));
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(!logged.contains("--remote-debugging-port"), "protected profile must not receive --remote-debugging-port:\n{logged}");
+        assert!(!logged.contains("--remote-debugging-address"), "protected profile must not receive --remote-debugging-address:\n{logged}");
+
+        // Stopping protected profile must succeed gracefully via SIGTERM (no CDP)
+        let stop_out = launcher.stop_profile(&prof.id, false).await.unwrap();
+        assert!(stop_out.closed);
+        assert!(launcher.runtime_view(&prof.id).await.is_none());
     }
 }
