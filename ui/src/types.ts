@@ -17,7 +17,8 @@ export type ProxyFailureReason =
   | "tls_error" | "proxy_bypassed" | "intermittent" | "check_unavailable" | "connection_failed";
 
 export interface ProxySpec {
-  scheme: ProxyScheme; host: string; port: number; username: string; password: string;
+  scheme: ProxyScheme; host: string; port: number; username: string; password?: string | null;
+  has_password?: boolean;
 }
 
 export interface ProxySummary {

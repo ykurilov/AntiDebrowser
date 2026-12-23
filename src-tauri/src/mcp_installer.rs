@@ -38,7 +38,7 @@ impl McpClientKind {
     fn meta(self) -> (&'static str, &'static str, &'static str, Option<u32>) {
         match self {
             Self::Claude => ("claude", "Claude Code", ".claude.json", Some(0o600)),
-            Self::Codex => ("codex", "Codex", ".codex/config.toml", None),
+            Self::Codex => ("codex", "Codex", ".codex/config.toml", Some(0o600)),
             Self::Antigravity => ("antigravity", "Antigravity", ".gemini/config/mcp_config.json", Some(0o600)),
         }
     }
@@ -1072,9 +1072,9 @@ fn write_atomic_preserving_mode(path: &Path, bytes: &[u8], default_mode: Option<
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if let Some(m) = mode {
+        {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(m);
+            opts.mode(mode.unwrap_or(0o600));
         }
         match opts.open(&candidate) {
             Ok(f) => break (candidate, f),
@@ -1172,7 +1172,7 @@ mod tests {
         let home = TempHome::new("codex");
         let cfg = home.0.join(".codex/config.toml");
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        let original = "# Top\nmodel = \"gpt-5.4\"\n\n# AliasMode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\n  \"serve\",\n  \"--quiet\"\n]\n\n[projects.\"/Volumes/YurySSD/Test\"]\ntrust_level = \"trusted\"\n";
+        let original = "# Top\nmodel = \"gpt-5.4\"\n\n# AliasMode\n[mcp_servers.aliasmode]\ncommand = \"/usr/local/bin/aliasmode\"\nargs = [\n  \"serve\",\n  \"--quiet\"\n]\n\n[projects.\"/Volumes/Work/Test\"]\ntrust_level = \"trusted\"\n";
         fs::write(&cfg, original).unwrap();
         assert!(install_for_client("codex", &home.0, TEST_BIN).unwrap().command_matches);
         assert!(fs::read_to_string(&cfg).unwrap().starts_with(original));
@@ -1197,6 +1197,12 @@ mod tests {
             assert!(!st.config_exists && !st.installed);
             let st = install_for_client(id, &home.0, TEST_BIN).unwrap();
             assert!(st.config_exists && st.installed && st.command_matches);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&st.config_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "new config for {id} must have 0600 mode");
+            }
         }
         assert!(get_clients_status(&home.0, TEST_BIN).iter().all(|s| s.installed && s.command_matches));
         assert!(install_for_client("vscode", &home.0, TEST_BIN).unwrap_err().into_string().contains("Неизвестный MCP-клиент"));

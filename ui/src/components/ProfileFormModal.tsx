@@ -11,7 +11,7 @@ import {
   countryCodeToFlag, formatSerial, formatTimestamp, isMacPlatform, languagesForLocale,
   platformLabel, proxyFailureBadge, webrtcFullLabel,
 } from "../utils/format";
-import { proxiesEqual, proxyCheckPersistence, proxyInputKey, serializeProxyForInput } from "../utils/proxy";
+import { isRedactedSavedProxy, proxiesEqual, proxyCheckPersistence, proxyInputKey, serializeProxyForInput } from "../utils/proxy";
 import { AppleSwitch } from "./AppleSwitch";
 import { ProxyInput } from "./ProxyInput";
 import { Callout, KvRow, ModalShell, SwitchRow } from "./ui";
@@ -104,6 +104,7 @@ export function ProfileFormModal({
 
   const initialProxyRaw = useRef(serializeProxyForInput(editingProfile?.proxy ?? null));
   const [proxyRaw, setProxyRaw] = useState(() => initialProxyRaw.current);
+  const [proxyCleared, setProxyCleared] = useState(false);
   const [defaultScheme, setDefaultScheme] = useState<T.ProxyScheme>(() => editingProfile?.proxy?.scheme ?? "socks5");
   const [parsedProxy, setParsedProxy] = useState<T.ProxySpec | null>(() => editingProfile?.proxy ?? null);
   const [proxyParseErr, setProxyParseErr] = useState<string | null>(null);
@@ -193,6 +194,27 @@ export function ProfileFormModal({
     editBaselineRef.current = makeBaseline(editingProfile);
   }
 
+  const baselineProxy = editBaselineRef.current?.proxy ?? null;
+  const hasRedactedSavedProxy = isRedactedSavedProxy(baselineProxy);
+  const keepingSavedProxy = hasRedactedSavedProxy && !proxyCleared && !proxyRaw.trim();
+
+  const closeModal = () => {
+    setCredForm(EMPTY_CRED);
+    setProxyRaw("");
+    setParsedProxy(null);
+    onClose();
+  };
+
+  useEffect(() => {
+    setCredForm(EMPTY_CRED);
+    setProxyCleared(false);
+    return () => {
+      setCredForm(EMPTY_CRED);
+      setProxyRaw("");
+      setParsedProxy(null);
+    };
+  }, [instanceKey]);
+
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   useEffect(() => {
@@ -260,16 +282,20 @@ export function ProfileFormModal({
 
   useEffect(() => {
     const trimmed = proxyRaw.trim();
+    const baseProxy = editBaselineRef.current?.proxy ?? null;
     if (!trimmed) {
       parseSeqRef.current += 1; parsedKeyRef.current = null;
-      setParsedProxy(null); setProxyParseErr(null);
+      if (isRedactedSavedProxy(baseProxy) && !proxyCleared) {
+        setParsedProxy(baseProxy); setProxyParseErr(null);
+      } else {
+        setParsedProxy(null); setProxyParseErr(null);
+      }
       return;
     }
     const key = proxyInputKey(trimmed, defaultScheme);
-    const baselineProxy = editBaselineRef.current?.proxy ?? null;
-    if (baselineProxy && trimmed === initialProxyRaw.current && defaultScheme === baselineProxy.scheme) {
+    if (baseProxy && !isRedactedSavedProxy(baseProxy) && trimmed === initialProxyRaw.current && defaultScheme === baseProxy.scheme) {
       parseSeqRef.current += 1; parsedKeyRef.current = key;
-      setParsedProxy(baselineProxy); setProxyParseErr(null);
+      setParsedProxy(baseProxy); setProxyParseErr(null);
       return;
     }
     const seq = ++parseSeqRef.current;
@@ -279,7 +305,7 @@ export function ProfileFormModal({
         .catch((err) => { if (seq === parseSeqRef.current) { parsedKeyRef.current = null; setParsedProxy(null); setProxyParseErr(formatError(err)); } });
     }, 150);
     return () => window.clearTimeout(t);
-  }, [proxyRaw, defaultScheme, editingProfile]);
+  }, [proxyRaw, proxyCleared, defaultScheme, editingProfile]);
 
   const invalidateProxyCheck = () => {
     checkSeqRef.current += 1; checkedKeyRef.current = null;
@@ -288,7 +314,7 @@ export function ProfileFormModal({
 
   const resolveProxy = async (): Promise<T.ProxySpec | null> => {
     const trimmed = proxyRaw.trim();
-    if (!trimmed) return null;
+    if (!trimmed) return keepingSavedProxy ? baselineProxy : null;
     const key = proxyInputKey(trimmed, defaultScheme);
     if (parsedProxy && parsedKeyRef.current === key) return parsedProxy;
     const seq = ++parseSeqRef.current;
@@ -308,20 +334,30 @@ export function ProfileFormModal({
     setDefaultScheme(scheme);
     const trimmed = proxyRaw.trim();
     if (/^(https?|socks5):\/\//i.test(trimmed)) setProxyRaw(trimmed.replace(/^(https?|socks5):\/\//i, `${scheme}://`));
-    invalidateProxyCheck();
+    if (!keepingSavedProxy) invalidateProxyCheck();
   };
 
   const handleClearProxy = () => {
+    setProxyCleared(true);
     setProxyRaw(""); parseSeqRef.current += 1; parsedKeyRef.current = null;
     setParsedProxy(null); setProxyParseErr(null); invalidateProxyCheck();
   };
 
   const handleCheckProxy = async () => {
-    if (!proxyRaw.trim()) return;
-    const key = proxyInputKey(proxyRaw, defaultScheme);
+    if (!proxyRaw.trim() && !keepingSavedProxy) return;
+    const key = keepingSavedProxy ? "__saved_redacted__" : proxyInputKey(proxyRaw, defaultScheme);
     const seq = ++checkSeqRef.current;
     setCheckingProxy(true); setProxyParseErr(null);
     try {
+      if (keepingSavedProxy && editingProfile && baselineProxy) {
+        const { persisted, ...res } = await api.checkProxySpec(null, editingProfile.id);
+        if (seq !== checkSeqRef.current || !mountedRef.current) return;
+        checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
+        if (persisted) {
+          onProxyCheckPersisted?.(editingProfile.id, baselineProxy, res);
+        }
+        return;
+      }
       const spec = await resolveProxy();
       if (!spec || seq !== checkSeqRef.current) return;
       const baseProxy = editBaselineRef.current?.proxy ?? editingProfile?.proxy ?? null;
@@ -500,7 +536,7 @@ export function ProfileFormModal({
         await onSetDefaultAgentProfile?.(createdProfileIdRef.current);
         if (isSameInstance()) {
           setPendingDefaultRetry(false);
-          onClose();
+          closeModal();
         }
       } catch (err) {
         if (isSameInstance()) {
@@ -573,7 +609,7 @@ export function ProfileFormModal({
         const defaultChanged = wantDefault !== base.wasDefaultAgent;
 
         if (!hasPatchFields && !defaultChanged) {
-          if (isSameInstance()) onClose();
+          if (isSameInstance()) closeModal();
           return;
         }
 
@@ -603,7 +639,7 @@ export function ProfileFormModal({
         }
         if (wantDefault && !base.wasDefaultAgent) await onSetDefaultAgentProfile?.(editingProfile.id);
         else if (!wantDefault && base.wasDefaultAgent && !blockAgentAccess) await onSetDefaultAgentProfile?.(null);
-        if (isSameInstance()) onClose();
+        if (isSameInstance()) closeModal();
       } else if (onCreate) {
         let createdId = createdProfileIdRef.current;
         if (!createdId) {
@@ -614,7 +650,7 @@ export function ProfileFormModal({
             close_cleanup: closeCleanup, extensions: selectedExts,
           });
           if (!created) {
-            if (isSameInstance()) onClose();
+            if (isSameInstance()) closeModal();
             return;
           }
           createdId = created.id;
@@ -633,7 +669,7 @@ export function ProfileFormModal({
         }
         if (isSameInstance()) {
           setPendingDefaultRetry(false);
-          onClose();
+          closeModal();
         }
       }
     } catch (err) {
@@ -694,7 +730,7 @@ export function ProfileFormModal({
     : "";
 
   const formSnapshot = JSON.stringify({
-    name, groupName, platformOs, tags, tagInput, notes, selectedExts, proxyRaw, defaultScheme,
+    name, groupName, platformOs, tags, tagInput, notes, selectedExts, proxyRaw, proxyCleared, defaultScheme,
     webrtcPolicy, keepOpen, blockAgentAccess, isDefaultAgent, closeCleanup,
   });
   const initSnapRef = useRef<string | null>(null);
@@ -732,7 +768,7 @@ export function ProfileFormModal({
       setConfirmCloseModal(true);
       return;
     }
-    onClose();
+    closeModal();
   };
 
   const escapeHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -792,7 +828,7 @@ export function ProfileFormModal({
       bodyClassName="px-5 py-4 space-y-4"
       onClose={() => handleSafeClose(false)}
       closeDisabled={isBusy}
-      onBackdropClick={() => !isBusy && !isDirty && onClose()}
+      onBackdropClick={() => !isBusy && !isDirty && closeModal()}
       onSubmit={(e) => void handleSubmit(e)}
       headerExtra={
         <div className="lg-segmented grid grid-cols-5 gap-0.5 h-[32px]" role="tablist" aria-label="Разделы настроек профиля">
@@ -823,7 +859,7 @@ export function ProfileFormModal({
                 <div className="space-y-2">
                   <p className="font-medium">Есть несохранённые изменения. Закрыть окно без сохранения?</p>
                   <div className="flex items-center gap-2">
-                    <button type="button" onClick={() => onClose()} className="lg-btn-danger">
+                    <button type="button" onClick={() => closeModal()} className="lg-btn-danger">
                       Закрыть без сохранения
                     </button>
                     <button type="button" onClick={() => setConfirmCloseModal(false)} className="lg-btn">
@@ -1016,15 +1052,16 @@ export function ProfileFormModal({
             <div className="flex items-center gap-2">
               <ProxyInput
                 value={proxyRaw}
-                onChange={(next) => { setProxyRaw(next); invalidateProxyCheck(); }}
-                savedProxy={editBaselineRef.current?.proxy ?? null}
+                onChange={(next) => { setProxyRaw(next); if (next.trim()) setProxyCleared(false); invalidateProxyCheck(); }}
+                savedProxy={baselineProxy}
+                keepingSavedProxy={keepingSavedProxy}
                 defaultScheme={defaultScheme}
                 resetKey={instanceKey}
                 disabled={fieldsLocked}
                 placeholder="host:port:user:pass или socks5://user:pass@host:port"
                 className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
               />
-              <button type="button" disabled={fieldsLocked || !proxyRaw.trim() || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
+              <button type="button" disabled={fieldsLocked || (!proxyRaw.trim() && !keepingSavedProxy) || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
                 {checkingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />}Проверить
               </button>
             </div>
@@ -1048,12 +1085,21 @@ export function ProfileFormModal({
                   <span className="text-right font-mono-tabular text-[var(--text-primary)]">{parsedProxy.port}</span>
                   <span className="text-[var(--text-tertiary)]">Авторизация</span>
                   <span className="text-right text-[var(--text-primary)] flex items-center justify-end gap-1.5">
-                    {parsedProxy.username || parsedProxy.password ? (
+                    {parsedProxy.username || parsedProxy.password || parsedProxy.has_password ? (
                       <>
-                        <span className="font-mono-tabular truncate max-w-[180px]">{parsedProxy.username || "—"} : {showParsedPwd ? parsedProxy.password || "—" : "••••••"}</span>
-                        <button type="button" onClick={() => setShowParsedPwd((v) => !v)} className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer" title={showParsedPwd ? "Скрыть пароль" : "Показать пароль"}>
-                          {showParsedPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                        </button>
+                        <span className="font-mono-tabular truncate max-w-[180px]">
+                          {parsedProxy.username || "—"} :{" "}
+                          {parsedProxy.password
+                            ? (showParsedPwd ? parsedProxy.password : "••••••")
+                            : parsedProxy.has_password
+                              ? "••••••"
+                              : "—"}
+                        </span>
+                        {parsedProxy.password && (
+                          <button type="button" onClick={() => setShowParsedPwd((v) => !v)} className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer" title={showParsedPwd ? "Скрыть пароль" : "Показать пароль"}>
+                            {showParsedPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        )}
                       </>
                     ) : (
                       <span className="text-[var(--text-tertiary)]">Без пароля</span>

@@ -1,18 +1,27 @@
 import type { ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec } from "../types";
 import { formatHostPortSafe } from "./format";
 
+export const isRedactedSavedProxy = (proxy: ProxySpec | null | undefined): boolean =>
+  Boolean(proxy && proxy.has_password && !proxy.password);
+
+export const proxyHasPassword = (proxy: ProxySpec | null | undefined): boolean =>
+  Boolean(proxy && (proxy.has_password || (proxy.password && proxy.password.length > 0)));
+
 export function serializeProxyForInput(proxy: ProxySpec | null): string {
   if (!proxy) return "";
+  if (isRedactedSavedProxy(proxy)) return "";
   const hostPort = formatHostPortSafe(proxy);
-  return proxy.username || proxy.password
-    ? `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@${hostPort}`
+  const pwd = proxy.password ?? "";
+  return proxy.username || pwd
+    ? `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${encodeURIComponent(pwd)}@${hostPort}`
     : `${proxy.scheme}://${hostPort}`;
 }
 
 export function maskProxyForDisplay(proxy: ProxySpec): string {
   const hostPort = formatHostPortSafe(proxy);
-  if (!proxy.username && !proxy.password) return `${proxy.scheme}://${hostPort}`;
-  return `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${proxy.password ? "••••••" : ""}@${hostPort}`;
+  const hasPwd = proxyHasPassword(proxy);
+  if (!proxy.username && !hasPwd) return `${proxy.scheme}://${hostPort}`;
+  return `${proxy.scheme}://${encodeURIComponent(proxy.username)}:${hasPwd ? "••••••" : ""}@${hostPort}`;
 }
 
 export function proxiesEqual(a: ProxySpec | null, b: ProxySpec | null): boolean {
@@ -23,7 +32,8 @@ export function proxiesEqual(a: ProxySpec | null, b: ProxySpec | null): boolean 
     a.host === b.host &&
     a.port === b.port &&
     a.username === b.username &&
-    a.password === b.password
+    (a.password ?? "") === (b.password ?? "") &&
+    Boolean(a.has_password) === Boolean(b.has_password)
   );
 }
 

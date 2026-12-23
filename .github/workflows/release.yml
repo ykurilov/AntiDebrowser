@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -457,6 +457,8 @@ jobs:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.prepare.outputs.version }}
       tag: ${{ steps.prepare.outputs.tag }}
@@ -727,10 +729,12 @@ jobs:
           RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
           RELEASE_VERSION: ${{ needs.publish-release.outputs.version }}
           ANTIDEBROWSER_SITE_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_SITE_DEPLOY_KEY }}
+          ANTIDEBROWSER_SITE_SSH_TARGET: ${{ secrets.ANTIDEBROWSER_SITE_SSH_TARGET }}
+          ANTIDEBROWSER_SITE_SSH_KNOWN_HOSTS: ${{ secrets.ANTIDEBROWSER_SITE_SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if [[ -z "${ANTIDEBROWSER_SITE_DEPLOY_KEY:-}" ]]; then
-            echo "::notice::ANTIDEBROWSER_SITE_DEPLOY_KEY is not configured; skipping site deployment."
+          if [[ -z "${ANTIDEBROWSER_SITE_DEPLOY_KEY:-}" || -z "${ANTIDEBROWSER_SITE_SSH_TARGET:-}" || -z "${ANTIDEBROWSER_SITE_SSH_KNOWN_HOSTS:-}" ]]; then
+            echo "::notice::ANTIDEBROWSER_SITE_DEPLOY_KEY, ANTIDEBROWSER_SITE_SSH_TARGET, or ANTIDEBROWSER_SITE_SSH_KNOWN_HOSTS is not configured; skipping site deployment."
             exit 0
           fi
 
@@ -740,7 +744,7 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           trap 'rm -f ~/.ssh/deploy_key' EXIT
 
-          printf '%s\n' "187.77.126.60 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFFmt7x63enpu9JTPoyV7Ajh2BHVvdxLd6yemlaf7th7" > ~/.ssh/known_hosts
+          printf '%s\n' "$ANTIDEBROWSER_SITE_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
           echo "Triggering remote release deploy for ${RELEASE_TAG}..."
@@ -749,7 +753,7 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=30 \
             -o ConnectionAttempts=3 \
-            yury@187.77.126.60 "${RELEASE_TAG}"
+            "$ANTIDEBROWSER_SITE_SSH_TARGET" "${RELEASE_TAG}"
 
           echo "Verifying live https://antidebrowser.kurilov.cloud/downloads/latest.json and release files ..."
           BASE_URL="https://antidebrowser.kurilov.cloud/downloads"
@@ -815,10 +819,12 @@ jobs:
           RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
           RELEASE_VERSION: ${{ needs.publish-release.outputs.version }}
           ANTIDEBROWSER_MOSCOW_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_MOSCOW_DEPLOY_KEY }}
+          ANTIDEBROWSER_MOSCOW_SSH_TARGET: ${{ secrets.ANTIDEBROWSER_MOSCOW_SSH_TARGET }}
+          ANTIDEBROWSER_MOSCOW_SSH_KNOWN_HOSTS: ${{ secrets.ANTIDEBROWSER_MOSCOW_SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if [[ -z "${ANTIDEBROWSER_MOSCOW_DEPLOY_KEY:-}" ]]; then
-            echo "::notice::ANTIDEBROWSER_MOSCOW_DEPLOY_KEY is not configured; skipping Moscow mirror deployment."
+          if [[ -z "${ANTIDEBROWSER_MOSCOW_DEPLOY_KEY:-}" || -z "${ANTIDEBROWSER_MOSCOW_SSH_TARGET:-}" || -z "${ANTIDEBROWSER_MOSCOW_SSH_KNOWN_HOSTS:-}" ]]; then
+            echo "::notice::ANTIDEBROWSER_MOSCOW_DEPLOY_KEY, ANTIDEBROWSER_MOSCOW_SSH_TARGET, or ANTIDEBROWSER_MOSCOW_SSH_KNOWN_HOSTS is not configured; skipping Moscow mirror deployment."
             exit 0
           fi
 
@@ -828,7 +834,7 @@ jobs:
           chmod 600 ~/.ssh/moscow_deploy_key
           trap 'rm -f ~/.ssh/moscow_deploy_key' EXIT
 
-          printf '%s\n' "201.34.136.58 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFtvyBMRjL+T8NB8k6KoySDuE92WtsuhgcP/YjjeAfHw" > ~/.ssh/moscow_known_hosts
+          printf '%s\n' "$ANTIDEBROWSER_MOSCOW_SSH_KNOWN_HOSTS" > ~/.ssh/moscow_known_hosts
           chmod 644 ~/.ssh/moscow_known_hosts
 
           echo "Triggering Moscow mirror release deploy for ${RELEASE_TAG}..."
@@ -839,7 +845,7 @@ jobs:
             -o UserKnownHostsFile=~/.ssh/moscow_known_hosts \
             -o ConnectTimeout=30 \
             -o ConnectionAttempts=3 \
-            root@201.34.136.58 "${RELEASE_TAG}"
+            "$ANTIDEBROWSER_MOSCOW_SSH_TARGET" "${RELEASE_TAG}"
 
           echo "Verifying live https://antidebrowser.gildiya7.ru/downloads/latest.json and release files ..."
           BASE_URL="https://antidebrowser.gildiya7.ru/downloads"

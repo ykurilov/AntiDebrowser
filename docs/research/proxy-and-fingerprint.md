@@ -2,7 +2,7 @@
 
 > **Назначение документа:** практическое инженерное руководство для проектирования и реализации сетевого и антидетект-ядра **AntiDebrowser** на чистом Rust (`tokio` / `hyper` / `reqwest` / `rustls`) исключительно под Chromium (без Firefox/Camoufox и без облачной инфраструктуры AliasMode).
 >
-> **Источники исследования (strictly read-only):** `/Volumes/YurySSD/Мои приложения/AliasMode/upstream/` и `/Volumes/YurySSD/Мои приложения/AliasMode/chromium-upstream/`.
+> **Источники исследования (strictly read-only):** `/Volumes/Work/AliasMode/upstream/` и `/Volumes/Work/AliasMode/chromium-upstream/`.
 
 ---
 
