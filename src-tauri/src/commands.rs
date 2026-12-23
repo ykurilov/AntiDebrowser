@@ -704,7 +704,7 @@ pub async fn set_keep_open(app: AppHandle, state: State<'_, AppState>, profile_i
 
 #[tauri::command]
 pub async fn start_profile(state: State<'_, AppState>, profile_id: String, sync_geoip: Option<bool>) -> Result<LaunchOutcome, CommandError> {
-    let opts = LaunchOptions { headless: false, automation_client: false, sync_geoip: sync_geoip.unwrap_or(false) };
+    let opts = LaunchOptions { headless: false, automation_client: false, sync_geoip: sync_geoip.unwrap_or(false), ..Default::default() };
     Ok(state.launcher.start_profile(&profile_id, opts).await?)
 }
 
