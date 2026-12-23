@@ -463,7 +463,7 @@ export const mockApi = {
   async checkForUpdate(): Promise<T.UpdateCheckResult> {
     return { available: false, current_version: "0.1.0", version: null, notes: null, pub_date: null };
   },
-  async installAvailableUpdate(): Promise<void> {
+  async installAvailableUpdate(_expectedVersion?: string | null): Promise<void> {
     throw new Error("Обновление уже не требуется");
   },
 };

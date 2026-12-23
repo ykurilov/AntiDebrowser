@@ -164,7 +164,10 @@ export const api = {
     call<T.McpClientInstallStatus>("uninstall_mcp_for_client", { clientId }, () => mockApi.uninstallMcpForClient(clientId)),
 
   checkForUpdate: () => call<T.UpdateCheckResult>("check_for_update", undefined, () => mockApi.checkForUpdate()),
-  installAvailableUpdate: () => call<void>("install_available_update", undefined, () => mockApi.installAvailableUpdate()),
+  installAvailableUpdate: (expectedVersion?: string | null) =>
+    call<void>("install_available_update", { expectedVersion: expectedVersion ?? null }, () =>
+      mockApi.installAvailableUpdate(expectedVersion),
+    ),
 
   async pickFile(options: { title: string; directory?: boolean; extensions?: string[]; filterName?: string }): Promise<string | null> {
     if (!isTauriRuntime()) {
