@@ -137,7 +137,7 @@ pub struct SessionRestoreOutcome {
 }
 
 const MANUAL_RESTORE_STABILIZE_MAX: Duration = Duration::from_millis(3000);
-const MANUAL_RESTORE_STABILIZE_POLL: Duration = Duration::from_millis(150);
+const MANUAL_RESTORE_STABILIZE_POLL: Duration = Duration::from_millis(200);
 const RESTORE_YIELD_BATCH_SIZE: usize = 25;
 const MASS_PROTOCOL_ERROR_THRESHOLD: usize = 2;
 
@@ -240,7 +240,8 @@ async fn wait_for_manual_targets_stabilized(
             .collect();
         non_blank.sort();
 
-        if non_blank.is_empty() {
+        let has_blank = pages.iter().any(|(_, url)| is_blank_placeholder_url(url));
+        if non_blank.is_empty() || has_blank {
             stable_non_growing_polls = 0;
             last_non_blank_count = 0;
             last_non_blank = None;
@@ -376,13 +377,15 @@ async fn restore_session_via_cdp_inner(
         let mut remaining_in_window: Vec<String> = Vec::new();
         for (tab_index, url) in window.tabs.iter().enumerate() {
             let norm = normalize_url_for_dedup(url);
-            if let Some(count) = existing_counts.get_mut(&norm) {
-                if *count > 0 {
-                    *count -= 1;
-                    if opened_anchors.len() < MAX_ANCHOR_URLS {
-                        opened_anchors.push(url.clone());
+            if !(is_manual && saved_session.is_unopened_remainder) {
+                if let Some(count) = existing_counts.get_mut(&norm) {
+                    if *count > 0 {
+                        *count -= 1;
+                        if opened_anchors.len() < MAX_ANCHOR_URLS {
+                            opened_anchors.push(url.clone());
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -489,16 +492,61 @@ async fn restore_session_via_cdp_inner(
                 Some(Err(err)) => {
                     consecutive_protocol_errors += 1;
                     if !created_any && consecutive_protocol_errors >= MASS_PROTOCOL_ERROR_THRESHOLD {
-                        tracing::warn!(
-                            debug_port,
-                            window_index,
-                            tab_index,
-                            consecutive_protocol_errors,
-                            error = %err,
-                            "detected global transient CDP protocol failure (0 created tabs); preserving all tabs without incrementing failed_attempts"
-                        );
-                        mass_protocol_error = true;
-                        break 'outer;
+                        let probe_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+                        let probe_params = if !is_manual && !window_opened {
+                            json!({ "url": "about:blank", "newWindow": true, "background": true })
+                        } else {
+                            json!({ "url": "about:blank", "background": true })
+                        };
+                        match cdp_call_cancellable(&mut conn, "Target.createTarget", probe_params, probe_deadline, &cancel).await {
+                            None => {
+                                aborted = true;
+                                remaining_in_window.push(url.clone());
+                                if let Some(&prev) = saved_session.failed_attempts.get(&norm) {
+                                    if prev > 0 && prev < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                                        next_failed_attempts
+                                            .entry(norm)
+                                            .and_modify(|v| *v = (*v).max(prev))
+                                            .or_insert(prev);
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(Ok(probe_res)) => {
+                                if let Some(tid) = probe_res.get("targetId").and_then(Value::as_str) {
+                                    let _ = cdp_call_cancellable(
+                                        &mut conn,
+                                        "Target.closeTarget",
+                                        json!({ "targetId": tid }),
+                                        deadline.min(Instant::now() + Duration::from_secs(1)),
+                                        &cancel,
+                                    )
+                                    .await;
+                                }
+                                consecutive_protocol_errors = 0;
+                                tracing::warn!(
+                                    debug_port,
+                                    window_index,
+                                    tab_index,
+                                    origin = %redact_url_for_log(url),
+                                    error = %err,
+                                    "CDP liveness probe succeeded after consecutive createTarget protocol errors; treating as per-URL failure and continuing"
+                                );
+                            }
+                            Some(Err(probe_err)) => {
+                                tracing::warn!(
+                                    debug_port,
+                                    window_index,
+                                    tab_index,
+                                    consecutive_protocol_errors,
+                                    error = %err,
+                                    probe_error = %probe_err,
+                                    "detected global transient CDP protocol failure (0 created tabs and liveness probe failed); preserving all tabs without incrementing failed_attempts"
+                                );
+                                mass_protocol_error = true;
+                                break 'outer;
+                            }
+                        }
                     }
                     let prev = saved_session.failed_attempts.get(&norm).copied().unwrap_or(0);
                     let next_attempt = prev.saturating_add(1);
@@ -545,9 +593,9 @@ async fn restore_session_via_cdp_inner(
     }
 
     if mass_protocol_error {
-        let mut preserved = saved_session.clone();
-        preserved.is_unopened_remainder = false;
-        return Ok(SessionRestoreOutcome { pending: preserved });
+        return Ok(SessionRestoreOutcome {
+            pending: saved_session.clone(),
+        });
     }
 
     if aborted {
@@ -565,10 +613,17 @@ async fn restore_session_via_cdp_inner(
                     .unwrap_or_else(|| w.anchor_urls.clone()),
             })
             .collect();
+        let mut merged_failed = saved_session.failed_attempts.clone();
+        for (k, v) in next_failed_attempts {
+            merged_failed
+                .entry(k)
+                .and_modify(|prev| *prev = (*prev).max(v))
+                .or_insert(v);
+        }
         let pending = SavedSession {
             windows: aborted_windows,
-            failed_attempts: saved_session.failed_attempts.clone(),
-            is_unopened_remainder: false,
+            failed_attempts: merged_failed,
+            is_unopened_remainder: !created_any && saved_session.is_unopened_remainder,
         };
         return Ok(SessionRestoreOutcome { pending });
     }
@@ -2171,7 +2226,7 @@ mod tests {
         );
         assert_eq!(out_mass.pending.failed_attempts.get("https://m2.example/"), None);
 
-        // 2. Manual stabilization waits while non-blank pages grow, then exits early after 2 consecutive non-growing polls even with about:blank present
+        // 2. Manual stabilization waits while non-blank pages grow and blanks resolve, then exits early after 2 consecutive stable polls
         let (p_stab, rx_stab) = spawn_mock_cdp(
             vec![
                 json!([{ "targetId": "b0", "type": "page", "url": "about:blank" }]),
@@ -2180,7 +2235,6 @@ mod tests {
                     { "targetId": "r1", "type": "page", "url": "https://r1.example/" }
                 ]),
                 json!([
-                    { "targetId": "b0", "type": "page", "url": "about:blank" },
                     { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
                     { "targetId": "r2", "type": "page", "url": "https://r2.example/" }
                 ]),
@@ -2252,5 +2306,238 @@ mod tests {
         // Case C: SNSS wiped to empty before crash -> nothing lost (w1-a preserved too!)
         let merged_empty = merge_saved_sessions(SavedSession::default(), out_disc.pending.clone());
         assert_eq!(merged_empty.windows, multi.windows);
+    }
+
+    #[tokio::test]
+    async fn audit8_c3_bad_urls_probe_manual_remainder_dedup_and_blank_stabilization() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_c3_mock_cdp(
+            target_snapshots: Vec<Value>,
+            bad_urls: Vec<String>,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+            let (http, ws_l) = (
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            );
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut calls = Vec::new();
+                let mut get_idx = 0usize;
+                let mut creates = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            calls.push(req.clone());
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => {
+                                    let snap = target_snapshots
+                                        .get(get_idx)
+                                        .or_else(|| target_snapshots.last())
+                                        .cloned()
+                                        .unwrap_or_else(|| json!([]));
+                                    get_idx += 1;
+                                    json!({ "id": id, "result": { "targetInfos": snap } })
+                                }
+                                "Target.createTarget" => {
+                                    let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+                                    if bad_urls.iter().any(|b| b == url) {
+                                        json!({ "id": id, "error": { "code": -32000, "message": "bad url protocol error" } })
+                                    } else {
+                                        creates += 1;
+                                        json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                    }
+                                }
+                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(calls);
+            });
+            (http_port, rx)
+        }
+
+        // 1. C3 #2/#16/#17: Two bad URLs at the start with alive CDP must NOT block 3rd good URL,
+        // and must increment failed_attempts until dropped on 3rd launch.
+        let bad = vec!["https://bad1.example/".to_owned(), "https://bad2.example/".to_owned()];
+        let initial = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://bad1.example/".into(),
+            "https://bad2.example/".into(),
+            "https://good3.example/".into(),
+        ])]);
+
+        let (p1, rx1) = spawn_c3_mock_cdp(vec![json!([])], bad.clone()).await;
+        let out1 = ensure_background_window_via_cdp(p1, &initial, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        let calls1 = rx1.await.unwrap();
+        assert!(
+            calls1.iter().any(|c| c["method"] == "Target.createTarget" && c["params"]["url"] == "https://good3.example/"),
+            "3rd good URL must still be opened after 2 bad URLs when CDP is alive"
+        );
+        assert_eq!(out1.pending.windows.len(), 1);
+        assert_eq!(
+            out1.pending.windows[0].tabs,
+            vec!["https://bad1.example/", "https://bad2.example/"]
+        );
+        assert_eq!(out1.pending.failed_attempts.get("https://bad1.example/"), Some(&1));
+        assert_eq!(out1.pending.failed_attempts.get("https://bad2.example/"), Some(&1));
+
+        // 2nd launch -> failed_attempts becomes 2
+        let (p2, _rx2) = spawn_c3_mock_cdp(vec![json!([])], bad.clone()).await;
+        let out2 = ensure_background_window_via_cdp(p2, &out1.pending, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out2.pending.failed_attempts.get("https://bad1.example/"), Some(&2));
+        assert_eq!(out2.pending.failed_attempts.get("https://bad2.example/"), Some(&2));
+
+        // 3rd launch -> both bad URLs reach MAX_PROTOCOL_ERROR_ATTEMPTS (3) and are dropped!
+        let (p3, _rx3) = spawn_c3_mock_cdp(vec![json!([])], bad).await;
+        let out3 = ensure_background_window_via_cdp(p3, &out2.pending, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            out3.pending.is_empty(),
+            "poison URLs must be dropped on 3rd launch when CDP is alive, got: {:?}",
+            out3.pending
+        );
+
+        // 2. C3 #6: Manual launch with is_unopened_remainder=true must NOT subtract existing_counts
+        let remainder_dup = SavedSession {
+            windows: vec![SavedWindow::new(vec!["https://dup.example/".into()])],
+            failed_attempts: BTreeMap::new(),
+            is_unopened_remainder: true,
+        };
+        let (p_rem, rx_rem) = spawn_c3_mock_cdp(
+            vec![json!([{ "targetId": "existing-1", "type": "page", "url": "https://dup.example/" }])],
+            vec![],
+        )
+        .await;
+        let out_rem = restore_session_via_cdp_inner(
+            p_rem,
+            &remainder_dup,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            RestoreMode::ManualExistingWindow {
+                stabilize_max: Duration::from_millis(500),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out_rem.pending.is_empty());
+        let calls_rem = rx_rem.await.unwrap();
+        let created_rem: Vec<&str> = calls_rem
+            .iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .filter_map(|c| c.pointer("/params/url").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            created_rem,
+            vec!["https://dup.example/"],
+            "is_unopened_remainder=true must open duplicate URL without subtracting existing SNSS tabs"
+        );
+
+        // Contrast: full snapshot (is_unopened_remainder=false) still deduplicates against existing_counts
+        let snapshot_dup = SavedSession::from_windows(vec![SavedWindow::new(vec!["https://dup.example/".into()])]);
+        let (p_snap, rx_snap) = spawn_c3_mock_cdp(
+            vec![json!([{ "targetId": "existing-1", "type": "page", "url": "https://dup.example/" }])],
+            vec![],
+        )
+        .await;
+        let out_snap = restore_session_via_cdp_inner(
+            p_snap,
+            &snapshot_dup,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            RestoreMode::ManualExistingWindow {
+                stabilize_max: Duration::from_millis(500),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out_snap.pending.is_empty());
+        let calls_snap = rx_snap.await.unwrap();
+        assert!(
+            !calls_snap.iter().any(|c| c["method"] == "Target.createTarget"),
+            "full snapshot (is_unopened_remainder=false) must skip already-open tab"
+        );
+
+        // 3. C3 #12: Manual stabilization must NOT exit early while about:blank placeholder is still present
+        assert_eq!(MANUAL_RESTORE_STABILIZE_POLL, Duration::from_millis(200));
+        let (p_blank, rx_blank) = spawn_c3_mock_cdp(
+            vec![
+                // Polls 1-3: r1 is open, but b0 is still an unloaded about:blank placeholder!
+                json!([
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
+                    { "targetId": "b0", "type": "page", "url": "about:blank" }
+                ]),
+                json!([
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
+                    { "targetId": "b0", "type": "page", "url": "about:blank" }
+                ]),
+                json!([
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
+                    { "targetId": "b0", "type": "page", "url": "about:blank" }
+                ]),
+                // Poll 4: b0 finishes loading https://r2.example/
+                json!([
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
+                    { "targetId": "b0", "type": "page", "url": "https://r2.example/" }
+                ]),
+            ],
+            vec![],
+        )
+        .await;
+        let out_blank = restore_pending_tabs_in_existing_window(
+            p_blank,
+            &SavedSession::from_windows(vec![SavedWindow::new(vec![
+                "https://r2.example/".into(),
+                "https://only-pending.example/".into(),
+            ])]),
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(out_blank.pending.is_empty());
+        let calls_blank = rx_blank.await.unwrap();
+        let created_blank: Vec<&str> = calls_blank
+            .iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .filter_map(|c| c.pointer("/params/url").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            created_blank,
+            vec!["https://only-pending.example/"],
+            "must wait until about:blank placeholder resolves so r2 is not duplicated"
+        );
     }
 }
