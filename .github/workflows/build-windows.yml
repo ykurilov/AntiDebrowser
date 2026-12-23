@@ -97,13 +97,18 @@ jobs:
             $proc.StandardInput.WriteLine($toolsReq)
             $proc.StandardInput.Close()
 
-            $stdout = $proc.StandardOutput.ReadToEnd()
-            $stderr = $proc.StandardError.ReadToEnd()
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
 
             if (-not $proc.WaitForExit(15000)) {
-              $proc.Kill()
-              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderr"
+              try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+              $null = [System.Threading.Tasks.Task]::WhenAll($stdoutTask, $stderrTask).Wait(2000)
+              $stderrPreview = if ($stderrTask.IsCompletedSuccessfully) { $stderrTask.Result } else { "<stderr read did not complete>" }
+              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderrPreview"
             }
+            $null = [System.Threading.Tasks.Task]::WhenAll($stdoutTask, $stderrTask).Wait(5000)
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
             if ($proc.ExitCode -ne 0) {
               throw "antidebrowser-mcp.exe exited with code $($proc.ExitCode). stderr:`n$stderr"
             }

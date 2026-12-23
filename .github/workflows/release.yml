@@ -341,13 +341,18 @@ jobs:
             $proc.StandardInput.WriteLine($toolsReq)
             $proc.StandardInput.Close()
 
-            $stdout = $proc.StandardOutput.ReadToEnd()
-            $stderr = $proc.StandardError.ReadToEnd()
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
 
             if (-not $proc.WaitForExit(15000)) {
-              $proc.Kill()
-              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderr"
+              try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+              $null = [System.Threading.Tasks.Task]::WhenAll($stdoutTask, $stderrTask).Wait(2000)
+              $stderrPreview = if ($stderrTask.IsCompletedSuccessfully) { $stderrTask.Result } else { "<stderr read did not complete>" }
+              throw "antidebrowser-mcp.exe timed out waiting to exit. stderr:`n$stderrPreview"
             }
+            $null = [System.Threading.Tasks.Task]::WhenAll($stdoutTask, $stderrTask).Wait(5000)
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
             if ($proc.ExitCode -ne 0) {
               throw "antidebrowser-mcp.exe exited with code $($proc.ExitCode). stderr:`n$stderr"
             }
@@ -569,7 +574,7 @@ jobs:
               notes = f"AntiDebrowser {tag} — локальный антидетект-браузер для macOS и Windows."
 
           pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          base_url = "https://antidebrowser.kurilov.cloud/downloads"
+          base_url = f"https://github.com/ykurilov/AntiDebrowser/releases/download/{tag}"
 
           latest = {
               "version": version,
@@ -608,6 +613,11 @@ jobs:
           # Re-parse to guarantee valid JSON
           parsed = json.loads(latest_path.read_text(encoding="utf-8"))
           assert parsed["version"] == version
+          for plat in ("darwin-aarch64", "windows-x86_64"):
+              plat_url = parsed["platforms"][plat]["url"]
+              assert plat_url.startswith(f"https://github.com/ykurilov/AntiDebrowser/releases/download/{tag}/"), (
+                  f"Unexpected GitHub Release URL for {plat}: {plat_url}"
+              )
           assert parsed["installers"]["macos_arm64"]["size"] > 0
           assert parsed["installers"]["windows_x64"]["size"] > 0
 
@@ -666,6 +676,34 @@ jobs:
             gh release create "${CREATE_ARGS[@]}"
           fi
 
+          echo "Verifying GitHub Release latest.json ..."
+          GH_LATEST_URL="https://github.com/ykurilov/AntiDebrowser/releases/download/${TAG}/latest.json"
+          GH_LIVE_VERSION=""
+          for attempt in 1 2 3; do
+            GH_LIVE_VERSION=$(curl -fsSL "$GH_LATEST_URL" \
+              | python3 -c '
+          import json, os, sys
+          tag = os.environ["RELEASE_TAG"]
+          expected_prefix = f"https://github.com/ykurilov/AntiDebrowser/releases/download/{tag}/"
+          data = json.load(sys.stdin)
+          for plat in ("darwin-aarch64", "windows-x86_64"):
+              url = data["platforms"][plat]["url"]
+              if not url.startswith(expected_prefix):
+                  raise SystemExit(f"Unexpected GitHub Release URL for {plat}: {url}")
+          print(data["version"])
+          ')
+            if [[ "$GH_LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+              echo "GitHub Release latest.json verified: version=${GH_LIVE_VERSION}"
+              break
+            fi
+            echo "Attempt ${attempt}: got version '${GH_LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+            sleep 2
+          done
+          if [[ "$GH_LIVE_VERSION" != "$RELEASE_VERSION" ]]; then
+            echo "::error::GitHub Release latest.json version mismatch: expected ${RELEASE_VERSION}, got ${GH_LIVE_VERSION}"
+            exit 1
+          fi
+
       - name: Deploy release to antidebrowser.kurilov.cloud
         shell: bash
         env:
@@ -699,7 +737,15 @@ jobs:
           for attempt in 1 2 3; do
             curl -fsSI https://antidebrowser.kurilov.cloud/downloads/latest.json
             LIVE_VERSION=$(curl -fsSL https://antidebrowser.kurilov.cloud/downloads/latest.json \
-              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')
+              | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for plat in ("darwin-aarch64", "windows-x86_64"):
+              url = data["platforms"][plat]["url"]
+              if not url.startswith("https://antidebrowser.kurilov.cloud/downloads/"):
+                  raise SystemExit(f"Unexpected kurilov.cloud URL for {plat}: {url}")
+          print(data["version"])
+          ')
             if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
               echo "Live deployment verified: latest.json version=${LIVE_VERSION}"
               exit 0

@@ -1007,8 +1007,14 @@ pub async fn install_available_update(
             total_bytes: final_total,
         },
     );
-    tracing::info!("Updater stopping all active Chromium profiles gracefully before install");
-    state.launcher.stop_all_graceful().await;
+    tracing::info!(
+        "Updater pausing profile launches and stopping all active Chromium profiles before install"
+    );
+    state
+        .launcher
+        .pause_and_stop_all_for_update()
+        .await
+        .map_err(CommandError::msg)?;
 
     let _ = app.emit(
         "updater:progress",
@@ -1018,9 +1024,12 @@ pub async fn install_available_update(
             total_bytes: final_total,
         },
     );
-    update
-        .install(&bytes)
-        .map_err(|err| CommandError::msg(format!("Не удалось установить обновление: {err}")))?;
+    if let Err(err) = update.install(&bytes) {
+        state.launcher.resume_after_failed_update();
+        return Err(CommandError::msg(format!(
+            "Не удалось установить обновление: {err}"
+        )));
+    }
 
     tracing::info!(version = %update.version, "Update installed; restarting AntiDebrowser");
     state.cancel_bg.cancel();
