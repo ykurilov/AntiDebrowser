@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
 
 /// Maximum SNSS file size read into memory (32 MiB).
 pub const MAX_SESSION_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -17,6 +19,8 @@ pub const MAX_SESSION_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_RESTORED_WINDOWS: usize = 10;
 /// Maximum total number of tabs restored across all windows in a single background launch.
 pub const MAX_RESTORED_TABS: usize = 50;
+/// Filename inside `<user_data_dir>` storing unrecovered tabs when a CDP restore aborts midway.
+pub const PENDING_RESTORE_FILENAME: &str = ".antidebrowser-pending-restore.json";
 
 const MAX_RESTORABLE_URL_BYTES: usize = 32_768;
 const SNSS_MAGIC: &[u8; 4] = b"SNSS";
@@ -36,12 +40,12 @@ const CMD_TAB_NAVIGATION_PATH_PRUNED: u8 = 24;
 
 const WINDOW_TYPE_NORMAL: i32 = 0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedWindow {
     pub tabs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedSession {
     pub windows: Vec<SavedWindow>,
 }
@@ -62,6 +66,165 @@ impl SavedSession {
 /// Never resurrects an older `Session_*` file if the newest one has zero open tabs.
 pub fn read_saved_session(user_data_dir: &Path) -> SavedSession {
     read_saved_session_with_max_bytes(user_data_dir, MAX_SESSION_FILE_BYTES)
+}
+
+pub fn pending_restore_path(user_data_dir: &Path) -> PathBuf {
+    user_data_dir.join(PENDING_RESTORE_FILENAME)
+}
+
+/// Normalizes a URL for session deduplication: trims whitespace, lowercases scheme/host,
+/// and normalizes an empty root path to `/` without discarding non-root paths or query strings.
+pub fn normalize_url_for_dedup(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    if parsed.has_host() && parsed.path().is_empty() {
+        parsed.set_path("/");
+    }
+    parsed.into()
+}
+
+fn sanitize_saved_session(session: SavedSession) -> SavedSession {
+    let mut result_windows = Vec::new();
+    let mut remaining_tabs = MAX_RESTORED_TABS;
+    for window in session.windows {
+        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
+            break;
+        }
+        let tabs: Vec<String> = window
+            .tabs
+            .into_iter()
+            .filter(|url| is_restorable_url(url))
+            .take(remaining_tabs)
+            .collect();
+        if !tabs.is_empty() {
+            remaining_tabs -= tabs.len();
+            result_windows.push(SavedWindow { tabs });
+        }
+    }
+    SavedSession { windows: result_windows }
+}
+
+/// Reads any unrecovered pending restore file `<user_data_dir>/.antidebrowser-pending-restore.json`.
+pub fn read_pending_restore(user_data_dir: &Path) -> SavedSession {
+    let path = pending_restore_path(user_data_dir);
+    let Ok(meta) = fs::metadata(&path) else {
+        return SavedSession::default();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SESSION_FILE_BYTES {
+        return SavedSession::default();
+    }
+    let Ok(file) = File::open(&path) else {
+        return SavedSession::default();
+    };
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_SESSION_FILE_BYTES) as usize);
+    if file
+        .take(MAX_SESSION_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SESSION_FILE_BYTES
+    {
+        return SavedSession::default();
+    }
+    match serde_json::from_slice::<SavedSession>(&bytes) {
+        Ok(session) => sanitize_saved_session(session),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring corrupt pending session restore file"
+            );
+            SavedSession::default()
+        }
+    }
+}
+
+/// Atomically writes `pending` to `<user_data_dir>/.antidebrowser-pending-restore.json`,
+/// or removes the file when `pending` has no restorable tabs.
+pub fn write_pending_restore(user_data_dir: &Path, pending: &SavedSession) -> io::Result<()> {
+    let sanitized = sanitize_saved_session(pending.clone());
+    if sanitized.is_empty() {
+        return remove_pending_restore(user_data_dir);
+    }
+    let bytes = serde_json::to_vec(&sanitized)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::prefs::write_file_atomic(&pending_restore_path(user_data_dir), &bytes)
+}
+
+/// Removes `<user_data_dir>/.antidebrowser-pending-restore.json` if it exists.
+pub fn remove_pending_restore(user_data_dir: &Path) -> io::Result<()> {
+    match fs::remove_file(pending_restore_path(user_data_dir)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Merges `primary` (e.g. Chromium SNSS session) with `pending` (unrecovered tabs from a prior
+/// interrupted restore) without duplicating URLs already present in `primary`, preserving multiplicity.
+pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> SavedSession {
+    let mut result_windows = Vec::new();
+    let mut remaining_tabs = MAX_RESTORED_TABS;
+    let mut existing_counts: HashMap<String, usize> = HashMap::new();
+
+    for window in primary.windows {
+        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
+            break;
+        }
+        let mut tabs = Vec::new();
+        for url in window.tabs {
+            if remaining_tabs == 0 {
+                break;
+            }
+            if !is_restorable_url(&url) {
+                continue;
+            }
+            *existing_counts.entry(normalize_url_for_dedup(&url)).or_insert(0) += 1;
+            tabs.push(url);
+            remaining_tabs -= 1;
+        }
+        if !tabs.is_empty() {
+            result_windows.push(SavedWindow { tabs });
+        }
+    }
+
+    for window in pending.windows {
+        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
+            break;
+        }
+        let mut tabs = Vec::new();
+        for url in window.tabs {
+            if remaining_tabs == 0 {
+                break;
+            }
+            if !is_restorable_url(&url) {
+                continue;
+            }
+            let norm = normalize_url_for_dedup(&url);
+            if let Some(count) = existing_counts.get_mut(&norm) {
+                if *count > 0 {
+                    *count -= 1;
+                    continue;
+                }
+            }
+            tabs.push(url);
+            remaining_tabs -= 1;
+        }
+        if !tabs.is_empty() {
+            result_windows.push(SavedWindow { tabs });
+        }
+    }
+
+    SavedSession { windows: result_windows }
+}
+
+/// Reads the latest Chromium SNSS session and merges any unrecovered pending restore file.
+pub fn read_saved_session_with_pending(user_data_dir: &Path) -> SavedSession {
+    merge_saved_sessions(
+        read_saved_session(user_data_dir),
+        read_pending_restore(user_data_dir),
+    )
 }
 
 fn read_saved_session_with_max_bytes(user_data_dir: &Path, max_bytes: u64) -> SavedSession {
@@ -801,5 +964,113 @@ mod tests {
             read_saved_session(tmp.path()).is_empty(),
             "must not resurrect an older Session_* when the newest session has all tabs closed"
         );
+    }
+
+    #[test]
+    fn audit5_pending_restore_persistence_merge_dedup_and_url_normalization() {
+        assert_eq!(
+            normalize_url_for_dedup("  https://EXAMPLE.COM  "),
+            normalize_url_for_dedup("https://example.com/")
+        );
+        assert_eq!(
+            normalize_url_for_dedup("https://example.com?a=1"),
+            normalize_url_for_dedup("https://example.com/?a=1")
+        );
+        assert_ne!(
+            normalize_url_for_dedup("https://example.com/path?a=1"),
+            normalize_url_for_dedup("https://example.com/path?a=2")
+        );
+        assert_ne!(
+            normalize_url_for_dedup("https://example.com/path"),
+            normalize_url_for_dedup("https://example.com/path/")
+        );
+
+        let tmp = TempDirGuard::new("pending-restore");
+        let pending = SavedSession {
+            windows: vec![
+                SavedWindow {
+                    tabs: vec![
+                        "https://example.com/".into(),
+                        "https://example.com".into(),
+                        "javascript:alert(1)".into(),
+                        "https://pending-only.example/page?x=1".into(),
+                    ],
+                },
+                SavedWindow {
+                    tabs: vec!["https://win2.example/".into()],
+                },
+            ],
+        };
+        write_pending_restore(tmp.path(), &pending).unwrap();
+        assert!(pending_restore_path(tmp.path()).is_file());
+
+        let loaded = read_pending_restore(tmp.path());
+        assert_eq!(
+            loaded,
+            SavedSession {
+                windows: vec![
+                    SavedWindow {
+                        tabs: vec![
+                            "https://example.com/".into(),
+                            "https://example.com".into(),
+                            "https://pending-only.example/page?x=1".into(),
+                        ],
+                    },
+                    SavedWindow {
+                        tabs: vec!["https://win2.example/".into()],
+                    },
+                ],
+            }
+        );
+
+        // Multiplicity-aware merge: primary already has 1 copy of example.com, pending has 2 -> keep 1 extra copy.
+        let primary = SavedSession {
+            windows: vec![SavedWindow {
+                tabs: vec!["https://example.com".into(), "https://existing.example/a".into()],
+            }],
+        };
+        let merged = merge_saved_sessions(primary, loaded);
+        assert_eq!(
+            merged,
+            SavedSession {
+                windows: vec![
+                    SavedWindow {
+                        tabs: vec!["https://example.com".into(), "https://existing.example/a".into()],
+                    },
+                    SavedWindow {
+                        tabs: vec![
+                            "https://example.com".into(),
+                            "https://pending-only.example/page?x=1".into(),
+                        ],
+                    },
+                    SavedWindow {
+                        tabs: vec!["https://win2.example/".into()],
+                    },
+                ],
+            }
+        );
+
+        // read_saved_session_with_pending combines SNSS and pending file
+        let sessions_dir = tmp.path().join("Default/Sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let mut snss = SnssBuilder::new(3);
+        snss.set_tab_window(1, 2);
+        snss.set_tab_index(2, 0);
+        snss.update_tab_navigation(2, 0, "https://example.com/");
+        fs::write(sessions_dir.join("Session_13442474500000000"), snss.finish()).unwrap();
+
+        let combined = read_saved_session_with_pending(tmp.path());
+        assert_eq!(combined.tab_count(), 4);
+        assert_eq!(combined.windows[0].tabs, vec!["https://example.com/"]);
+        assert_eq!(
+            combined.windows[1].tabs,
+            vec!["https://example.com", "https://pending-only.example/page?x=1"]
+        );
+        assert_eq!(combined.windows[2].tabs, vec!["https://win2.example/"]);
+
+        // Writing empty pending removes the file; remove_pending_restore is idempotent
+        write_pending_restore(tmp.path(), &SavedSession::default()).unwrap();
+        assert!(!pending_restore_path(tmp.path()).exists());
+        remove_pending_restore(tmp.path()).unwrap();
     }
 }

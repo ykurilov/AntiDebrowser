@@ -49,7 +49,10 @@ use crate::proxy::{
     RelayStartError,
 };
 use crate::runtime::{compute_file_sha256, resolve_active_runtime, RuntimeError};
-use crate::session_restore::{read_saved_session, SavedSession};
+use crate::session_restore::{
+    read_pending_restore, read_saved_session_with_pending, remove_pending_restore,
+    write_pending_restore, SavedSession,
+};
 use crate::store::{Store, StoreError};
 
 pub const DEBUG_PORT_MIN: u16 = 9333;
@@ -154,6 +157,68 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
 
 fn should_restore_session_via_cdp(spec: &ChromiumCommandSpec, close_cleanup: &CloseCleanupPolicy) -> bool {
     spec.needs_background_window_init && !close_cleanup.clear_tabs
+}
+
+fn session_restore_timeout(saved_session: &SavedSession) -> Duration {
+    if saved_session.is_empty() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs((10 + saved_session.tab_count() as u64).min(60))
+    }
+}
+
+async fn persist_pending_restore_outcome(user_data_dir: &Path, pending: &SavedSession, clear_tabs: bool) {
+    let dir = user_data_dir.to_path_buf();
+    let to_store = if clear_tabs {
+        SavedSession::default()
+    } else {
+        pending.clone()
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        if to_store.is_empty() {
+            remove_pending_restore(&dir)
+        } else {
+            write_pending_restore(&dir, &to_store)
+        }
+    })
+    .await;
+    if let Ok(Err(err)) = res {
+        tracing::warn!(
+            dir = %user_data_dir.display(),
+            error = %err,
+            "failed to update pending session restore file"
+        );
+    }
+}
+
+async fn restore_session_after_launch(
+    profile_id: &str,
+    debug_port: u16,
+    user_data_dir: &Path,
+    saved_session: &SavedSession,
+    needs_background_window_init: bool,
+    clear_tabs: bool,
+) {
+    if !needs_background_window_init && saved_session.is_empty() {
+        return;
+    }
+    let init_timeout = session_restore_timeout(saved_session);
+    match ensure_background_window_via_cdp(debug_port, saved_session, init_timeout).await {
+        Ok(outcome) => {
+            persist_pending_restore_outcome(user_data_dir, &outcome.pending, clear_tabs).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                profile_id,
+                debug_port,
+                error = %err,
+                "failed to create initial background window / restore session via CDP"
+            );
+            if !saved_session.is_empty() {
+                persist_pending_restore_outcome(user_data_dir, saved_session, clear_tabs).await;
+            }
+        }
+    }
 }
 
 /// Pure function assembling Chromium's exact argv and environment variables.
@@ -360,7 +425,7 @@ struct LauncherState {
     starting_profiles: Arc<StdMutex<HashMap<String, usize>>>,
     stopping_profiles: Arc<StdMutex<HashMap<String, ProfileRuntimeView>>>,
     shutting_down: Arc<AtomicBool>,
-    shutdown_cancel: CancellationToken,
+    shutdown_cancel: StdMutex<CancellationToken>,
     status_tx: broadcast::Sender<ProfileRuntimeView>,
 }
 
@@ -384,7 +449,7 @@ impl Launcher {
                 starting_profiles: Arc::new(StdMutex::new(HashMap::new())),
                 stopping_profiles: Arc::new(StdMutex::new(HashMap::new())),
                 shutting_down: Arc::new(AtomicBool::new(false)),
-                shutdown_cancel: CancellationToken::new(),
+                shutdown_cancel: StdMutex::new(CancellationToken::new()),
                 status_tx,
             }),
         }
@@ -460,11 +525,17 @@ impl Launcher {
             effective_headless, has_restorable_session(&user_data_dir), exit_ip.as_deref(), host_logical_cores(),
             background_launch,
         );
-        // Read previous SNSS session strictly BEFORE spawning Chromium so `--no-startup-window`
-        // cannot overwrite `Default/Sessions/Session_*` with a fresh empty session first.
+        // Read previous SNSS session (merged with any unrecovered pending restore) strictly BEFORE
+        // spawning Chromium so `--no-startup-window` cannot overwrite `Default/Sessions/Session_*`
+        // first. On normal foreground launches, also pick up any leftover pending restore file.
         let saved_session = if should_restore_session_via_cdp(&spec, &profile.close_cleanup) {
             let dir_for_session = user_data_dir.clone();
-            tokio::task::spawn_blocking(move || read_saved_session(&dir_for_session))
+            tokio::task::spawn_blocking(move || read_saved_session_with_pending(&dir_for_session))
+                .await
+                .unwrap_or_default()
+        } else if !effective_headless && !profile.close_cleanup.clear_tabs {
+            let dir_for_session = user_data_dir.clone();
+            tokio::task::spawn_blocking(move || read_pending_restore(&dir_for_session))
                 .await
                 .unwrap_or_default()
         } else {
@@ -512,10 +583,17 @@ impl Launcher {
             }
         };
         let pid = child.id().unwrap_or(0);
+        let shutdown_cancel = self.current_shutdown_token();
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            self.rollback_failed_launch(profile_id, debug_port, relay, profile.keep_open, SHUTTING_DOWN_MESSAGE.into());
+            return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+        }
         let shutting_down = self.inner.shutting_down.clone();
         let wait_res = tokio::select! {
             biased;
-            _ = self.inner.shutdown_cancel.cancelled() => Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())),
+            _ = shutdown_cancel.cancelled() => Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into())),
             res = wait_for_cdp_ready(debug_port, CDP_READY_TIMEOUT, || {
                 !shutting_down.load(Ordering::SeqCst) && matches!(child.try_wait(), Ok(None))
             }) => match res {
@@ -535,16 +613,15 @@ impl Launcher {
             }
         };
 
-        if spec.needs_background_window_init {
-            let init_timeout = if saved_session.is_empty() {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_secs(15)
-            };
-            if let Err(err) = ensure_background_window_via_cdp(debug_port, &saved_session, init_timeout).await {
-                tracing::warn!(profile_id, debug_port, error = %err, "failed to create initial background window / restore session via CDP");
-            }
-        }
+        restore_session_after_launch(
+            profile_id,
+            debug_port,
+            &user_data_dir,
+            &saved_session,
+            spec.needs_background_window_init,
+            profile.close_cleanup.clear_tabs,
+        )
+        .await;
 
         let _ = self.inner.store.upsert_launch(&LaunchRecord { pid, ws_url: cdp_info.web_socket_debugger_url.clone(), ..provisional });
         let _ = self.inner.store.touch_last_open(profile_id);
@@ -796,27 +873,87 @@ impl Launcher {
         results
     }
 
-    /// Gracefully stops ALL active profiles (including `keep_open`) in parallel on app exit.
-    pub async fn stop_all_graceful(&self) {
+    fn current_shutdown_token(&self) -> CancellationToken {
+        self.inner
+            .shutdown_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn stop_all_internal(&self, cache_clear_timeout: Duration) -> Vec<String> {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
-        self.inner.shutdown_cancel.cancel();
-        let starting: Vec<String> = self.inner.starting_profiles.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        self.current_shutdown_token().cancel();
+        let starting: Vec<String> = self
+            .inner
+            .starting_profiles
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
         for id in starting {
             let lock = self.get_profile_lock(&id);
             let _wait = lock.lock().await;
         }
+        let mut errors: Vec<String> = Vec::new();
         let mut ids: HashSet<String> = self.inner.running.read().await.keys().cloned().collect();
-        if let Ok(launches) = self.inner.store.list_launches() {
-            ids.extend(launches.into_iter().map(|l| l.profile_id));
-        }
-        futures_util::future::join_all(ids.iter().map(|id| async move {
-            if let Err(err) = self.stop_profile(id, false).await {
-                tracing::warn!(profile_id = %id, error = %err, "error stopping profile during shutdown");
+        match self.inner.store.list_launches() {
+            Ok(launches) => ids.extend(launches.into_iter().map(|l| l.profile_id)),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list active launches during stop_all");
+                errors.push(format!("не удалось получить список запущенных профилей: {err}"));
             }
-        })).await;
-        if tokio::time::timeout(SHUTDOWN_CACHE_CLEAR_TIMEOUT, self.wait_for_all_cache_clears()).await.is_err() {
-            tracing::warn!("timed out waiting for post-stop cache/privacy cleanup barriers during shutdown");
         }
+        let mut sorted_ids: Vec<String> = ids.into_iter().collect();
+        sorted_ids.sort();
+        let results = futures_util::future::join_all(sorted_ids.iter().map(|id| async move {
+            (id.clone(), self.stop_profile(id, false).await)
+        }))
+        .await;
+        for (id, res) in results {
+            if let Err(err) = res {
+                tracing::warn!(profile_id = %id, error = %err, "error stopping profile during shutdown");
+                errors.push(format!("профиль '{id}': {err}"));
+            }
+        }
+        if tokio::time::timeout(cache_clear_timeout, self.wait_for_all_cache_clears()).await.is_err() {
+            tracing::warn!("timed out waiting for post-stop cache/privacy cleanup barriers during shutdown");
+            errors.push("фоновая очистка кэша и данных профилей не успела завершиться вовремя".into());
+        }
+        errors
+    }
+
+    /// Gracefully stops ALL active profiles (including `keep_open`) in parallel on app exit.
+    pub async fn stop_all_graceful(&self) {
+        let _ = self.stop_all_internal(SHUTDOWN_CACHE_CLEAR_TIMEOUT).await;
+    }
+
+    /// Pauses new profile launches and gracefully stops all active profiles before installing an app update.
+    /// Automatically calls [`Self::resume_after_failed_update`] and returns a descriptive Russian error
+    /// if any profile fails to stop or post-stop cleanup times out.
+    pub async fn pause_and_stop_all_for_update(&self) -> Result<(), String> {
+        self.pause_and_stop_all_with_timeout(SHUTDOWN_CACHE_CLEAR_TIMEOUT).await
+    }
+
+    async fn pause_and_stop_all_with_timeout(&self, cache_clear_timeout: Duration) -> Result<(), String> {
+        let errors = self.stop_all_internal(cache_clear_timeout).await;
+        if !errors.is_empty() {
+            self.resume_after_failed_update();
+            return Err(format!(
+                "Не удалось подготовить приложение к обновлению: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restores launcher availability after an aborted or failed app update installation.
+    pub fn resume_after_failed_update(&self) {
+        *self
+            .inner
+            .shutdown_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = CancellationToken::new();
+        self.inner.shutting_down.store(false, Ordering::SeqCst);
     }
 
     pub async fn active_profile_count(&self) -> usize {
@@ -1239,9 +1376,14 @@ impl Launcher {
             };
 
             let (key, url) = (proxy_identity_key(&launch_proxy), rh.local_proxy_url());
+            let shutdown_cancel = self.current_shutdown_token();
+            if self.inner.shutting_down.load(Ordering::SeqCst) {
+                if let Some(r) = relay { r.close(); }
+                return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
+            }
             let geo_opt = tokio::select! {
                 biased;
-                _ = self.inner.shutdown_cancel.cancelled() => {
+                _ = shutdown_cancel.cancelled() => {
                     if let Some(r) = relay { r.close(); }
                     return Err(LauncherError::LaunchFailed(SHUTTING_DOWN_MESSAGE.into()));
                 }
@@ -2706,6 +2848,177 @@ mod tests {
         assert!(
             !marker.exists(),
             "pending cleanup marker must be removed once cleanup completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit5_pause_resume_for_update_and_session_restore_timeout() {
+        let tmp = TempDirGuard::new("audit5-update-pause");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let launcher = Arc::new(Launcher::new(store.clone(), tmp.path().to_path_buf()));
+
+        // Timeout scales with tab count and caps at 60s
+        let make_session = |n: usize| SavedSession {
+            windows: if n == 0 {
+                vec![]
+            } else {
+                vec![crate::session_restore::SavedWindow {
+                    tabs: (0..n).map(|i| format!("https://tab{i}.example/")).collect(),
+                }]
+            },
+        };
+        assert_eq!(session_restore_timeout(&make_session(0)), Duration::from_secs(5));
+        assert_eq!(session_restore_timeout(&make_session(5)), Duration::from_secs(15));
+        assert_eq!(session_restore_timeout(&make_session(30)), Duration::from_secs(40));
+        assert_eq!(session_restore_timeout(&make_session(80)), Duration::from_secs(60));
+
+        // 1. Reversible pause for update
+        launcher.pause_and_stop_all_for_update().await.unwrap();
+        assert!(launcher.inner.shutting_down.load(Ordering::SeqCst));
+        let paused_err = launcher.start_profile("p_nonexistent_01", LaunchOptions::default()).await.unwrap_err();
+        assert!(
+            matches!(paused_err, LauncherError::LaunchFailed(ref m) if m == SHUTTING_DOWN_MESSAGE),
+            "start_profile must be blocked while paused for update, got: {paused_err:?}"
+        );
+
+        launcher.resume_after_failed_update();
+        assert!(
+            !launcher.inner.shutting_down.load(Ordering::SeqCst),
+            "resume_after_failed_update must clear shutting_down flag"
+        );
+        assert!(
+            !launcher.current_shutdown_token().is_cancelled(),
+            "resume_after_failed_update must install a fresh uncancelled shutdown token"
+        );
+        let resumed_err = launcher.start_profile("p_nonexistent_01", LaunchOptions::default()).await.unwrap_err();
+        assert!(
+            matches!(resumed_err, LauncherError::ProfileNotFound(_)),
+            "after resume_after_failed_update, start_profile must not fail with SHUTTING_DOWN_MESSAGE, got: {resumed_err:?}"
+        );
+
+        // 2. Cache clear timeout during pause returns Err and automatically resumes launcher
+        let (_stuck_tx, stuck_rx) = watch::channel(false);
+        launcher.inner.cache_clears.lock().unwrap().insert(
+            "p_stuck_clear1".into(),
+            CacheClearBarrier { generation: 1, done: stuck_rx },
+        );
+        let pause_err = launcher
+            .pause_and_stop_all_with_timeout(Duration::from_millis(80))
+            .await
+            .expect_err("stuck cache clear barrier must cause pause_and_stop_all_for_update to fail");
+        assert!(
+            pause_err.contains("очистк"),
+            "expected Russian error mentioning cleanup timeout, got: {pause_err}"
+        );
+        assert!(
+            !launcher.inner.shutting_down.load(Ordering::SeqCst),
+            "failed pause_and_stop_all_for_update must automatically resume launcher"
+        );
+        assert!(
+            !launcher.current_shutdown_token().is_cancelled(),
+            "failed pause_and_stop_all_for_update must restore a fresh uncancelled shutdown token"
+        );
+        let _ = launcher.inner.cache_clears.lock().unwrap().remove("p_stuck_clear1");
+
+        // 3. restore_session_after_launch persists pending on disconnect and replays/clears it on normal launch
+        async fn spawn_restore_cdp(
+            initial_targets: Value,
+            disconnect_on_create: Option<usize>,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
+            let http = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let ws_l = AsyncTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut created_urls = Vec::new();
+                let mut creates = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
+                                "Target.createTarget" => {
+                                    creates += 1;
+                                    if disconnect_on_create == Some(creates) {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    if let Some(u) = req.pointer("/params/url").and_then(Value::as_str) {
+                                        created_urls.push(u.to_owned());
+                                    }
+                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                }
+                                _ => json!({ "id": id, "result": { "success": true } }),
+                            };
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(created_urls);
+            });
+            (http_port, rx)
+        }
+
+        let user_dir = tmp.path().join("profiles/p_pending_replay");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let initial_saved = SavedSession {
+            windows: vec![crate::session_restore::SavedWindow {
+                tabs: vec![
+                    "https://one.example/".into(),
+                    "https://two.example/".into(),
+                    "https://three.example/".into(),
+                ],
+            }],
+        };
+        let (p_disc, _rx_disc) = spawn_restore_cdp(json!([]), Some(2)).await;
+        restore_session_after_launch("p_pending_replay", p_disc, &user_dir, &initial_saved, true, false).await;
+        let saved_pending = read_pending_restore(&user_dir);
+        assert_eq!(
+            saved_pending,
+            SavedSession {
+                windows: vec![crate::session_restore::SavedWindow {
+                    tabs: vec!["https://two.example/".into(), "https://three.example/".into()],
+                }],
+            }
+        );
+
+        // Normal (non-background) launch replays pending tabs skipping already-open https://two.example/ and removes the file
+        let (p_norm, rx_norm) = spawn_restore_cdp(
+            json!([
+                { "targetId": "open-1", "type": "page", "url": "https://one.example/" },
+                { "targetId": "open-2", "type": "page", "url": "https://two.example" }
+            ]),
+            None,
+        )
+        .await;
+        restore_session_after_launch("p_pending_replay", p_norm, &user_dir, &saved_pending, false, false).await;
+        assert_eq!(rx_norm.await.unwrap(), vec!["https://three.example/".to_owned()]);
+        assert!(
+            !crate::session_restore::pending_restore_path(&user_dir).exists(),
+            "pending restore file must be deleted once all pending tabs are restored"
         );
     }
 }

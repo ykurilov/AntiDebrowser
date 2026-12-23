@@ -428,7 +428,7 @@ async fn install_runtime_archive(
         return Err(RuntimeError::UnpackFailed("Chromium executable not found inside extracted archive".into()));
     };
 
-    let (exec_sha, staged_probed) = {
+    let (exec_sha, _staged_probed) = {
         let bin_for_verify = staged_bin.clone();
         let expected_sha = spec.expected_exec_sha.map(str::to_owned);
         tokio::task::spawn_blocking(move || -> Result<(String, String), RuntimeError> {
@@ -447,31 +447,103 @@ async fn install_runtime_archive(
         .map_err(|e| { let _ = fs::remove_dir_all(&stage_dir); e })?
     };
 
-    let backup = if final_dir.exists() {
-        let bak = runtimes_root.join(format!(".{}-old-{}", spec.dir_name, Uuid::new_v4().simple()));
-        if fs::rename(&final_dir, &bak).is_ok() { Some(bak) } else { let _ = fs::remove_dir_all(&final_dir); None }
-    } else {
-        None
-    };
-    if let Err(err) = fs::rename(&install_src, &final_dir) {
-        let _ = fs::remove_dir_all(&stage_dir);
-        if let Some(bak) = backup { let _ = fs::rename(&bak, &final_dir); }
-        return Err(RuntimeError::Io(err));
-    }
-    if install_src != stage_dir { let _ = fs::remove_dir_all(&stage_dir); }
-    if let Some(bak) = backup { let _ = fs::remove_dir_all(&bak); }
-
-    let final_bin = find_bin(&final_dir).ok_or_else(|| RuntimeError::UnpackFailed("executable missing after rename".into()))?;
-    let probed = {
-        let fb = final_bin.clone();
-        tokio::task::spawn_blocking(move || probe_verified_chromium_version(&fb))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(staged_probed)
+    let (final_bin, probed) = {
+        let root_for_swap = runtimes_root.clone();
+        let dir_name_owned = spec.dir_name.to_owned();
+        let stage_for_swap = stage_dir.clone();
+        let src_for_swap = install_src.clone();
+        let final_for_swap = final_dir.clone();
+        let exec_rel_owned = spec.executable_rel.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            swap_staged_runtime_dir(
+                &root_for_swap,
+                &dir_name_owned,
+                &stage_for_swap,
+                &src_for_swap,
+                &final_for_swap,
+                |from, to| fs::rename(from, to),
+                |dir| {
+                    exec_rel_owned
+                        .as_deref()
+                        .map(|rel| dir.join(rel))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_chromium_binary_in_dir(dir))
+                },
+                probe_verified_chromium_version,
+            )
+        })
+        .await
+        .map_err(|e| RuntimeError::UnpackFailed(format!("swap task failed: {e}")))??
     };
     emit("ready", total_bytes.unwrap_or(downloaded), total_bytes.or(Some(downloaded)));
     Ok(make_runtime_info(runtime_id, display_name(&probed), probed, spec.kind, &final_bin, Some(exec_sha), true))
+}
+
+fn swap_staged_runtime_dir<RenameFn, FindBinFn, ProbeFn>(
+    runtimes_root: &Path,
+    dir_name: &str,
+    stage_dir: &Path,
+    install_src: &Path,
+    final_dir: &Path,
+    mut rename_dir: RenameFn,
+    find_bin: FindBinFn,
+    probe_version: ProbeFn,
+) -> Result<(PathBuf, String), RuntimeError>
+where
+    RenameFn: FnMut(&Path, &Path) -> io::Result<()>,
+    FindBinFn: Fn(&Path) -> Option<PathBuf>,
+    ProbeFn: Fn(&Path) -> Option<String>,
+{
+    let backup = if final_dir.exists() {
+        let bak = runtimes_root.join(format!(".{dir_name}-old-{}", Uuid::new_v4().simple()));
+        if let Err(err) = rename_dir(final_dir, &bak) {
+            let _ = fs::remove_dir_all(stage_dir);
+            return Err(RuntimeError::UnpackFailed(format!(
+                "не удалось заменить установленный движок Chromium '{}' (возможно, он занят запущенным профилем): {err}",
+                final_dir.display()
+            )));
+        }
+        Some(bak)
+    } else {
+        None
+    };
+
+    if let Err(err) = rename_dir(install_src, final_dir) {
+        let _ = fs::remove_dir_all(stage_dir);
+        if let Some(bak) = backup {
+            let _ = rename_dir(&bak, final_dir);
+        }
+        return Err(RuntimeError::UnpackFailed(format!(
+            "не удалось установить новый движок Chromium в '{}': {err}",
+            final_dir.display()
+        )));
+    }
+    if install_src != stage_dir {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+
+    let verified = find_bin(final_dir).and_then(|bin| {
+        let ver = probe_version(&bin)?;
+        Some((bin, ver))
+    });
+
+    match verified {
+        Some((final_bin, probed)) => {
+            if let Some(bak) = backup {
+                let _ = fs::remove_dir_all(&bak);
+            }
+            Ok((final_bin, probed))
+        }
+        None => {
+            let _ = fs::remove_dir_all(final_dir);
+            if let Some(bak) = backup {
+                let _ = rename_dir(&bak, final_dir);
+            }
+            Err(RuntimeError::UnpackFailed(
+                "установленный движок Chromium не прошёл проверку после переноса; восстановлена предыдущая версия".into(),
+            ))
+        }
+    }
 }
 
 /// Downloads, SHA-256 verifies, and atomically installs Patched Chromium 155 (macOS arm64 / Windows x64).
@@ -798,13 +870,14 @@ fn probe_windows_manifest_version(bin: &Path) -> Option<String> {
         if !path.is_file() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let Some(stem) = name
-            .len()
-            .checked_sub(".manifest".len())
-            .filter(|&idx| name[idx..].eq_ignore_ascii_case(".manifest"))
-            .map(|idx| &name[..idx])
-        else {
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("manifest"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let parts: Vec<&str> = stem.split('.').collect();
@@ -1575,5 +1648,139 @@ mod tests {
             probe_windows_manifest_version(&chromium_exe).as_deref(),
             Some("Chromium 156.0.1.2")
         );
+    }
+
+    #[test]
+    fn audit5_windows_manifest_probe_handles_cyrillic_filenames_without_panicking() {
+        let tmp = TempDirGuard::new("win-manifest-cyrillic");
+        let win_dir = tmp.path().join("win-rt");
+        fs::create_dir_all(&win_dir).unwrap();
+        let chrome_exe = win_dir.join("chrome.exe");
+        fs::write(&chrome_exe, b"MZ").unwrap();
+        fs::write(win_dir.join("данные.txt"), b"cyrillic").unwrap();
+        fs::write(win_dir.join("привет.MANIFEST"), b"<assembly/>").unwrap();
+        fs::write(win_dir.join("155.0.8059.85.manifest"), b"<assembly/>").unwrap();
+
+        assert_eq!(
+            probe_windows_manifest_version(&chrome_exe).as_deref(),
+            Some("Chromium 155.0.8059.85")
+        );
+    }
+
+    #[test]
+    fn audit5_swap_staged_runtime_preserves_existing_on_rename_error_and_rolls_back_on_verify_failure() {
+        let tmp = TempDirGuard::new("swap-rollback");
+        let root = tmp.path().join("runtimes");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Failing rename of existing final_dir -> bak must NOT delete final_dir and must clean stage_dir
+        let final_dir = root.join("patched-chromium-155.0.8059.85");
+        let stage_dir = root.join(".patched-stage-1");
+        let install_src = stage_dir.join("inner");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&install_src).unwrap();
+        fs::write(final_dir.join("chrome.exe"), b"old-working-binary").unwrap();
+        fs::write(install_src.join("chrome.exe"), b"new-staged-binary").unwrap();
+
+        let err_busy = swap_staged_runtime_dir(
+            &root,
+            "patched-chromium-155.0.8059.85",
+            &stage_dir,
+            &install_src,
+            &final_dir,
+            |_from, _to| Err(io::Error::new(io::ErrorKind::PermissionDenied, "file locked by running chrome")),
+            |dir| Some(dir.join("chrome.exe")),
+            |_| Some("Chromium 155.0.8059.85".into()),
+        );
+        assert!(
+            matches!(err_busy, Err(RuntimeError::UnpackFailed(_))),
+            "expected UnpackFailed when existing runtime cannot be renamed, got: {err_busy:?}"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("chrome.exe")).unwrap(),
+            b"old-working-binary",
+            "existing working Chromium directory must remain completely untouched on rename error"
+        );
+        assert!(!stage_dir.exists(), "stage_dir must be cleaned up on rename error");
+
+        // 2. Post-swap probe failure must roll back final_dir from backup
+        let stage_dir2 = root.join(".patched-stage-2");
+        let install_src2 = stage_dir2.join("inner");
+        fs::create_dir_all(&install_src2).unwrap();
+        fs::write(install_src2.join("chrome.exe"), b"broken-new-binary").unwrap();
+
+        let err_verify = swap_staged_runtime_dir(
+            &root,
+            "patched-chromium-155.0.8059.85",
+            &stage_dir2,
+            &install_src2,
+            &final_dir,
+            |from, to| fs::rename(from, to),
+            |dir| Some(dir.join("chrome.exe")),
+            |_| None,
+        );
+        assert!(
+            matches!(err_verify, Err(RuntimeError::UnpackFailed(_))),
+            "expected UnpackFailed when post-swap probe fails, got: {err_verify:?}"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("chrome.exe")).unwrap(),
+            b"old-working-binary",
+            "final_dir must be rolled back from backup when post-swap probe fails"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("-old-"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup dir must be moved back, found leftovers: {leftovers:?}");
+
+        // 3. Post-swap find_bin returning None must also roll back final_dir from backup
+        let stage_dir3 = root.join(".patched-stage-3");
+        fs::create_dir_all(&stage_dir3).unwrap();
+        fs::write(stage_dir3.join("other.bin"), b"no-chrome").unwrap();
+
+        let err_missing = swap_staged_runtime_dir(
+            &root,
+            "patched-chromium-155.0.8059.85",
+            &stage_dir3,
+            &stage_dir3,
+            &final_dir,
+            |from, to| fs::rename(from, to),
+            |_| None,
+            |_| Some("Chromium 155.0.8059.85".into()),
+        );
+        assert!(matches!(err_missing, Err(RuntimeError::UnpackFailed(_))));
+        assert_eq!(
+            fs::read(final_dir.join("chrome.exe")).unwrap(),
+            b"old-working-binary",
+            "final_dir must be rolled back when find_bin fails after rename"
+        );
+
+        // 4. Successful swap replaces final_dir and cleans backup
+        let stage_dir4 = root.join(".patched-stage-4");
+        fs::create_dir_all(&stage_dir4).unwrap();
+        fs::write(stage_dir4.join("chrome.exe"), b"good-new-binary").unwrap();
+
+        let (bin, ver) = swap_staged_runtime_dir(
+            &root,
+            "patched-chromium-155.0.8059.85",
+            &stage_dir4,
+            &stage_dir4,
+            &final_dir,
+            |from, to| fs::rename(from, to),
+            |dir| Some(dir.join("chrome.exe")),
+            |_| Some("Chromium 155.0.8059.85".into()),
+        )
+        .unwrap();
+        assert_eq!(bin, final_dir.join("chrome.exe"));
+        assert_eq!(ver, "Chromium 155.0.8059.85");
+        assert_eq!(fs::read(final_dir.join("chrome.exe")).unwrap(), b"good-new-binary");
+        let leftovers4: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("-old-"))
+            .collect();
+        assert!(leftovers4.is_empty(), "backup dir must be removed after verified swap");
     }
 }
