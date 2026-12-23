@@ -70,7 +70,7 @@ export function App() {
   const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
   const [appVersion, setAppVersion] = useState("");
   const [availableUpdate, setAvailableUpdate] = useState<T.UpdateCheckResult | null>(null);
-  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<T.UpdaterProgressEvent | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -168,7 +168,7 @@ export function App() {
       const result = await api.checkForUpdate();
       setAvailableUpdate(result);
       if (result.current_version) setAppVersion(result.current_version);
-      if (result.available && !silent) setUpdateDismissed(false);
+      if (result.available && !silent) setDismissedUpdateVersion(null);
     } catch (err) {
       if (!silent) {
         notify("error", "Не удалось проверить обновления", formatError(err));
@@ -180,16 +180,22 @@ export function App() {
 
   const handleInstallUpdate = useCallback(async () => {
     if (installingUpdate) return;
+    const expectedVersion = availableUpdate?.version ?? null;
     setInstallingUpdate(true);
     setUpdateProgress({ stage: "downloading", downloaded_bytes: 0, total_bytes: null });
     try {
-      await api.installAvailableUpdate();
+      await api.installAvailableUpdate(expectedVersion);
     } catch (err) {
+      const message = formatError(err);
       setInstallingUpdate(false);
       setUpdateProgress(null);
-      notify("error", "Не удалось установить обновление", formatError(err));
+      notify("error", "Не удалось установить обновление", message);
+      if (message.includes("Вышла более новая версия")) {
+        setDismissedUpdateVersion(null);
+        void handleCheckForUpdate({ silent: true });
+      }
     }
-  }, [installingUpdate, notify]);
+  }, [availableUpdate?.version, handleCheckForUpdate, installingUpdate, notify]);
 
   useEffect(() => {
     if (!bootstrapped || updateCheckedOnBootRef.current) return;
@@ -561,7 +567,11 @@ export function App() {
     () => Object.values(runtimeById).filter((v) => v.state === "running" || v.state === "starting").length,
     [runtimeById],
   );
-  const showUpdateBanner = Boolean(availableUpdate?.available && availableUpdate.version && (!updateDismissed || installingUpdate));
+  const showUpdateBanner = Boolean(
+    availableUpdate?.available &&
+    availableUpdate.version &&
+    (dismissedUpdateVersion !== availableUpdate.version || installingUpdate),
+  );
   updatePollSkipRef.current = showUpdateBanner || installingUpdate || checkingUpdate;
   const updateProgressPct = updateProgress?.total_bytes
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
@@ -675,7 +685,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setUpdateDismissed(true)}
+                      onClick={() => setDismissedUpdateVersion(availableUpdate.version)}
                       className="lg-btn"
                     >
                       Позже

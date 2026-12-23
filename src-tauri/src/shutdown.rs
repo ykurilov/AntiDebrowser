@@ -34,6 +34,35 @@ pub fn should_allow_immediate_exit(
     code.is_some() || confirmed_exit || running_count == 0
 }
 
+async fn finalize_graceful_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    if let Err(err) = state.launcher.stop_all_graceful_checked().await {
+        tracing::error!(
+            error = %err,
+            "Failed to stop all Chromium profiles or finish background cleanup during exit; aborting exit"
+        );
+        state.closing.store(false, Ordering::Release);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        app.dialog()
+            .message(err)
+            .title("Не удалось закрыть все профили")
+            .kind(MessageDialogKind::Error)
+            .show(|_| {});
+        return;
+    }
+    state.cancel_bg.cancel();
+    state.shutdown_local_api().await;
+    state.confirmed_exit.store(true, Ordering::Release);
+    app.exit(0);
+}
+
 fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -59,31 +88,7 @@ fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
             running_count,
             "User confirmed exit with active profiles; stopping Chromium gracefully"
         );
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.hide();
-        }
-        if let Err(err) = state.launcher.stop_all_graceful_checked().await {
-            tracing::error!(
-                error = %err,
-                "Failed to stop all Chromium profiles during confirmed exit; aborting exit"
-            );
-            state.closing.store(false, Ordering::Release);
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            app.dialog()
-                .message(err)
-                .title("Не удалось закрыть все профили")
-                .kind(MessageDialogKind::Error)
-                .show(|_| {});
-            return;
-        }
-        state.cancel_bg.cancel();
-        state.shutdown_local_api().await;
-        state.confirmed_exit.store(true, Ordering::Release);
-        app.exit(0);
+        finalize_graceful_exit(&app).await;
     });
 }
 
@@ -108,10 +113,7 @@ pub fn handle_close_requested(window: &Window, api: &CloseRequestApi) {
             let state = app.state::<AppState>();
             let running = active_profile_count(&state).await;
             if running == 0 {
-                state.cancel_bg.cancel();
-                state.shutdown_local_api().await;
-                state.confirmed_exit.store(true, Ordering::Release);
-                app.exit(0);
+                finalize_graceful_exit(&app).await;
             } else {
                 spawn_exit_confirmation_dialog(app.clone(), running);
             }
@@ -128,21 +130,26 @@ pub fn handle_exit_requested(app: &AppHandle, api: &ExitRequestApi, code: Option
         return;
     }
 
-    let running = tauri::async_runtime::block_on(active_profile_count(&state));
-    if should_allow_immediate_exit(code, false, running) {
-        return;
-    }
-
     api.prevent_exit();
     if state.closing.swap(true, Ordering::AcqRel) {
         return;
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-    spawn_exit_confirmation_dialog(app.clone(), running);
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_handle.state::<AppState>();
+        let running = active_profile_count(&state).await;
+        if should_allow_immediate_exit(code, false, running) {
+            finalize_graceful_exit(&app_handle).await;
+        } else {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            spawn_exit_confirmation_dialog(app_handle.clone(), running);
+        }
+    });
 }
 
 /// Final safety net on `RunEvent::Exit` to stop running Chromium profiles and the local API.

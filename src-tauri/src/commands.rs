@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::extensions::{
-    install_extension_from_archive, install_extension_from_dir,
-    install_extension_from_webstore as core_install_webstore, parse_webstore_extension_id,
-    ExtensionError,
+    compute_extension_id_from_dir_path, install_extension_from_archive,
+    install_extension_from_dir, install_extension_from_webstore as core_install_webstore,
+    manifest_has_key, parse_webstore_extension_id, ExtensionError,
 };
 use antidebrowser_core::fingerprint::regenerate_fingerprint_with_seed;
 use antidebrowser_core::launcher::{CloseOutcome, LaunchOptions, LaunchOutcome, LauncherError};
@@ -249,7 +249,7 @@ pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayl
     let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
     let runtime_views = state.launcher.runtime_views().await;
     let groups = state.store.list_groups()?;
-    let extensions = state.store.list_extensions()?;
+    let extensions = list_extensions_reconciled(state)?;
     let settings = state.store.get_settings(&state.data_dir_str())?;
     let runtimes = scan_runtimes(state.data_dir.clone(), settings.custom_chromium_path.clone()).await?;
     let active_runtime = settings
@@ -401,6 +401,27 @@ fn replace_extension_dir_atomic(stage_dir: &Path, final_dir: &Path) -> Result<Op
     Ok(backup)
 }
 
+pub(crate) fn list_extensions_reconciled(state: &AppState) -> Result<Vec<ExtensionRecord>, CommandError> {
+    let mut extensions = state.store.list_extensions()?;
+    for ext in &mut extensions {
+        let load_dir = Path::new(&ext.load_dir);
+        if load_dir.is_dir() && !manifest_has_key(load_dir) {
+            let expected_id = compute_extension_id_from_dir_path(&canonicalize_or_abs(load_dir));
+            if ext.extension_id != expected_id {
+                ext.extension_id = expected_id;
+                if let Err(err) = state.store.upsert_extension(ext) {
+                    tracing::warn!(
+                        id = %ext.id,
+                        error = %err,
+                        "Failed to persist reconciled extension_id"
+                    );
+                }
+            }
+        }
+    }
+    Ok(extensions)
+}
+
 async fn commit_staged_extension(
     state: &AppState,
     mut record: ExtensionRecord,
@@ -408,8 +429,17 @@ async fn commit_staged_extension(
 ) -> Result<ExtensionRecord, CommandError> {
     let ext_root = state.extensions_root();
     std::fs::create_dir_all(&ext_root)?;
+
+    let existing_extensions = state.store.list_extensions()?;
+    if !manifest_has_key(staged_dir) && !record.source.is_empty() {
+        if let Some(existing) = existing_extensions.iter().find(|e| e.source == record.source) {
+            record.id = existing.id.clone();
+        }
+    }
+
     let final_dir = ext_root.join(&record.id);
-    let already_exists = state.store.list_extensions()?.iter().any(|e| e.id == record.id) || final_dir.exists();
+    let already_exists =
+        existing_extensions.iter().any(|e| e.id == record.id) || final_dir.exists();
     let guards = if already_exists {
         lock_and_ensure_extension_idle(state, &record.id, EXT_REINSTALL_BUSY_MSG, EXT_REINSTALL_BUSY_MSG).await?
     } else {
@@ -417,7 +447,11 @@ async fn commit_staged_extension(
     };
 
     let backup = replace_extension_dir_atomic(staged_dir, &final_dir)?;
-    record.load_dir = canonicalize_or_abs(&final_dir).to_string_lossy().into_owned();
+    let canon_final = canonicalize_or_abs(&final_dir);
+    record.load_dir = canon_final.to_string_lossy().into_owned();
+    if !manifest_has_key(&canon_final) {
+        record.extension_id = compute_extension_id_from_dir_path(&canon_final);
+    }
     if let Err(err) = state.store.upsert_extension(&record) {
         let _ = std::fs::remove_dir_all(&final_dir);
         if let Some(ref bak) = backup {
@@ -789,7 +823,7 @@ pub fn delete_group(state: State<'_, AppState>, name: String) -> Result<(), Comm
 
 #[tauri::command]
 pub fn list_extensions(state: State<'_, AppState>) -> Result<Vec<ExtensionRecord>, CommandError> {
-    Ok(state.store.list_extensions()?)
+    list_extensions_reconciled(&state)
 }
 
 #[tauri::command]
@@ -943,8 +977,14 @@ pub async fn check_for_update(
 pub async fn install_available_update(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_version: Option<String>,
 ) -> Result<(), CommandError> {
     let _updating_guard = UpdatingGuard::try_acquire(&state.updating)?;
+    let expected_version = expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
 
     let cached = {
         let mut guard = state.cached_update.lock().await;
@@ -968,6 +1008,16 @@ pub async fn install_available_update(
             update
         }
     };
+    if let Some(expected) = expected_version.as_deref() {
+        if update.version != expected {
+            let version = update.version.clone();
+            *state.cached_update.lock().await = Some((Instant::now(), update));
+            return Err(CommandError::msg(format!(
+                "Вышла более новая версия v{} — обновите страницу уведомления и подтвердите установку",
+                version
+            )));
+        }
+    }
 
     let _ = app.emit(
         "updater:progress",
