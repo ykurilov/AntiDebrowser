@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antidebrowser_core::credentials::normalize_domain_pattern;
-use antidebrowser_core::models::{PacingConfig, PacingMode};
+use antidebrowser_core::models::{CredentialFillMode, PacingConfig, PacingMode};
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 
@@ -765,6 +765,16 @@ impl McpServer {
 
     async fn handle_fill_credential(&mut self, args: &Value) -> Result<Value, String> {
         let cred_id = req_str(args, "credential_id")?;
+        let mode = match args.get("mode") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) if raw.trim().is_empty() => None,
+            Some(Value::String(raw)) => Some(CredentialFillMode::parse(raw)?),
+            Some(_) => {
+                return Err(
+                    "invalid credential fill mode: expected string (auto, username_only, password_only, or both)".to_owned(),
+                );
+            }
+        };
         let raw_target = profile_target(args, self.selected_profile_id.as_deref());
         let status_res = self.bridge.profile_status(&raw_target).await;
         let status = self.map_bridge(&raw_target, status_res).await?;
@@ -806,6 +816,7 @@ impl McpServer {
             &canonical_id, cred_id, Some(&target_id),
             opt_str(args, "username_selector"), opt_str(args, "password_selector"),
             opt_bool(args, "submit").unwrap_or(false),
+            mode,
         ).await;
         let fill_res = self.map_bridge(&canonical_id, res).await?;
         if !fill_res.origin.is_empty() {
@@ -1610,7 +1621,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def("antidebrowser_browser_select", "Switch active MCP browser context to an already-running profile without raising OS windows.", &prof_pair(), &[]),
         tool_def("antidebrowser_browser_status", "Inspect runtime status, default_agent_profile_id, owned tabs, and pending JS dialog.", &prof_pair(), &[]),
         tool_def("antidebrowser_browser_close", "Close a running profile via automation (keep_open profiles stay running and clean up only session-owned tabs).", &prof_pair(), &[]),
-        tool_def("antidebrowser_credentials_list", "List saved login credential summaries for a profile (passwords are NEVER returned).", &prof_pair(), &[]),
+        tool_def("antidebrowser_credentials_list", "Call this FIRST when you see a login/sign-in form to check saved credentials for a profile. Lists saved login credential summaries (passwords are NEVER returned).", &prof_pair(), &[]),
         tool_def("antidebrowser_set_pacing", "Set human-like action pacing ('fast', 'normal', or 'careful'); effective_mode is floored by configured default_mode and stricter domain rules.",
             &[("mode", enum_prop(&["fast", "normal", "careful"], "Desired pacing mode.")), ("domain", str_prop("Optional domain scope (for persist=true or session-only domain override; defaults to active tab host when persist=true).")),
               ("persist", bool_prop("Persist domain rule in settings (cannot weaken stricter rule; default false)."))], &["mode"]),
@@ -1648,8 +1659,9 @@ pub fn tool_definitions() -> Vec<Value> {
             })), tab()], &["fields"]),
         tool_def("browser_network_requests", "Inspect or control per-tab network request ring buffer (up to 200 entries; NEVER records headers/cookies/bodies).",
             &[("action", enum_prop(&["list", "clear", "start", "stop"], "Operation (default 'list').")), ("filter", str_prop("Optional substring filter.")), ("limit", int_prop(Some(1), Some(200), "Max recent entries.")), tab()], &[]),
-        tool_def("browser_fill_credential", "Autofill a saved credential via AntiDebrowser core CDP after strict origin verification (passwords are never returned by vault, snapshot, or network MCP tools, though arbitrary browser_evaluate JS on the page can still read DOM values).",
+        tool_def("browser_fill_credential", "Autofill a saved credential via AntiDebrowser core CDP after strict origin verification. Supports both single-step and two-step login forms: in default mode='auto', step 1 fills only the username/email without sending the password to the page when no visible password field exists yet (and clicks Next/Continue if submit=true), then a second call on step 2 fills the password once the password field appears. Passwords are never returned by vault, snapshot, or network MCP tools, though arbitrary browser_evaluate JS on the page can still read DOM values.",
             &[("credential_id", str_prop("Credential ID.")), ("username_selector", str_prop("Optional username selector.")), ("password_selector", str_prop("Optional password selector.")),
+              ("mode", enum_prop(&["auto", "username_only", "password_only", "both"], "Fill mode: 'auto' (default: fills username+password if password field is visible, or username-only on step 1 of a two-step login without sending password), 'username_only' (step 1 only, password never sent), 'password_only' (step 2 only), or 'both' (strictly requires <input type=\"password\">).")),
               ("submit", bool_prop("Submit after filling (default false).")), prof_pair()[0].clone(), prof_pair()[1].clone(), tab(), ("target_id", str_prop("Alias for tab_id."))], &["credential_id"]),
     ]
 }
@@ -3568,5 +3580,86 @@ mod tests {
         assert!(srv2.profile_meta.contains_key(P1), "profile_meta must remain when profile is still running");
         assert_eq!(srv2.selected_profile_id.as_deref(), Some(P1), "selected_profile_id must remain when profile is still running");
         srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn two_step_fill_credential_mode_schema_validation_and_forwarding() {
+        // 1. Schema exposes 'mode' enum and helpful two-step descriptions without overclaiming.
+        let defs = tool_definitions();
+        let find_def = |n: &str| defs.iter().find(|d| d["name"] == n).unwrap().clone();
+        let list_desc = find_def("antidebrowser_credentials_list")["description"].as_str().unwrap().to_lowercase();
+        assert!(list_desc.contains("first") || list_desc.contains("login"), "credentials_list desc should mention checking saved credentials on login forms: {list_desc}");
+
+        let fill_def = find_def("browser_fill_credential");
+        let mode_prop = fill_def["inputSchema"]["properties"]["mode"].clone();
+        assert_eq!(mode_prop["type"], json!("string"), "mode must be a string property");
+        assert_eq!(
+            mode_prop["enum"],
+            json!(["auto", "username_only", "password_only", "both"]),
+            "mode enum must list all four supported fill modes"
+        );
+        let fill_desc = fill_def["description"].as_str().unwrap();
+        assert!(!fill_desc.contains("passwords never enter MCP"), "must not overclaim: {fill_desc}");
+        assert!(fill_desc.to_lowercase().contains("two-step"), "description should explain two-step flow: {fill_desc}");
+
+        // 2. Forwarding valid mode + returning step/next_step; rejecting invalid mode immediately.
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp.set_target_url("T1", "https://accounts.example.com/signin");
+        let ws = cdp.ws_url.clone();
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_bodies.clone();
+        let fake = FakeLocalApi::start(move |route, body| match route {
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, status_response(P1, Some(&ws))),
+            "POST /v1/profiles/p1/credentials/cred_2step/fill" => {
+                seen_c.lock().unwrap().push(body.clone());
+                match body.get("mode").and_then(Value::as_str) {
+                    Some("username_only") => FakeReply::Json(200, json!({
+                        "filled": true, "username_filled": true, "password_filled": false,
+                        "submitted": true, "origin": "https://accounts.example.com", "label": "Example",
+                        "step": "username_only", "next_step": "Wait for password field and call browser_fill_credential again."
+                    })),
+                    _ => FakeReply::Json(200, json!({
+                        "filled": true, "username_filled": false, "password_filled": true,
+                        "submitted": true, "origin": "https://accounts.example.com", "label": "Example",
+                        "step": "password_only"
+                    })),
+                }
+            }
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+        // Invalid mode rejected before hitting Local API.
+        assert_err(
+            &call_tool(&mut srv, "browser_fill_credential", json!({
+                "profile_id": P1, "credential_id": "cred_2step", "tab_id": "T1", "mode": "bogus"
+            })).await,
+            "mode",
+        );
+        assert!(seen_bodies.lock().unwrap().is_empty(), "invalid mode must not call Local API");
+
+        // Step 1: username_only forwarded cleanly and step/next_step preserved in response.
+        let step1 = result_json(&call_tool(&mut srv, "browser_fill_credential", json!({
+            "profile_id": P1, "credential_id": "cred_2step", "tab_id": "T1",
+            "mode": "username_only", "submit": true
+        })).await);
+        assert_eq!(step1["username_filled"], json!(true));
+        assert_eq!(step1["password_filled"], json!(false));
+        assert_eq!(step1["step"], json!("username_only"));
+        assert!(step1["next_step"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        // Step 2: password_only forwarded cleanly.
+        let step2 = result_json(&call_tool(&mut srv, "browser_fill_credential", json!({
+            "profile_id": P1, "credential_id": "cred_2step", "tab_id": "T1",
+            "mode": "password_only", "submit": true
+        })).await);
+        assert_eq!(step2["password_filled"], json!(true));
+        assert_eq!(step2["step"], json!("password_only"));
+
+        let bodies = seen_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["mode"], json!("username_only"));
+        assert_eq!(bodies[1]["mode"], json!("password_only"));
+        srv.shutdown().await;
     }
 }

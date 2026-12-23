@@ -9,7 +9,7 @@ use antidebrowser_core::local_api::{
     default_data_dir, read_runtime_descriptor, ProfileWithRuntime, RuntimeDescriptor,
 };
 use antidebrowser_core::models::{
-    CredentialFillResult, CredentialSummary, PacingConfig, PacingMode,
+    CredentialFillMode, CredentialFillResult, CredentialSummary, PacingConfig, PacingMode,
 };
 use antidebrowser_core::profile_id::generate_profile_id;
 use reqwest::Method;
@@ -446,6 +446,7 @@ impl LocalApiBridge {
         self.request_typed(Method::GET, &profile_path(id, "/credentials"), None, self.api_timeout).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fill_credential(
         &mut self,
         id: &str,
@@ -454,11 +455,15 @@ impl LocalApiBridge {
         username_selector: Option<&str>,
         password_selector: Option<&str>,
         submit: bool,
+        mode: Option<CredentialFillMode>,
     ) -> Result<CredentialFillResult, BridgeError> {
         let path = format!("/v1/profiles/{}/credentials/{}/fill", encode_path_segment(id.trim()), encode_path_segment(cred_id.trim()));
         let mut body = json!({ "submit": submit });
         for (k, val) in [("target_id", target_id), ("username_selector", username_selector), ("password_selector", password_selector)] {
             if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) { body[k] = Value::String(s.to_owned()); }
+        }
+        if let Some(m) = mode {
+            body["mode"] = Value::String(m.as_str().to_owned());
         }
         self.request_typed(Method::POST, &path, Some(body), self.api_timeout).await
     }
@@ -749,8 +754,8 @@ mod tests {
                 "credentials": [{ "id": "cred_1", "profile_id": "p_ru_canonical", "label": "Suno", "origin_pattern": "suno.com", "username": "user@example.com", "notes": "main", "created_at": 1, "updated_at": 2 }]
             })),
             "POST /v1/profiles/default/credentials/cred_1/fill" => {
-                assert_eq!((body["target_id"].as_str(), body["submit"].as_bool()), (Some("T_ACTIVE"), Some(true)));
-                FakeReply::Json(200, json!({ "filled": true, "username_filled": true, "password_filled": true, "submitted": true, "origin": "https://suno.com/login", "label": "Suno" }))
+                assert_eq!((body["target_id"].as_str(), body["submit"].as_bool(), body["mode"].as_str()), (Some("T_ACTIVE"), Some(true), Some("username_only")));
+                FakeReply::Json(200, json!({ "filled": true, "username_filled": true, "password_filled": false, "submitted": true, "origin": "https://suno.com/login", "label": "Suno", "step": "username_only", "next_step": "Wait for password field." }))
             }
             "GET /v1/profiles" => FakeReply::Json(200, json!({ "profiles": [], "default_agent_profile_id": "p_ru_canonical" })),
             _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
@@ -761,8 +766,8 @@ mod tests {
         assert_eq!(bridge.list_profiles(None, None, None).await.unwrap().default_agent_profile_id.as_deref(), Some("p_ru_canonical"));
         let creds = bridge.list_credentials("default").await.unwrap();
         assert_eq!((creds.profile_id.as_str(), creds.credentials[0].id.as_str()), ("p_ru_canonical", "cred_1"));
-        let filled = bridge.fill_credential("default", "cred_1", Some("T_ACTIVE"), None, None, true).await.unwrap();
-        assert!(filled.filled && filled.password_filled && filled.submitted && filled.origin == "https://suno.com/login");
+        let filled = bridge.fill_credential("default", "cred_1", Some("T_ACTIVE"), None, None, true, Some(CredentialFillMode::UsernameOnly)).await.unwrap();
+        assert!(filled.filled && filled.username_filled && !filled.password_filled && filled.submitted && filled.origin == "https://suno.com/login" && filled.step.as_deref() == Some("username_only"));
     }
 
     #[test]

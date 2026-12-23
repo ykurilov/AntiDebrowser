@@ -580,6 +580,39 @@ pub struct CredentialUpdateInput {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialFillMode {
+    #[default]
+    Auto,
+    UsernameOnly,
+    PasswordOnly,
+    Both,
+}
+
+impl CredentialFillMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::UsernameOnly => "username_only",
+            Self::PasswordOnly => "password_only",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "username_only" => Ok(Self::UsernameOnly),
+            "password_only" => Ok(Self::PasswordOnly),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "invalid credential fill mode '{other}'; expected auto, username_only, password_only, or both"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialFillResult {
     pub filled: bool,
@@ -588,6 +621,10 @@ pub struct CredentialFillResult {
     pub submitted: bool,
     pub origin: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 #[cfg(test)]
@@ -680,7 +717,7 @@ mod tests {
         assert!(!format!("{cred:?}").contains("super-secret-pw-999") && format!("{cred:?}").contains("[REDACTED]"));
         let sum_json = serde_json::to_string(&cred.to_summary()).unwrap();
         assert!(!sum_json.contains("super-secret-pw-999") && !sum_json.contains("\"password\""));
-        let fill_json = serde_json::to_string(&CredentialFillResult { filled: true, username_filled: true, password_filled: true, submitted: false, origin: "https://suno.com".into(), label: "Suno".into() }).unwrap();
+        let fill_json = serde_json::to_string(&CredentialFillResult { filled: true, username_filled: true, password_filled: true, submitted: false, origin: "https://suno.com".into(), label: "Suno".into(), step: None, next_step: None }).unwrap();
         assert!(fill_json.contains("\"username_filled\":true") && !fill_json.contains("\"password\""));
 
         assert!(PacingMode::Fast < PacingMode::Normal && PacingMode::Normal < PacingMode::Careful);

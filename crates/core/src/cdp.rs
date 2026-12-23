@@ -18,7 +18,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
-use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
+use crate::models::{CredentialFillMode, CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
 use crate::session_restore::{
     normalize_url_for_dedup, SavedSession, SavedWindow, MAX_ANCHOR_URLS,
     MAX_PROTOCOL_ERROR_ATTEMPTS, MAX_RESTORED_TABS, MAX_RESTORED_WINDOWS,
@@ -880,6 +880,7 @@ pub async fn get_browser_histogram_sum(debug_port: u16, histogram_name: &str) ->
 /// Safely fills a saved [`CredentialRecord`] over CDP with double origin verification
 /// (`Target.getTargets` + live `window.location.href`) before transmitting any password bytes,
 /// never calling `Runtime.enable`, and always detaching via `Target.detachFromTarget`.
+/// Supports single-step and two-step login forms via [`CredentialFillMode`].
 #[allow(clippy::too_many_arguments)]
 pub async fn fill_credential_via_cdp(
     debug_port: u16,
@@ -888,6 +889,7 @@ pub async fn fill_credential_via_cdp(
     username_selector: Option<&str>,
     password_selector: Option<&str>,
     submit: bool,
+    mode: CredentialFillMode,
     timeout: Duration,
 ) -> Result<CredentialFillResult, CdpError> {
     let deadline = Instant::now() + timeout;
@@ -900,10 +902,34 @@ pub async fn fill_credential_via_cdp(
 
     let attached = conn.call("Target.attachToTarget", json!({ "targetId": resolved_id, "flatten": true }), None, deadline).await?;
     let sid = req_str(&attached, "sessionId", "Target.attachToTarget")?;
-    let res = fill_credential_in_session(&mut conn, &sid, credential, username_selector, password_selector, submit, deadline).await;
+    let res = fill_credential_in_session(&mut conn, &sid, credential, username_selector, password_selector, submit, mode, deadline).await;
     let _ = conn.send_command("Target.detachFromTarget", json!({ "sessionId": sid }), None, Duration::from_secs(2)).await;
     res
 }
+
+const CREDENTIAL_PREFLIGHT_JS: &str = r#"(() => {
+  const href = String(window.location.href || '');
+  let hasVisiblePassword = false;
+  try {
+    const roots = [document], seen = new Set([document]);
+    const walk = (r) => { try { for (const e of r.querySelectorAll('*')) if (e.shadowRoot && !seen.has(e.shadowRoot)) { seen.add(e.shadowRoot); roots.push(e.shadowRoot); walk(e.shadowRoot); } } catch (_) {} };
+    walk(document);
+    const isVis = (el) => {
+      if (!el || el.disabled || el.readOnly || el.hidden) return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    for (const root of roots) {
+      for (const el of root.querySelectorAll('input[type="password"]')) {
+        if (isVis(el)) { hasVisiblePassword = true; break; }
+      }
+      if (hasVisiblePassword) break;
+    }
+  } catch (_) {}
+  return { href, hasVisiblePassword };
+})()"#;
 
 #[allow(clippy::too_many_arguments)]
 async fn fill_credential_in_session(
@@ -913,6 +939,7 @@ async fn fill_credential_in_session(
     username_selector: Option<&str>,
     password_selector: Option<&str>,
     submit: bool,
+    mode: CredentialFillMode,
     deadline: Instant,
 ) -> Result<CredentialFillResult, CdpError> {
     let frame_id = fetch_main_frame_id_with_retry(conn, sid, deadline).await?;
@@ -933,10 +960,17 @@ async fn fill_credential_in_session(
         .and_then(Value::as_i64)
         .ok_or_else(|| CdpError::InvalidResponse("Page.createIsolatedWorld missing executionContextId".into()))?;
 
+    let has_explicit_password_selector = password_selector.map(str::trim).is_some_and(|s| !s.is_empty());
+    let probe_expr = if mode == CredentialFillMode::Auto && !has_explicit_password_selector {
+        CREDENTIAL_PREFLIGHT_JS
+    } else {
+        "String(window.location.href || '')"
+    };
+
     let href_eval = conn
         .call(
             "Runtime.evaluate",
-            json!({ "expression": "String(window.location.href || '')", "contextId": context_id, "returnByValue": true }),
+            json!({ "expression": probe_expr, "contextId": context_id, "returnByValue": true }),
             Some(sid),
             deadline,
         )
@@ -944,13 +978,47 @@ async fn fill_credential_in_session(
     if let Some(exc) = href_eval.get("exceptionDetails") {
         return Err(CdpError::Protocol { method: "Runtime.evaluate".into(), message: exc.to_string() });
     }
-    let actual_url = href_eval.pointer("/result/value").and_then(Value::as_str).unwrap_or("").to_owned();
+    let preflight_val = href_eval.pointer("/result/value");
+    let (actual_url, has_visible_password) = if let Some(s) = preflight_val.and_then(Value::as_str) {
+        (s.to_owned(), true)
+    } else if let Some(obj) = preflight_val.and_then(Value::as_object) {
+        let href = obj.get("href").and_then(Value::as_str).unwrap_or("").to_owned();
+        let has_pw = obj.get("hasVisiblePassword").and_then(Value::as_bool).unwrap_or(false);
+        (href, has_pw)
+    } else {
+        (String::new(), false)
+    };
     if !origin_matches_pattern(&actual_url, &credential.origin_pattern) {
         return Err(CdpError::OriginMismatch { actual_url, origin_pattern: credential.origin_pattern.clone() });
     }
     let origin = url::Url::parse(&actual_url).ok().map(|u| u.origin().ascii_serialization()).filter(|s| !s.is_empty() && s != "null").unwrap_or(actual_url);
 
-    let expr = build_credential_fill_js(credential, username_selector, password_selector, submit)?;
+    let (effective_mode, auto_fallback_no_pw) = match mode {
+        CredentialFillMode::Auto if has_explicit_password_selector => (CredentialFillMode::Both, false),
+        CredentialFillMode::Auto if !has_visible_password => {
+            if credential.username.trim().is_empty() {
+                return Err(CdpError::Protocol {
+                    method: "Runtime.evaluate".into(),
+                    message: "password_not_found: no visible <input type=\"password\"> found on page and credential has no username".into(),
+                });
+            }
+            (CredentialFillMode::UsernameOnly, true)
+        }
+        CredentialFillMode::Auto => (CredentialFillMode::Auto, false),
+        CredentialFillMode::UsernameOnly => {
+            if credential.username.trim().is_empty() {
+                return Err(CdpError::Protocol {
+                    method: "Runtime.evaluate".into(),
+                    message: "login_field_not_found: credential has no username to fill".into(),
+                });
+            }
+            (CredentialFillMode::UsernameOnly, false)
+        }
+        CredentialFillMode::PasswordOnly => (CredentialFillMode::PasswordOnly, false),
+        CredentialFillMode::Both => (CredentialFillMode::Both, false),
+    };
+
+    let expr = build_credential_fill_js(credential, username_selector, password_selector, submit, effective_mode, auto_fallback_no_pw)?;
     let fill_eval = conn
         .call(
             "Runtime.evaluate",
@@ -991,7 +1059,42 @@ async fn fill_credential_in_session(
         }
         submitted = true;
     }
-    Ok(CredentialFillResult { filled, username_filled, password_filled, submitted, origin, label: credential.label.clone() })
+
+    let step = val
+        .get("step")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            if username_filled && password_filled {
+                Some("both".to_owned())
+            } else if password_filled {
+                Some("password_only".to_owned())
+            } else if username_filled {
+                Some("username_only".to_owned())
+            } else {
+                None
+            }
+        });
+    let next_step = if step.as_deref() == Some("username_only") {
+        Some(if submitted {
+            "Step 1 (username/email) submitted. Wait for the password field to appear, then call browser_fill_credential again to fill the password.".to_owned()
+        } else {
+            "Step 1 (username/email) filled without submitting. Submit step 1 (click Next/Continue or call with submit=true), wait for the password field to appear, then call browser_fill_credential again to fill the password.".to_owned()
+        })
+    } else {
+        None
+    };
+
+    Ok(CredentialFillResult {
+        filled,
+        username_filled,
+        password_filled,
+        submitted,
+        origin,
+        label: credential.label.clone(),
+        step,
+        next_step,
+    })
 }
 
 async fn fetch_main_frame_id_with_retry(
@@ -1046,16 +1149,34 @@ fn js_lit<T: Serialize + ?Sized>(v: &T) -> Result<String, CdpError> {
     Ok(serde_json::to_string(v)?.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029"))
 }
 
-fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel: Option<&str>, submit: bool) -> Result<String, CdpError> {
+fn build_credential_fill_js(
+    cred: &CredentialRecord,
+    u_sel: Option<&str>,
+    p_sel: Option<&str>,
+    submit: bool,
+    mode: CredentialFillMode,
+    auto_no_pw: bool,
+) -> Result<String, CdpError> {
     let origin_spec = parse_origin_pattern_spec(&cred.origin_pattern).map_err(|_| CdpError::OriginMismatch {
         actual_url: String::new(),
         origin_pattern: cred.origin_pattern.clone(),
     })?;
     let spec_js = js_lit(&origin_spec)?;
-    let (u, p) = (js_lit(&cred.username)?, js_lit(cred.password.expose())?);
-    let (us, ps) = (js_lit(&u_sel.map(str::trim).filter(|s| !s.is_empty()))?, js_lit(&p_sel.map(str::trim).filter(|s| !s.is_empty()))?);
+    let u = match mode {
+        CredentialFillMode::PasswordOnly => "null".to_owned(),
+        _ => js_lit(&cred.username)?,
+    };
+    let p = match mode {
+        CredentialFillMode::UsernameOnly => "null".to_owned(),
+        _ => js_lit(cred.password.expose())?,
+    };
+    let (us, ps) = (
+        js_lit(&u_sel.map(str::trim).filter(|s| !s.is_empty()))?,
+        js_lit(&p_sel.map(str::trim).filter(|s| !s.is_empty()))?,
+    );
+    let mode_js = js_lit(mode.as_str())?;
     Ok(format!(
-        r#"((originSpec, u, p, uSel, pSel, doSubmit) => {{
+        r#"((originSpec, u, p, uSel, pSel, doSubmit, mode, autoNoPw) => {{
   try {{
     const href = String(window.location.href || '');
     let parsedUrl;
@@ -1075,40 +1196,136 @@ fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel:
     const walk = (r) => {{ try {{ for (const e of r.querySelectorAll('*')) if (e.shadowRoot && !seen.has(e.shadowRoot)) {{ seen.add(e.shadowRoot); roots.push(e.shadowRoot); walk(e.shadowRoot); }} }} catch (_) {{}} }};
     walk(document);
     const isVis = (el) => {{
-      if (!el || el.disabled || (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden')) return false;
+      if (!el || el.disabled || el.hidden || (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden')) return false;
       const st = window.getComputedStyle(el);
       if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
       const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
     }};
+    const isEditable = (el) => Boolean(el && isVis(el) && !el.readOnly);
     const qDeep = (rs, sel) => rs.flatMap((r) => {{ try {{ return Array.from(r.querySelectorAll(sel)); }} catch (_) {{ return []; }} }});
     const pickSel = (rs, sel) => {{ const m = qDeep(rs, sel); return m.find(isVis) || m[0] || null; }};
     const formOf = (el) => el && (el.form || (typeof el.closest === 'function' ? el.closest('form') : null));
     const isPwInput = (el) => Boolean(el && el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password');
-    const rawPwEl = pSel ? pickSel(roots, pSel) : (qDeep(roots, 'input[type="password"]').find(isVis) || null);
-    if (pSel && !rawPwEl) return {{ status: 'password_not_found', error: 'password_not_found: password selector did not match any element' }};
-    if (rawPwEl && !isPwInput(rawPwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
-    const pwEl = rawPwEl;
-    const skip = new Set(['password','hidden','checkbox','radio','submit','button','file','reset','image']);
-    const isUser = (el) => el && el !== pwEl && isVis(el) && !skip.has(String(el.type || 'text').toLowerCase());
-    const sels = [
-      'input[autocomplete="username"], input[autocomplete="email"]', 'input[type="email"]',
-      'input[name*="email" i], input[name*="user" i], input[name*="login" i], input[id*="email" i], input[id*="user" i], input[id*="login" i]',
-      'input[type="text"], input:not([type])'
-    ];
-    const pickUser = (scope) => {{
-      for (const s of sels) {{
-        const cs = qDeep(scope, s).filter(isUser);
-        if (!cs.length) continue;
-        if (pwEl) {{
-          const bef = cs.filter((c) => {{ try {{ return Boolean(c.compareDocumentPosition(pwEl) & Node.DOCUMENT_POSITION_FOLLOWING); }} catch (_) {{ return false; }} }});
-          if (bef.length) return bef[bef.length - 1];
+
+    let pwEl = null;
+    if (mode !== 'username_only') {{
+      const rawPwEl = pSel ? pickSel(roots, pSel) : (qDeep(roots, 'input[type="password"]').find(isEditable) || null);
+      if (pSel && !rawPwEl) return {{ status: 'password_not_found', error: 'password_not_found: password selector did not match any element' }};
+      if (rawPwEl && !isPwInput(rawPwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
+      if ((mode === 'both' || mode === 'password_only') && !rawPwEl) {{
+        return {{ status: 'password_not_found', error: 'password_not_found: no visible <input type="password"> found on page' }};
+      }}
+      pwEl = rawPwEl;
+    }}
+
+    const submitKeywords = ['next', 'continue', 'sign in', 'log in', 'login', 'submit', 'далее', 'продолжить', 'войти'];
+    const normBtnText = (el) => String(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/^[^a-zа-яё0-9]+|[^a-zа-яё0-9]+$/gi, '');
+    const isOAuthOrNonSubmit = (txt) => /(?:^|[\s\-_/])(?:google|apple|github|facebook|microsoft|vk|yandex|telegram|sso|oauth|passkey|forgot|cancel|back|sign up|create account|отмен|назад|через|with|забыл)/i.test(txt);
+    const isActionBtn = (el) => {{
+      if (!el || el.disabled || !isVis(el)) return false;
+      const txt = normBtnText(el);
+      if (!txt || txt.length > 48 || isOAuthOrNonSubmit(txt)) return false;
+      return submitKeywords.some((kw) => txt === kw || txt.startsWith(kw + ' ') || txt.endsWith(' ' + kw));
+    }};
+    const findFormSubmitBtn = (form) => {{
+      if (!form) return null;
+      const explicit = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]')).find((b) => !b.disabled && isVis(b));
+      if (explicit) return explicit;
+      const labeled = Array.from(form.querySelectorAll('button:not([type]), button[type="button"], input[type="button"], [role="button"]')).find(isActionBtn);
+      if (labeled) return labeled;
+      return Array.from(form.querySelectorAll('button:not([type])')).find((b) => !b.disabled && isVis(b) && !isOAuthOrNonSubmit(normBtnText(b))) || null;
+    }};
+    const findSpaSubmitBtn = (anchor, allowWholeDoc) => {{
+      let cur = anchor && anchor.parentElement;
+      for (let depth = 0; depth < 6 && cur && cur !== document.body && cur !== document.documentElement; depth++, cur = cur.parentElement) {{
+        const btns = Array.from(cur.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')).filter(isActionBtn);
+        if (btns.length) {{
+          const after = anchor ? btns.filter((b) => {{ try {{ return Boolean(anchor.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); }} catch (_) {{ return false; }} }}) : [];
+          return after[0] || btns[0];
         }}
-        return cs[0];
+      }}
+      if (!allowWholeDoc) return null;
+      const allBtns = qDeep(roots, 'button, input[type="submit"], input[type="button"], [role="button"]').filter(isActionBtn);
+      if (!allBtns.length) return null;
+      const after = anchor ? allBtns.filter((b) => {{ try {{ return Boolean(anchor.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); }} catch (_) {{ return false; }} }}) : [];
+      return after[0] || allBtns[0];
+    }};
+
+    const skip = new Set(['password','hidden','checkbox','radio','submit','button','file','reset','image','search','range','color','date','time','datetime-local','month','week']);
+    const isUserCandidate = (el) => {{
+      if (!el || el === pwEl || el.tagName !== 'INPUT' || !isEditable(el)) return false;
+      return !skip.has(String(el.type || 'text').toLowerCase());
+    }};
+    const userHintRe = /(email|mail|login|user|account|phone|почт|логин|телефон)/i;
+    const hasUserHint = (el) => {{
+      const parts = [el.getAttribute('name'), el.getAttribute('id'), el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('autocomplete')].filter(Boolean).join(' ');
+      return userHintRe.test(parts);
+    }};
+    const isPrimaryUserInput = (el) => {{
+      if (!isUserCandidate(el)) return false;
+      const t = String(el.type || 'text').toLowerCase();
+      const ac = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+      return t === 'email' || ac.includes('username') || ac.includes('email');
+    }};
+    const isSecondaryUserInput = (el) => {{
+      if (!isUserCandidate(el)) return false;
+      const t = String(el.type || 'text').toLowerCase();
+      return (t === 'text' || t === 'tel' || t === 'email') && hasUserHint(el);
+    }};
+    const preferBeforePw = (cs) => {{
+      if (!cs.length) return null;
+      if (pwEl) {{
+        const bef = cs.filter((c) => {{ try {{ return Boolean(c.compareDocumentPosition(pwEl) & Node.DOCUMENT_POSITION_FOLLOWING); }} catch (_) {{ return false; }} }});
+        if (bef.length) return bef[bef.length - 1];
+      }}
+      return cs[0];
+    }};
+    const pickUserInScope = (scope, allowGeneric) => {{
+      const allInputs = qDeep(scope, 'input').filter(isUserCandidate);
+      const p1 = allInputs.filter(isPrimaryUserInput);
+      if (p1.length) return preferBeforePw(p1);
+      const p2 = allInputs.filter(isSecondaryUserInput);
+      if (p2.length) return preferBeforePw(p2);
+      if (allowGeneric) {{
+        const p3 = allInputs.filter((el) => {{ const t = String(el.type || 'text').toLowerCase(); return t === 'text' || t === 'tel'; }});
+        if (p3.length) return preferBeforePw(p3);
       }}
       return null;
     }};
-    const pwForm = formOf(pwEl);
-    const userEl = uSel ? pickSel(roots, uSel) : ((pwForm && pickUser([pwForm])) || pickUser(roots));
+    const pickStep1FormInput = () => {{
+      for (const form of qDeep(roots, 'form')) {{
+        if (!findFormSubmitBtn(form)) continue;
+        const texts = Array.from(form.querySelectorAll('input')).filter((el) => {{
+          if (!isUserCandidate(el)) return false;
+          const t = String(el.type || 'text').toLowerCase();
+          return t === 'text' || t === 'tel';
+        }});
+        if (texts.length === 1) return texts[0];
+      }}
+      return null;
+    }};
+
+    let userEl = null;
+    if (mode !== 'password_only') {{
+      if (uSel) {{
+        const picked = pickSel(roots, uSel);
+        userEl = (picked && picked !== pwEl) ? picked : null;
+      }} else if (pwEl) {{
+        const pwForm = formOf(pwEl);
+        userEl = (pwForm && pickUserInScope([pwForm], true)) || pickUserInScope(roots, true);
+      }} else {{
+        userEl = pickUserInScope(roots, false) || pickStep1FormInput();
+      }}
+    }}
+
+    if (mode === 'username_only' && !userEl) {{
+      if (autoNoPw) return {{ status: 'password_not_found', error: 'password_not_found: no visible <input type="password"> or login/email field found on page' }};
+      return {{ status: 'login_field_not_found', error: uSel ? 'login_field_not_found: username selector did not match any element' : 'login_field_not_found: no visible login/email field found on page' }};
+    }}
+    if (!pwEl && (!userEl || !u)) {{
+      return {{ status: 'password_not_found', error: 'password_not_found: no visible <input type="password"> or login/email field found on page' }};
+    }}
+
     const setVal = (el, val) => {{
       try {{ el.focus(); }} catch (_) {{}}
       const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -1118,22 +1335,28 @@ fn build_credential_fill_js(cred: &CredentialRecord, u_sel: Option<&str>, p_sel:
       el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
     }};
     let usernameFilled = false, passwordFilled = false, submitted = false, needsEnterKey = false;
-    if (userEl) {{ setVal(userEl, u); usernameFilled = true; }}
-    if (pwEl) {{
+    if (userEl && mode !== 'password_only' && u) {{ setVal(userEl, u); usernameFilled = true; }}
+    if (pwEl && mode !== 'username_only' && p !== null) {{
       if (!isPwInput(pwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
       pwEl.setAttribute('data-adb-secret-filled', '1');
       setVal(pwEl, p);
       passwordFilled = true;
     }}
     if (doSubmit && (usernameFilled || passwordFilled)) {{
+      const anchor = pwEl || userEl;
       const form = formOf(pwEl) || formOf(userEl);
-      const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).find((b) => !b.disabled && isVis(b)) || null : null;
+      const btn = (form && findFormSubmitBtn(form)) || findSpaSubmitBtn(anchor, !form) || null;
       if (btn) {{ btn.click(); submitted = true; }}
-      else {{ try {{ (pwEl || userEl)?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
+      else if (form && typeof form.requestSubmit === 'function') {{
+        try {{ form.requestSubmit(); submitted = true; }}
+        catch (_) {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
+      }}
+      else {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
     }}
-    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, actualOrigin: parsedUrl.origin }};
+    const step = (usernameFilled && passwordFilled) ? 'both' : (passwordFilled ? 'password_only' : (usernameFilled ? 'username_only' : null));
+    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, step, actualOrigin: parsedUrl.origin }};
   }} catch (e) {{ return {{ error: String(e && e.message ? e.message : e) }}; }}
-}})({spec_js}, {u}, {p}, {us}, {ps}, {submit})"#
+}})({spec_js}, {u}, {p}, {us}, {ps}, {submit}, {mode_js}, {auto_no_pw})"#
     ))
 }
 
@@ -1398,6 +1621,15 @@ mod tests {
     }
 
     async fn spawn_mock_cdp(target_url: &'static str, live_href: &'static str, fill_resp: Value) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        spawn_mock_cdp_with_pw(target_url, live_href, true, fill_resp).await
+    }
+
+    async fn spawn_mock_cdp_with_pw(
+        target_url: &'static str,
+        live_href: &'static str,
+        has_visible_password: bool,
+        fill_resp: Value,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         let (http, ws_l) = (TcpListener::bind(("127.0.0.1", 0)).await.unwrap(), TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
@@ -1425,7 +1657,14 @@ mod tests {
                             "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
                             "Runtime.evaluate" => {
                                 let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
-                                json!({ "result": { "value": if expr == "String(window.location.href || '')" { json!(live_href) } else { fill_resp.clone() } } })
+                                let val = if expr == "String(window.location.href || '')" {
+                                    json!(live_href)
+                                } else if expr == CREDENTIAL_PREFLIGHT_JS {
+                                    json!({ "href": live_href, "hasVisiblePassword": has_visible_password })
+                                } else {
+                                    fill_resp.clone()
+                                };
+                                json!({ "result": { "value": val } })
                             }
                             _ => json!({}),
                         };
@@ -1450,12 +1689,12 @@ mod tests {
             password: crate::models::RedactedString::new("ULTRA_SECRET_PW_9876"), notes: String::new(), created_at: 1, updated_at: 1,
         };
         let (p1, rx1) = spawn_mock_cdp("https://suno.com/login", "https://evil-suno.com/phish", json!({})).await;
-        assert!(matches!(fill_credential_via_cdp(p1, Some("page-1"), &cred, None, None, true, Duration::from_secs(5)).await, Err(CdpError::OriginMismatch { .. })));
+        assert!(matches!(fill_credential_via_cdp(p1, Some("page-1"), &cred, None, None, true, CredentialFillMode::Auto, Duration::from_secs(5)).await, Err(CdpError::OriginMismatch { .. })));
         let sent1 = rx1.await.unwrap();
         assert!(sent1.iter().all(|m| !m.contains("ULTRA_SECRET_PW_9876")) && sent1.iter().any(|m| m.contains("\"Target.detachFromTarget\"")));
 
         let (p2, rx2) = spawn_mock_cdp("https://app.suno.com/login", "https://app.suno.com/login", json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": true })).await;
-        let res = fill_credential_via_cdp(p2, None, &cred, None, None, true, Duration::from_secs(5)).await.unwrap();
+        let res = fill_credential_via_cdp(p2, None, &cred, None, None, true, CredentialFillMode::Auto, Duration::from_secs(5)).await.unwrap();
         assert!(res.filled && res.username_filled && res.password_filled && res.submitted && res.origin == "https://app.suno.com" && res.label == "Suno");
         assert!(!serde_json::to_string(&res).unwrap().contains("ULTRA_SECRET_PW_9876"));
         let sent2 = rx2.await.unwrap();
@@ -1469,7 +1708,7 @@ mod tests {
             origin_pattern: "https://*.suno.com:8443".into(), username: "artist@example.com".into(),
             password: crate::models::RedactedString::new("SECRET_PW"), notes: String::new(), created_at: 1, updated_at: 1,
         };
-        let js = build_credential_fill_js(&cred, None, Some("#pw"), false).unwrap();
+        let js = build_credential_fill_js(&cred, None, Some("#pw"), false, CredentialFillMode::Both, false).unwrap();
         assert!(js.contains("origin_mismatch"), "JS must include atomic origin check");
         assert!(js.contains("data-adb-secret-filled"), "JS must mark filled password field");
         assert!(js.contains("password_not_found"), "JS must reject non-password elements");
@@ -1482,7 +1721,7 @@ mod tests {
             "https://suno.com/login",
             json!({ "status": "origin_mismatch", "actualUrl": "https://evil.example/sso" }),
         ).await;
-        match fill_credential_via_cdp(p_redir, Some("page-1"), &cred2, None, None, false, Duration::from_secs(5)).await {
+        match fill_credential_via_cdp(p_redir, Some("page-1"), &cred2, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await {
             Err(CdpError::OriginMismatch { actual_url, origin_pattern }) => {
                 assert_eq!(actual_url, "https://evil.example/sso");
                 assert_eq!(origin_pattern, "suno.com");
@@ -1495,7 +1734,7 @@ mod tests {
             "https://suno.com/login",
             json!({ "status": "password_not_found", "error": "password_not_found: target element is not an <input type=\"password\">" }),
         ).await;
-        match fill_credential_via_cdp(p_nonpw, Some("page-1"), &cred2, None, Some("#text-input"), false, Duration::from_secs(5)).await {
+        match fill_credential_via_cdp(p_nonpw, Some("page-1"), &cred2, None, Some("#text-input"), false, CredentialFillMode::Auto, Duration::from_secs(5)).await {
             Err(CdpError::Protocol { message, .. }) => assert!(message.contains("password_not_found")),
             other => panic!("expected Protocol(password_not_found), got {other:?}"),
         }
@@ -1508,7 +1747,7 @@ mod tests {
             origin_pattern: "http://[::1]:8080".into(), username: "admin".into(),
             password: crate::models::RedactedString::new("IPV6_SECRET_PW"), notes: String::new(), created_at: 1, updated_at: 1,
         };
-        let js = build_credential_fill_js(&cred, None, None, false).unwrap();
+        let js = build_credential_fill_js(&cred, None, None, false, CredentialFillMode::Auto, false).unwrap();
         assert!(js.contains("\"host\":\"::1\""), "originSpec.host must be bracket-stripped IPv6: {js}");
         assert!(js.contains("replace(/^\\[|\\]$/g"), "JS must strip brackets from parsedUrl.hostname");
 
@@ -1517,7 +1756,7 @@ mod tests {
             "http://[::1]:8080/login",
             json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "http://[::1]:8080" }),
         ).await;
-        let res = fill_credential_via_cdp(port, Some("page-1"), &cred, None, None, false, Duration::from_secs(5)).await.unwrap();
+        let res = fill_credential_via_cdp(port, Some("page-1"), &cred, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await.unwrap();
         assert!(res.filled && res.password_filled);
         let sent = rx.await.unwrap();
         assert!(sent.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"") && m.contains("\"antidebrowser_cred_fill\"") && m.contains("\"grantUniveralAccess\":false")));
@@ -1529,6 +1768,130 @@ mod tests {
         for ev in eval_msgs {
             assert!(ev.pointer("/params/contextId").and_then(Value::as_i64).is_some(), "Runtime.evaluate must pass isolated contextId: {ev}");
         }
+    }
+
+    #[tokio::test]
+    async fn two_step_login_modes_security_and_step_hints() {
+        let cred = CredentialRecord {
+            id: "c_twostep00001".into(),
+            profile_id: "p_0123456789ab".into(),
+            label: "TwoStepApp".into(),
+            origin_pattern: "accounts.example.com".into(),
+            username: "alice@example.com".into(),
+            password: crate::models::RedactedString::new("SUPER_SECRET_TWO_STEP_PW_777"),
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // 1. mode="auto" step 1 (no visible <input type="password">):
+        //    password MUST NOT appear anywhere in WebSocket traffic or JS; returns step="username_only" + next_step.
+        let (p_step1, rx_step1) = spawn_mock_cdp_with_pw(
+            "https://accounts.example.com/signin",
+            "https://accounts.example.com/signin",
+            false,
+            json!({
+                "usernameFilled": true, "passwordFilled": false, "submitted": true,
+                "needsEnterKey": false, "step": "username_only", "actualOrigin": "https://accounts.example.com"
+            }),
+        ).await;
+        let r1 = fill_credential_via_cdp(
+            p_step1, Some("page-1"), &cred, None, None, true, CredentialFillMode::Auto, Duration::from_secs(5),
+        ).await.unwrap();
+        assert!(r1.filled && r1.username_filled && !r1.password_filled && r1.submitted);
+        assert_eq!(r1.step.as_deref(), Some("username_only"));
+        assert!(r1.next_step.as_deref().is_some_and(|s| s.contains("browser_fill_credential")));
+        let sent1 = rx_step1.await.unwrap();
+        assert!(sent1.iter().all(|m| !m.contains("SUPER_SECRET_TWO_STEP_PW_777")), "password must NEVER be transmitted on step 1 in auto mode");
+        let step1_exprs: Vec<String> = sent1.iter()
+            .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+            .filter_map(|v| v.pointer("/params/expression").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(
+            step1_exprs.iter().any(|e| e.contains("\"username_only\"") && e.contains("origin_mismatch")),
+            "step 1 JS must run username_only with atomic origin check"
+        );
+
+        // 2. mode="auto" step 2 & mode="password_only" (only <input type="password"> visible, no username field):
+        for mode in [CredentialFillMode::Auto, CredentialFillMode::PasswordOnly] {
+            let (p_s2, rx_s2) = spawn_mock_cdp_with_pw(
+                "https://accounts.example.com/signin/password",
+                "https://accounts.example.com/signin/password",
+                true,
+                json!({
+                    "usernameFilled": false, "passwordFilled": true, "submitted": true,
+                    "needsEnterKey": false, "step": "password_only", "actualOrigin": "https://accounts.example.com"
+                }),
+            ).await;
+            let r2 = fill_credential_via_cdp(
+                p_s2, Some("page-1"), &cred, None, None, true, mode, Duration::from_secs(5),
+            ).await.unwrap();
+            assert!(r2.filled && !r2.username_filled && r2.password_filled && r2.submitted);
+            assert_eq!(r2.step.as_deref(), Some("password_only"));
+            assert!(r2.next_step.is_none());
+            let sent2 = rx_s2.await.unwrap();
+            if mode == CredentialFillMode::PasswordOnly {
+                assert!(sent2.iter().all(|m| !m.contains("alice@example.com")), "password_only should not send username into JS");
+            }
+        }
+
+        // 3. mode="username_only" even when a visible <input type="password"> exists on the page:
+        //    password MUST NOT be sent over CDP WebSocket.
+        let (p_uonly, rx_uonly) = spawn_mock_cdp_with_pw(
+            "https://accounts.example.com/login",
+            "https://accounts.example.com/login",
+            true,
+            json!({
+                "usernameFilled": true, "passwordFilled": false, "submitted": true,
+                "needsEnterKey": false, "step": "username_only", "actualOrigin": "https://accounts.example.com"
+            }),
+        ).await;
+        let r_u = fill_credential_via_cdp(
+            p_uonly, Some("page-1"), &cred, None, None, true, CredentialFillMode::UsernameOnly, Duration::from_secs(5),
+        ).await.unwrap();
+        assert!(r_u.filled && r_u.username_filled && !r_u.password_filled);
+        assert_eq!(r_u.step.as_deref(), Some("username_only"));
+        let sent_u = rx_uonly.await.unwrap();
+        assert!(sent_u.iter().all(|m| !m.contains("SUPER_SECRET_TWO_STEP_PW_777")), "username_only must NEVER transmit password bytes");
+
+        // 4. mode="auto" with explicit password_selector pointing to non-password input -> strict password_not_found (no username_only fallback).
+        let (p_strict_sel, rx_strict_sel) = spawn_mock_cdp_with_pw(
+            "https://accounts.example.com/login",
+            "https://accounts.example.com/login",
+            false,
+            json!({ "status": "password_not_found", "error": "password_not_found: target element is not an <input type=\"password\">" }),
+        ).await;
+        let err_sel = fill_credential_via_cdp(
+            p_strict_sel, Some("page-1"), &cred, None, Some("#text-input"), false, CredentialFillMode::Auto, Duration::from_secs(5),
+        ).await;
+        assert!(matches!(err_sel, Err(CdpError::Protocol { ref message, .. }) if message.contains("password_not_found")), "got {err_sel:?}");
+        let sent_strict = rx_strict_sel.await.unwrap();
+        let strict_exprs: Vec<String> = sent_strict.iter()
+            .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+            .filter_map(|v| v.pointer("/params/expression").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(
+            strict_exprs.iter().any(|e| e.contains("\"both\"")),
+            "auto with explicit password_selector must execute in strict 'both' mode"
+        );
+
+        // 5. mode="both" without <input type="password"> -> strict password_not_found.
+        let (p_both_missing, _rx_both) = spawn_mock_cdp_with_pw(
+            "https://accounts.example.com/signin",
+            "https://accounts.example.com/signin",
+            false,
+            json!({ "status": "password_not_found", "error": "password_not_found: no visible <input type=\"password\"> found on page" }),
+        ).await;
+        let err_both = fill_credential_via_cdp(
+            p_both_missing, Some("page-1"), &cred, None, None, false, CredentialFillMode::Both, Duration::from_secs(5),
+        ).await;
+        assert!(matches!(err_both, Err(CdpError::Protocol { ref message, .. }) if message.contains("password_not_found")), "got {err_both:?}");
+
+        // 6. Generated JS invariants across modes.
+        let js_u = build_credential_fill_js(&cred, None, None, true, CredentialFillMode::UsernameOnly, true).unwrap();
+        assert!(!js_u.contains("SUPER_SECRET_TWO_STEP_PW_777"), "username_only JS must not embed password");
+        assert!(js_u.find("origin_mismatch").unwrap() < js_u.find("setVal").unwrap());
+        assert!(js_u.contains("почт") && js_u.contains("продолжить") && js_u.contains("requestSubmit"));
     }
 
     #[tokio::test]
@@ -1572,6 +1935,8 @@ mod tests {
                                     let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
                                     let val = if expr == "String(window.location.href || '')" {
                                         json!("https://suno.com/login")
+                                    } else if expr == CREDENTIAL_PREFLIGHT_JS {
+                                        json!({ "href": "https://suno.com/login", "hasVisiblePassword": true })
                                     } else {
                                         json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "https://suno.com" })
                                     };
@@ -1597,7 +1962,7 @@ mod tests {
 
         // Transient failure (1st fails, 2nd succeeds): must succeed with real-frame-1 (never target-99)
         let (p_ok, rx_ok) = spawn_frame_tree_cdp(1).await;
-        let res_ok = fill_credential_via_cdp(p_ok, Some("target-99"), &cred, None, None, false, Duration::from_secs(5)).await.unwrap();
+        let res_ok = fill_credential_via_cdp(p_ok, Some("target-99"), &cred, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await.unwrap();
         assert!(res_ok.filled && res_ok.password_filled);
         let sent_ok = rx_ok.await.unwrap();
         assert!(sent_ok.iter().any(|m| m.contains("\"Page.createIsolatedWorld\"") && m.contains("\"real-frame-1\"")));
@@ -1605,7 +1970,7 @@ mod tests {
 
         // Persistent failure (both attempts fail): must return Protocol error, never createIsolatedWorld or evaluate, and still detach
         let (p_err, rx_err) = spawn_frame_tree_cdp(5).await;
-        let err = fill_credential_via_cdp(p_err, Some("target-99"), &cred, None, None, false, Duration::from_secs(5)).await;
+        let err = fill_credential_via_cdp(p_err, Some("target-99"), &cred, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await;
         assert!(
             matches!(err, Err(CdpError::Protocol { ref method, .. }) if method == "Page.getFrameTree"),
             "expected Page.getFrameTree Protocol error, got {err:?}"
