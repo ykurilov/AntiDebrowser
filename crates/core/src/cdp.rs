@@ -3,7 +3,7 @@
 //! over the browser-level WebSocket, and captures fingerprints in an isolated background tab
 //! fulfilled locally via `Fetch.fulfillRequest` (0 bytes of external traffic).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
 use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
 use crate::session_restore::{
-    normalize_url_for_dedup, SavedSession, SavedWindow, MAX_PROTOCOL_ERROR_ATTEMPTS,
-    MAX_RESTORED_TABS, MAX_RESTORED_WINDOWS,
+    normalize_url_for_dedup, SavedSession, SavedWindow, MAX_ANCHOR_URLS,
+    MAX_PROTOCOL_ERROR_ATTEMPTS, MAX_RESTORED_TABS, MAX_RESTORED_WINDOWS,
 };
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
@@ -136,8 +136,10 @@ pub struct SessionRestoreOutcome {
     pub pending: SavedSession,
 }
 
-const MANUAL_RESTORE_STABILIZE_MAX: Duration = Duration::from_millis(1500);
+const MANUAL_RESTORE_STABILIZE_MAX: Duration = Duration::from_millis(3000);
 const MANUAL_RESTORE_STABILIZE_POLL: Duration = Duration::from_millis(150);
+const RESTORE_YIELD_BATCH_SIZE: usize = 25;
+const MASS_PROTOCOL_ERROR_THRESHOLD: usize = 2;
 
 /// Strips path, query string, fragment, and credentials from a URL so logs only expose `scheme://host`.
 pub(crate) fn redact_url_for_log(raw: &str) -> String {
@@ -221,6 +223,8 @@ async fn wait_for_manual_targets_stabilized(
 ) -> Option<Result<Vec<(String, String)>, CdpError>> {
     let stabilize_deadline = Instant::now() + stabilize_max;
     let mut last_non_blank: Option<Vec<String>> = None;
+    let mut last_non_blank_count: usize = 0;
+    let mut stable_non_growing_polls: u32 = 0;
 
     loop {
         let targets = match cdp_call_cancellable(conn, "Target.getTargets", json!({}), deadline, cancel).await {
@@ -229,7 +233,6 @@ async fn wait_for_manual_targets_stabilized(
             None => return None,
         };
         let pages = list_non_devtools_pages(&targets);
-        let has_blank = pages.iter().any(|(_, url)| is_blank_placeholder_url(url));
         let mut non_blank: Vec<String> = pages
             .iter()
             .filter(|(_, url)| !is_blank_placeholder_url(url))
@@ -237,13 +240,27 @@ async fn wait_for_manual_targets_stabilized(
             .collect();
         non_blank.sort();
 
-        if (!non_blank.is_empty() && !has_blank && last_non_blank.as_ref() == Some(&non_blank))
+        if non_blank.is_empty() {
+            stable_non_growing_polls = 0;
+            last_non_blank_count = 0;
+            last_non_blank = None;
+        } else if last_non_blank_count > 0
+            && non_blank.len() <= last_non_blank_count
+            && last_non_blank.as_ref() == Some(&non_blank)
+        {
+            stable_non_growing_polls = stable_non_growing_polls.saturating_add(1);
+        } else {
+            stable_non_growing_polls = 0;
+            last_non_blank_count = non_blank.len();
+            last_non_blank = Some(non_blank);
+        }
+
+        if stable_non_growing_polls >= 2
             || Instant::now() >= stabilize_deadline
             || Instant::now() >= deadline
         {
             return Some(Ok(pages));
         }
-        last_non_blank = Some(non_blank);
 
         let wait_until = stabilize_deadline.min(deadline);
         let sleep_dur = wait_until
@@ -347,18 +364,24 @@ async fn restore_session_via_cdp_inner(
     let mut created_tabs = 0usize;
     let mut aborted = false;
     let mut batch_limit_reached = false;
+    let mut consecutive_protocol_errors = 0usize;
+    let mut mass_protocol_error = false;
     let mut pending_windows: Vec<SavedWindow> = Vec::new();
     let mut next_failed_attempts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut protocol_failed_this_run: HashSet<String> = HashSet::new();
+    let mut window_anchors: Vec<Vec<String>> = Vec::with_capacity(saved_session.windows.len());
 
-    for (window_index, window) in saved_session.windows.iter().enumerate() {
+    'outer: for (window_index, window) in saved_session.windows.iter().enumerate() {
         let mut window_opened = false;
+        let mut opened_anchors: Vec<String> = Vec::new();
         let mut remaining_in_window: Vec<String> = Vec::new();
         for (tab_index, url) in window.tabs.iter().enumerate() {
             let norm = normalize_url_for_dedup(url);
             if let Some(count) = existing_counts.get_mut(&norm) {
                 if *count > 0 {
                     *count -= 1;
+                    if opened_anchors.len() < MAX_ANCHOR_URLS {
+                        opened_anchors.push(url.clone());
+                    }
                     continue;
                 }
             }
@@ -369,7 +392,7 @@ async fn restore_session_via_cdp_inner(
                     window_index,
                     tab_index,
                     origin = %redact_url_for_log(url),
-                    "aborting session restore due to cancellation; preserving remaining tabs"
+                    "aborting session restore due to cancellation; preserving full snapshot for multiplicity dedup"
                 );
                 aborted = true;
             }
@@ -415,7 +438,7 @@ async fn restore_session_via_cdp_inner(
                         window_index,
                         tab_index,
                         origin = %redact_url_for_log(url),
-                        "aborting session restore due to cancellation; preserving remaining tabs"
+                        "aborting session restore due to cancellation; preserving full snapshot for multiplicity dedup"
                     );
                     aborted = true;
                     remaining_in_window.push(url.clone());
@@ -435,6 +458,13 @@ async fn restore_session_via_cdp_inner(
                     window_opened = true;
                     created_any = true;
                     created_tabs += 1;
+                    consecutive_protocol_errors = 0;
+                    if opened_anchors.len() < MAX_ANCHOR_URLS {
+                        opened_anchors.push(url.clone());
+                    }
+                    if created_tabs % RESTORE_YIELD_BATCH_SIZE == 0 {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 Some(Err(err @ (CdpError::WebSocket(_) | CdpError::Timeout(_)))) => {
                     tracing::warn!(
@@ -443,7 +473,7 @@ async fn restore_session_via_cdp_inner(
                         tab_index,
                         origin = %redact_url_for_log(url),
                         error = %err,
-                        "aborting session restore due to CDP transport/timeout error; preserving remaining tabs"
+                        "aborting session restore due to CDP transport/timeout error; preserving full snapshot for multiplicity dedup"
                     );
                     aborted = true;
                     remaining_in_window.push(url.clone());
@@ -457,6 +487,19 @@ async fn restore_session_via_cdp_inner(
                     }
                 }
                 Some(Err(err)) => {
+                    consecutive_protocol_errors += 1;
+                    if !created_any && consecutive_protocol_errors >= MASS_PROTOCOL_ERROR_THRESHOLD {
+                        tracing::warn!(
+                            debug_port,
+                            window_index,
+                            tab_index,
+                            consecutive_protocol_errors,
+                            error = %err,
+                            "detected global transient CDP protocol failure (0 created tabs); preserving all tabs without incrementing failed_attempts"
+                        );
+                        mass_protocol_error = true;
+                        break 'outer;
+                    }
                     let prev = saved_session.failed_attempts.get(&norm).copied().unwrap_or(0);
                     let next_attempt = prev.saturating_add(1);
                     if next_attempt < MAX_PROTOCOL_ERROR_ATTEMPTS {
@@ -471,8 +514,7 @@ async fn restore_session_via_cdp_inner(
                             "failed to restore saved tab via CDP; preserving in pending restore for retry"
                         );
                         remaining_in_window.push(url.clone());
-                        next_failed_attempts.insert(norm.clone(), next_attempt);
-                        protocol_failed_this_run.insert(norm);
+                        next_failed_attempts.insert(norm, next_attempt);
                     } else {
                         tracing::warn!(
                             debug_port,
@@ -488,22 +530,56 @@ async fn restore_session_via_cdp_inner(
                 }
             }
         }
+        let anchor_urls = if !opened_anchors.is_empty() {
+            opened_anchors
+        } else {
+            window.anchor_urls.clone()
+        };
+        window_anchors.push(anchor_urls.clone());
         if !remaining_in_window.is_empty() {
             pending_windows.push(SavedWindow {
                 tabs: remaining_in_window,
-                merge_into_last_window: window_opened || window.merge_into_last_window,
+                anchor_urls,
             });
         }
     }
 
-    let _ = protocol_failed_this_run;
+    if mass_protocol_error {
+        let mut preserved = saved_session.clone();
+        preserved.is_unopened_remainder = false;
+        return Ok(SessionRestoreOutcome { pending: preserved });
+    }
+
+    if aborted {
+        let aborted_windows: Vec<SavedWindow> = saved_session
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.tabs.is_empty())
+            .map(|(idx, w)| SavedWindow {
+                tabs: w.tabs.clone(),
+                anchor_urls: window_anchors
+                    .get(idx)
+                    .cloned()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| w.anchor_urls.clone()),
+            })
+            .collect();
+        let pending = SavedSession {
+            windows: aborted_windows,
+            failed_attempts: saved_session.failed_attempts.clone(),
+            is_unopened_remainder: false,
+        };
+        return Ok(SessionRestoreOutcome { pending });
+    }
+
     let pending_has_tabs = !pending_windows.is_empty();
     let pending = SavedSession {
         windows: pending_windows,
         failed_attempts: next_failed_attempts,
         is_unopened_remainder: pending_has_tabs,
     };
-    if aborted || is_manual {
+    if is_manual {
         return Ok(SessionRestoreOutcome { pending });
     }
 
@@ -1747,7 +1823,7 @@ mod tests {
         assert_eq!(created2, vec!["https://example.com/", "https://other.example/page?q=1"]);
         assert!(!calls2.iter().any(|c| c["method"] == "Target.closeTarget"));
 
-        // (c) CDP disconnect midway returns exact un-restored remainder in `pending` (with merge_into_last_window on broken window)
+        // (c) CDP disconnect midway returns multiplicity-deduped snapshot with anchor_urls on broken window
         let saved_multi = SavedSession::from_windows(vec![
             SavedWindow::new(vec![
                 "https://w1-a.example/".into(),
@@ -1765,17 +1841,21 @@ mod tests {
             SavedSession {
                 windows: vec![
                     SavedWindow {
-                        tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
-                        merge_into_last_window: true,
+                        tabs: vec![
+                            "https://w1-a.example/".into(),
+                            "https://w1-b.example/".into(),
+                            "https://w1-c.example/".into(),
+                        ],
+                        anchor_urls: vec!["https://w1-a.example/".into()],
                     },
                     SavedWindow::new(vec!["https://w2-a.example/".into()]),
                 ],
                 failed_attempts: BTreeMap::new(),
-                is_unopened_remainder: true,
+                is_unopened_remainder: false,
             }
         );
 
-        // (d) CDP timeout midway returns exact un-restored remainder in `pending`
+        // (d) CDP timeout midway returns multiplicity-deduped snapshot with anchor_urls on broken window
         let (p4, _rx4) = spawn_custom_cdp(json!([]), None, Some(2)).await;
         let out4 = ensure_background_window_via_cdp(p4, &saved_multi, Duration::from_millis(350), CancellationToken::new())
             .await
@@ -1785,13 +1865,17 @@ mod tests {
             SavedSession {
                 windows: vec![
                     SavedWindow {
-                        tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
-                        merge_into_last_window: true,
+                        tabs: vec![
+                            "https://w1-a.example/".into(),
+                            "https://w1-b.example/".into(),
+                            "https://w1-c.example/".into(),
+                        ],
+                        anchor_urls: vec!["https://w1-a.example/".into()],
                     },
                     SavedWindow::new(vec!["https://w2-a.example/".into()]),
                 ],
                 failed_attempts: BTreeMap::new(),
-                is_unopened_remainder: true,
+                is_unopened_remainder: false,
             }
         );
     }
@@ -1943,8 +2027,10 @@ mod tests {
         assert!(calls_rechk.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-close"));
         assert!(!calls_rechk.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-stay"));
 
-        // 4. Batch limit (50 tabs) stops creating after 50 and puts the remaining tabs in pending without losing them
-        let big_tabs: Vec<String> = (0..55).map(|i| format!("https://tab{i}.example/")).collect();
+        // 4. Batch limit (200 tabs) stops creating after MAX_RESTORED_TABS and puts remaining tabs in pending with anchor_urls
+        let big_tabs: Vec<String> = (0..(MAX_RESTORED_TABS + 5))
+            .map(|i| format!("https://tab{i}.example/"))
+            .collect();
         let big_session = SavedSession::from_windows(vec![SavedWindow::new(big_tabs)]);
         let (p_big, rx_big) = spawn_seq_cdp(vec![json!([])], Duration::ZERO).await;
         let out_big = ensure_background_window_via_cdp(p_big, &big_session, Duration::from_secs(10), CancellationToken::new())
@@ -1955,7 +2041,10 @@ mod tests {
         assert_eq!(created_big_count, MAX_RESTORED_TABS);
         assert_eq!(out_big.pending.tab_count(), 5);
         assert!(out_big.pending.is_unopened_remainder);
-        assert!(out_big.pending.windows[0].merge_into_last_window);
+        assert_eq!(
+            out_big.pending.windows[0].anchor_urls,
+            vec!["https://tab0.example/".to_owned(), "https://tab1.example/".to_owned()]
+        );
         assert!(out_big.pending.failed_attempts.is_empty());
 
         // 5. CancellationToken immediately aborts restore and preserves remaining tabs in pending
@@ -1978,5 +2067,190 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(500), "cancellation must abort promptly");
         assert_eq!(out_can.pending.tab_count(), 3);
         assert!(out_can.pending.failed_attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit7_mass_protocol_error_stabilize_3s_anchor_and_abort_dedup() {
+        use crate::session_restore::{merge_saved_sessions, SavedWindow};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert_eq!(MANUAL_RESTORE_STABILIZE_MAX, Duration::from_millis(3000));
+
+        async fn spawn_mock_cdp(
+            target_snapshots: Vec<Value>,
+            fail_all_creates: bool,
+            disconnect_on_create: Option<usize>,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+            let (http, ws_l) = (
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            );
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut calls = Vec::new();
+                let mut get_idx = 0usize;
+                let mut creates = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            calls.push(req.clone());
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => {
+                                    let snap = target_snapshots
+                                        .get(get_idx)
+                                        .or_else(|| target_snapshots.last())
+                                        .cloned()
+                                        .unwrap_or_else(|| json!([]));
+                                    get_idx += 1;
+                                    json!({ "id": id, "result": { "targetInfos": snap } })
+                                }
+                                "Target.createTarget" => {
+                                    creates += 1;
+                                    if disconnect_on_create == Some(creates) {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    if fail_all_creates {
+                                        json!({ "id": id, "error": { "code": -32000, "message": "transient browser error" } })
+                                    } else {
+                                        json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                    }
+                                }
+                                _ => json!({ "id": id, "result": { "success": true } }),
+                            };
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(calls);
+            });
+            (http_port, rx)
+        }
+
+        // 1. Mass protocol error (0 successes, >= 2 consecutive errors) must NOT increment failed_attempts or drop tabs
+        let mut mass_session = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://m1.example/".into(),
+            "https://m2.example/".into(),
+            "https://m3.example/".into(),
+        ])]);
+        mass_session.failed_attempts.insert("https://m1.example/".into(), 2);
+        let (p_mass, _rx_mass) = spawn_mock_cdp(vec![json!([])], true, None).await;
+        let out_mass = ensure_background_window_via_cdp(p_mass, &mass_session, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out_mass.pending.tab_count(), 3, "mass protocol error must never drop tabs");
+        assert_eq!(
+            out_mass.pending.failed_attempts.get("https://m1.example/"),
+            Some(&2),
+            "mass protocol error must not increment failed_attempts"
+        );
+        assert_eq!(out_mass.pending.failed_attempts.get("https://m2.example/"), None);
+
+        // 2. Manual stabilization waits while non-blank pages grow, then exits early after 2 consecutive non-growing polls even with about:blank present
+        let (p_stab, rx_stab) = spawn_mock_cdp(
+            vec![
+                json!([{ "targetId": "b0", "type": "page", "url": "about:blank" }]),
+                json!([
+                    { "targetId": "b0", "type": "page", "url": "about:blank" },
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" }
+                ]),
+                json!([
+                    { "targetId": "b0", "type": "page", "url": "about:blank" },
+                    { "targetId": "r1", "type": "page", "url": "https://r1.example/" },
+                    { "targetId": "r2", "type": "page", "url": "https://r2.example/" }
+                ]),
+            ],
+            false,
+            None,
+        )
+        .await;
+        let t0 = Instant::now();
+        let out_stab = restore_pending_tabs_in_existing_window(
+            p_stab,
+            &SavedSession::from_windows(vec![SavedWindow::new(vec![
+                "https://r2.example/".into(),
+                "https://pending-only.example/".into(),
+            ])]),
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(out_stab.pending.is_empty());
+        assert!(
+            t0.elapsed() < Duration::from_millis(2000),
+            "manual stabilization must exit early once non-blank count stops growing for 2 polls, took {:?}",
+            t0.elapsed()
+        );
+        let calls_stab = rx_stab.await.unwrap();
+        let created_urls: Vec<&str> = calls_stab
+            .iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .filter_map(|c| c.pointer("/params/url").and_then(Value::as_str))
+            .collect();
+        assert_eq!(created_urls, vec!["https://pending-only.example/"]);
+
+        // 3. Disconnect midway returns multiplicity-deduped pending (is_unopened_remainder=false) with anchor_urls so neither crash-before-SNSS nor partial-SNSS duplicates or loses tabs
+        let multi = SavedSession::from_windows(vec![
+            SavedWindow::new(vec![
+                "https://w1-a.example/".into(),
+                "https://w1-b.example/".into(),
+                "https://w1-c.example/".into(),
+            ]),
+            SavedWindow::new(vec!["https://w2-a.example/".into()]),
+        ]);
+        let (p_disc, _rx_disc) = spawn_mock_cdp(vec![json!([])], false, Some(2)).await;
+        let out_disc = ensure_background_window_via_cdp(p_disc, &multi, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!out_disc.pending.is_unopened_remainder, "abort pending must deduplicate by multiplicity");
+        assert_eq!(out_disc.pending.windows[0].anchor_urls, vec!["https://w1-a.example/"]);
+
+        // Case A: Crash before SNSS overwritten (SNSS still has full original session) -> zero duplicates!
+        let merged_unoverwritten = merge_saved_sessions(multi.clone(), out_disc.pending.clone());
+        assert_eq!(merged_unoverwritten.windows, multi.windows);
+
+        // Case B: SNSS has partial [w1-a] + user opened new window [w3] -> w1-b, w1-c attach to w1 via anchor_urls!
+        let snss_partial = SavedSession::from_windows(vec![
+            SavedWindow::new(vec!["https://w1-a.example/".into()]),
+            SavedWindow::new(vec!["https://w3-user.example/".into()]),
+        ]);
+        let merged_partial = merge_saved_sessions(snss_partial, out_disc.pending.clone());
+        assert_eq!(merged_partial.windows.len(), 3);
+        assert_eq!(
+            merged_partial.windows[0].tabs,
+            vec!["https://w1-a.example/", "https://w1-b.example/", "https://w1-c.example/"]
+        );
+        assert_eq!(merged_partial.windows[1].tabs, vec!["https://w3-user.example/"]);
+        assert_eq!(merged_partial.windows[2].tabs, vec!["https://w2-a.example/"]);
+
+        // Case C: SNSS wiped to empty before crash -> nothing lost (w1-a preserved too!)
+        let merged_empty = merge_saved_sessions(SavedSession::default(), out_disc.pending.clone());
+        assert_eq!(merged_empty.windows, multi.windows);
     }
 }
