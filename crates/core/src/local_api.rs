@@ -22,8 +22,8 @@ use url::form_urlencoded;
 use crate::cdp::{fill_credential_via_cdp, CdpError};
 use crate::launcher::{LaunchOptions, Launcher, LauncherError};
 use crate::models::{
-    LaunchRecord, PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
-    ProfileRuntimeView, ProfileUpdateInput, ProxySummary, WebRtcPolicy,
+    CredentialFillMode, LaunchRecord, PacingMode, PlatformOs, Profile, ProfileCreateInput,
+    ProfileLifecycleState, ProfileRuntimeView, ProfileUpdateInput, ProxySummary, WebRtcPolicy,
 };
 use crate::proxy::parse_proxy;
 use crate::runtime::{extract_chromium_major, resolve_active_runtime};
@@ -264,6 +264,7 @@ struct ApiFillCredentialRequest {
     pub username_selector: Option<String>,
     pub password_selector: Option<String>,
     pub submit: bool,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -878,6 +879,10 @@ async fn handle_profile_status(raw_id: &str, state: &LocalApiState) -> ApiResult
 async fn handle_fill_credential(raw_id: &str, raw_cid: &str, body: &[u8], state: &LocalApiState) -> ApiResult {
     let profile = resolve_profile_identifier(state, raw_id)?;
     let req: ApiFillCredentialRequest = parse_body_or_default(body)?;
+    let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => CredentialFillMode::parse(raw).map_err(|msg| json_err(400, "invalid_input", msg))?,
+        None => CredentialFillMode::Auto,
+    };
     let cid = percent_decode(raw_cid);
     let credential = match state.store.get_credential_secret(&cid).map_err(map_store_error)? {
         Some(c) if c.profile_id == profile.id => c,
@@ -892,7 +897,7 @@ async fn handle_fill_credential(raw_id: &str, raw_cid: &str, body: &[u8], state:
     match fill_credential_via_cdp(
         debug_port, req.target_id.as_deref(), &credential,
         req.username_selector.as_deref(), req.password_selector.as_deref(),
-        req.submit, CONNECTION_TIMEOUT,
+        req.submit, mode, CONNECTION_TIMEOUT,
     )
     .await
     {
@@ -1348,6 +1353,31 @@ mod tests {
             .await;
         assert_eq!((st2, &body2["closed"], &body2["instance_changed"]), (200, &json!(true), &json!(false)));
         assert!(t.launcher.runtime_view(&p.id).await.is_none());
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fill_credential_validates_mode_argument() {
+        let t = TestApi::start("fill-mode").await;
+        let p = mk_profile(&t.store, "FillModeProfile", false);
+        let cred = t.store.create_credential(&p.id, CredentialCreateInput {
+            label: "TwoStep".into(), origin_pattern: "accounts.example.com".into(),
+            username: "user@example.com".into(), password: RedactedString::new("SECRET_TWO_STEP"),
+            notes: String::new(),
+        }).unwrap();
+        let path = format!("/v1/profiles/{}/credentials/{}/fill", p.id, cred.id);
+
+        // Invalid mode must be rejected with 400 invalid_input before checking running state.
+        let (st_bad, body_bad) = t.json(Method::POST, &path, Some(&json!({ "mode": "magic_login" }))).await;
+        assert_eq!(st_bad, 400, "invalid mode must return 400, got: {body_bad}");
+        assert_eq!(body_bad["code"], json!("invalid_input"));
+
+        // Valid modes pass validation and proceed to profile_not_running check (409).
+        for mode in ["auto", "username_only", "password_only", "both"] {
+            let (st_ok, body_ok) = t.json(Method::POST, &path, Some(&json!({ "mode": mode, "submit": true }))).await;
+            assert_eq!((st_ok, &body_ok["code"]), (409, &json!("profile_not_running")), "valid mode '{mode}' failed validation: {body_ok}");
+        }
 
         t.shutdown().await;
     }
