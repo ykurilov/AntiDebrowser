@@ -3,7 +3,7 @@
 //! over the browser-level WebSocket, and captures fingerprints in an isolated background tab
 //! fulfilled locally via `Fetch.fulfillRequest` (0 bytes of external traffic).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -19,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
 use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
-use crate::session_restore::{normalize_url_for_dedup, SavedSession, SavedWindow};
+use crate::session_restore::{
+    normalize_url_for_dedup, SavedSession, SavedWindow, MAX_PROTOCOL_ERROR_ATTEMPTS,
+    MAX_RESTORED_TABS, MAX_RESTORED_WINDOWS,
+};
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
 const PROBE_URL: &str = "https://fingerprint.antidebrowser.invalid/?probe=1";
@@ -126,42 +129,208 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
 
 /// Result of restoring a saved session via CDP.
 /// `pending` holds the exact remainder of windows/tabs that could not be opened due to a
-/// CDP transport disconnect or timeout so the next launch can finish restoring them.
+/// CDP transport disconnect, timeout, cancellation, protocol error (within retry limit),
+/// or single-launch batch limit so the next launch can finish restoring them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionRestoreOutcome {
     pub pending: SavedSession,
 }
 
+const MANUAL_RESTORE_STABILIZE_MAX: Duration = Duration::from_millis(1500);
+const MANUAL_RESTORE_STABILIZE_POLL: Duration = Duration::from_millis(150);
+
+/// Strips path, query string, fragment, and credentials from a URL so logs only expose `scheme://host`.
+pub(crate) fn redact_url_for_log(raw: &str) -> String {
+    match url::Url::parse(raw.trim()) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) if !host.is_empty() => format!("{}://{host}", parsed.scheme()),
+            _ => format!("{}://<redacted>", parsed.scheme()),
+        },
+        Err(_) => "<redacted-url>".to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RestoreMode {
+    BackgroundWindow,
+    ManualExistingWindow { stabilize_max: Duration },
+}
+
 /// Ensures a Chromium instance launched with `--no-startup-window` has background page windows
-/// without stealing OS focus, restoring `saved_session` tabs when available or falling back to a
-/// single `about:blank` background window.
+/// without stealing OS focus, restoring `saved_session` tabs (up to batch limits, returning any
+/// overflow/interrupted remainder in `pending`) or falling back to a single `about:blank` window.
 pub async fn ensure_background_window_via_cdp(
     debug_port: u16,
     saved_session: &SavedSession,
     timeout: Duration,
+    cancel: CancellationToken,
 ) -> Result<SessionRestoreOutcome, CdpError> {
+    restore_session_via_cdp_inner(
+        debug_port,
+        saved_session,
+        timeout,
+        cancel,
+        RestoreMode::BackgroundWindow,
+    )
+    .await
+}
+
+/// Replays leftover pending tabs during a manual (foreground) launch into the user's existing
+/// Chromium window without `newWindow: true`, waiting briefly for `--restore-last-session` to
+/// populate tabs and NEVER closing any existing `about:blank` or loading user tabs.
+pub async fn restore_pending_tabs_in_existing_window(
+    debug_port: u16,
+    saved_session: &SavedSession,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<SessionRestoreOutcome, CdpError> {
+    restore_session_via_cdp_inner(
+        debug_port,
+        saved_session,
+        timeout,
+        cancel,
+        RestoreMode::ManualExistingWindow {
+            stabilize_max: MANUAL_RESTORE_STABILIZE_MAX,
+        },
+    )
+    .await
+}
+
+async fn cdp_call_cancellable(
+    conn: &mut CdpConnection,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Option<Result<Value, CdpError>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        res = conn.call(method, params, None, deadline) => Some(res),
+    }
+}
+
+async fn wait_for_manual_targets_stabilized(
+    conn: &mut CdpConnection,
+    deadline: Instant,
+    stabilize_max: Duration,
+    cancel: &CancellationToken,
+) -> Option<Result<Vec<(String, String)>, CdpError>> {
+    let stabilize_deadline = Instant::now() + stabilize_max;
+    let mut last_non_blank: Option<Vec<String>> = None;
+
+    loop {
+        let targets = match cdp_call_cancellable(conn, "Target.getTargets", json!({}), deadline, cancel).await {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => return Some(Err(err)),
+            None => return None,
+        };
+        let pages = list_non_devtools_pages(&targets);
+        let has_blank = pages.iter().any(|(_, url)| is_blank_placeholder_url(url));
+        let mut non_blank: Vec<String> = pages
+            .iter()
+            .filter(|(_, url)| !is_blank_placeholder_url(url))
+            .map(|(_, url)| normalize_url_for_dedup(url))
+            .collect();
+        non_blank.sort();
+
+        if (!non_blank.is_empty() && !has_blank && last_non_blank.as_ref() == Some(&non_blank))
+            || Instant::now() >= stabilize_deadline
+            || Instant::now() >= deadline
+        {
+            return Some(Ok(pages));
+        }
+        last_non_blank = Some(non_blank);
+
+        let wait_until = stabilize_deadline.min(deadline);
+        let sleep_dur = wait_until
+            .saturating_duration_since(Instant::now())
+            .min(MANUAL_RESTORE_STABILIZE_POLL);
+        if sleep_dur.is_zero() {
+            return Some(Ok(pages));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+}
+
+async fn restore_session_via_cdp_inner(
+    debug_port: u16,
+    saved_session: &SavedSession,
+    timeout: Duration,
+    cancel: CancellationToken,
+    mode: RestoreMode,
+) -> Result<SessionRestoreOutcome, CdpError> {
+    let is_manual = matches!(mode, RestoreMode::ManualExistingWindow { .. });
+    if is_manual && saved_session.is_empty() {
+        return Ok(SessionRestoreOutcome::default());
+    }
+    if cancel.is_cancelled() {
+        return Ok(SessionRestoreOutcome {
+            pending: saved_session.clone(),
+        });
+    }
+
     let deadline = Instant::now() + timeout;
-    let mut conn = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline).await?;
-    let targets = conn.call("Target.getTargets", json!({}), None, deadline).await?;
-    let existing_pages = list_non_devtools_pages(&targets);
+    let mut conn = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Ok(SessionRestoreOutcome { pending: saved_session.clone() });
+        }
+        res = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline) => res?,
+    };
+
+    let existing_pages = match mode {
+        RestoreMode::BackgroundWindow => {
+            let Some(targets_res) =
+                cdp_call_cancellable(&mut conn, "Target.getTargets", json!({}), deadline, &cancel).await
+            else {
+                return Ok(SessionRestoreOutcome {
+                    pending: saved_session.clone(),
+                });
+            };
+            list_non_devtools_pages(&targets_res?)
+        }
+        RestoreMode::ManualExistingWindow { stabilize_max } => {
+            match wait_for_manual_targets_stabilized(&mut conn, deadline, stabilize_max, &cancel).await {
+                Some(Ok(pages)) => pages,
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Ok(SessionRestoreOutcome {
+                        pending: saved_session.clone(),
+                    });
+                }
+            }
+        }
+    };
 
     if saved_session.is_empty() {
-        if !existing_pages.is_empty() {
+        if is_manual || !existing_pages.is_empty() {
             return Ok(SessionRestoreOutcome::default());
         }
-        conn.call(
+        if let Some(res) = cdp_call_cancellable(
+            &mut conn,
             "Target.createTarget",
             json!({ "url": "about:blank", "newWindow": true, "background": true }),
-            None,
             deadline,
+            &cancel,
         )
-        .await?;
+        .await
+        {
+            res?;
+        }
         return Ok(SessionRestoreOutcome::default());
     }
 
-    // Partition existing pages into blank placeholders (eligible for cleanup once real tabs open)
-    // and a normalized URL multiset of non-blank pages (skipped to prevent duplicating already-open
-    // tabs without letting an unrelated extension welcome/changelog page cancel session restore).
+    // Partition existing pages into blank placeholders (eligible for cleanup in background mode
+    // once real tabs open and after re-verifying they are still blank) and a normalized URL
+    // multiset of non-blank pages (skipped to prevent duplicating already-open tabs).
     let mut placeholder_ids = Vec::new();
     let mut existing_counts: HashMap<String, usize> = HashMap::new();
     for (id, url) in existing_pages {
@@ -174,13 +343,18 @@ pub async fn ensure_background_window_via_cdp(
     let has_non_blank_pages = !existing_counts.is_empty();
 
     let mut created_any = false;
+    let mut created_windows = 0usize;
+    let mut created_tabs = 0usize;
     let mut aborted = false;
+    let mut batch_limit_reached = false;
     let mut pending_windows: Vec<SavedWindow> = Vec::new();
+    let mut next_failed_attempts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut protocol_failed_this_run: HashSet<String> = HashSet::new();
 
-    for window in &saved_session.windows {
+    for (window_index, window) in saved_session.windows.iter().enumerate() {
         let mut window_opened = false;
         let mut remaining_in_window: Vec<String> = Vec::new();
-        for url in &window.tabs {
+        for (tab_index, url) in window.tabs.iter().enumerate() {
             let norm = normalize_url_for_dedup(url);
             if let Some(count) = existing_counts.get_mut(&norm) {
                 if *count > 0 {
@@ -189,63 +363,189 @@ pub async fn ensure_background_window_via_cdp(
                 }
             }
 
-            if aborted {
+            if !aborted && cancel.is_cancelled() {
+                tracing::warn!(
+                    debug_port,
+                    window_index,
+                    tab_index,
+                    origin = %redact_url_for_log(url),
+                    "aborting session restore due to cancellation; preserving remaining tabs"
+                );
+                aborted = true;
+            }
+
+            if aborted || batch_limit_reached {
                 remaining_in_window.push(url.clone());
+                if let Some(&prev) = saved_session.failed_attempts.get(&norm) {
+                    if prev > 0 && prev < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                        next_failed_attempts
+                            .entry(norm)
+                            .and_modify(|v| *v = (*v).max(prev))
+                            .or_insert(prev);
+                    }
+                }
                 continue;
             }
 
-            let params = if !window_opened {
+            let exceeds_window_limit = !is_manual && !window_opened && created_windows >= MAX_RESTORED_WINDOWS;
+            let exceeds_tab_limit = created_tabs >= MAX_RESTORED_TABS;
+            if exceeds_window_limit || exceeds_tab_limit {
+                batch_limit_reached = true;
+                remaining_in_window.push(url.clone());
+                if let Some(&prev) = saved_session.failed_attempts.get(&norm) {
+                    if prev > 0 && prev < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                        next_failed_attempts
+                            .entry(norm)
+                            .and_modify(|v| *v = (*v).max(prev))
+                            .or_insert(prev);
+                    }
+                }
+                continue;
+            }
+
+            let params = if !is_manual && !window_opened {
                 json!({ "url": url, "newWindow": true, "background": true })
             } else {
                 json!({ "url": url, "background": true })
             };
-            match conn.call("Target.createTarget", params, None, deadline).await {
-                Ok(_) => {
-                    window_opened = true;
-                    created_any = true;
-                }
-                Err(err @ (CdpError::WebSocket(_) | CdpError::Timeout(_))) => {
+            match cdp_call_cancellable(&mut conn, "Target.createTarget", params, deadline, &cancel).await {
+                None => {
                     tracing::warn!(
                         debug_port,
-                        url = %url,
+                        window_index,
+                        tab_index,
+                        origin = %redact_url_for_log(url),
+                        "aborting session restore due to cancellation; preserving remaining tabs"
+                    );
+                    aborted = true;
+                    remaining_in_window.push(url.clone());
+                    if let Some(&prev) = saved_session.failed_attempts.get(&norm) {
+                        if prev > 0 && prev < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                            next_failed_attempts
+                                .entry(norm)
+                                .and_modify(|v| *v = (*v).max(prev))
+                                .or_insert(prev);
+                        }
+                    }
+                }
+                Some(Ok(_)) => {
+                    if !is_manual && !window_opened {
+                        created_windows += 1;
+                    }
+                    window_opened = true;
+                    created_any = true;
+                    created_tabs += 1;
+                }
+                Some(Err(err @ (CdpError::WebSocket(_) | CdpError::Timeout(_)))) => {
+                    tracing::warn!(
+                        debug_port,
+                        window_index,
+                        tab_index,
+                        origin = %redact_url_for_log(url),
                         error = %err,
                         "aborting session restore due to CDP transport/timeout error; preserving remaining tabs"
                     );
                     aborted = true;
                     remaining_in_window.push(url.clone());
+                    if let Some(&prev) = saved_session.failed_attempts.get(&norm) {
+                        if prev > 0 && prev < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                            next_failed_attempts
+                                .entry(norm)
+                                .and_modify(|v| *v = (*v).max(prev))
+                                .or_insert(prev);
+                        }
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(debug_port, url = %url, error = %err, "failed to restore saved tab via CDP; continuing");
+                Some(Err(err)) => {
+                    let prev = saved_session.failed_attempts.get(&norm).copied().unwrap_or(0);
+                    let next_attempt = prev.saturating_add(1);
+                    if next_attempt < MAX_PROTOCOL_ERROR_ATTEMPTS {
+                        tracing::warn!(
+                            debug_port,
+                            window_index,
+                            tab_index,
+                            origin = %redact_url_for_log(url),
+                            attempt = next_attempt,
+                            max_attempts = MAX_PROTOCOL_ERROR_ATTEMPTS,
+                            error = %err,
+                            "failed to restore saved tab via CDP; preserving in pending restore for retry"
+                        );
+                        remaining_in_window.push(url.clone());
+                        next_failed_attempts.insert(norm.clone(), next_attempt);
+                        protocol_failed_this_run.insert(norm);
+                    } else {
+                        tracing::warn!(
+                            debug_port,
+                            window_index,
+                            tab_index,
+                            origin = %redact_url_for_log(url),
+                            attempt = next_attempt,
+                            max_attempts = MAX_PROTOCOL_ERROR_ATTEMPTS,
+                            error = %err,
+                            "dropping saved tab after reaching max CDP protocol-error attempts"
+                        );
+                    }
                 }
             }
         }
         if !remaining_in_window.is_empty() {
-            pending_windows.push(SavedWindow { tabs: remaining_in_window });
+            pending_windows.push(SavedWindow {
+                tabs: remaining_in_window,
+                merge_into_last_window: window_opened || window.merge_into_last_window,
+            });
         }
     }
 
-    let pending = SavedSession { windows: pending_windows };
-    if aborted {
+    let _ = protocol_failed_this_run;
+    let pending_has_tabs = !pending_windows.is_empty();
+    let pending = SavedSession {
+        windows: pending_windows,
+        failed_attempts: next_failed_attempts,
+        is_unopened_remainder: pending_has_tabs,
+    };
+    if aborted || is_manual {
         return Ok(SessionRestoreOutcome { pending });
     }
 
     if created_any {
-        for blank_id in placeholder_ids {
-            let _ = conn
-                .call("Target.closeTarget", json!({ "targetId": blank_id }), None, deadline)
-                .await;
+        if !placeholder_ids.is_empty() && !cancel.is_cancelled() {
+            if let Some(Ok(refreshed)) =
+                cdp_call_cancellable(&mut conn, "Target.getTargets", json!({}), deadline, &cancel).await
+            {
+                let current_urls: HashMap<String, String> =
+                    list_non_devtools_pages(&refreshed).into_iter().collect();
+                for blank_id in placeholder_ids {
+                    if current_urls
+                        .get(&blank_id)
+                        .is_some_and(|u| is_blank_placeholder_url(u))
+                    {
+                        let _ = cdp_call_cancellable(
+                            &mut conn,
+                            "Target.closeTarget",
+                            json!({ "targetId": blank_id }),
+                            deadline,
+                            &cancel,
+                        )
+                        .await;
+                    }
+                }
+            }
         }
         return Ok(SessionRestoreOutcome { pending });
     }
 
-    if !has_non_blank_pages && placeholder_ids.is_empty() {
-        conn.call(
+    if !has_non_blank_pages && placeholder_ids.is_empty() && !cancel.is_cancelled() {
+        if let Some(res) = cdp_call_cancellable(
+            &mut conn,
             "Target.createTarget",
             json!({ "url": "about:blank", "newWindow": true, "background": true }),
-            None,
             deadline,
+            &cancel,
         )
-        .await?;
+        .await
+        {
+            res?;
+        }
     }
     Ok(SessionRestoreOutcome { pending })
 }
@@ -1254,7 +1554,7 @@ mod tests {
 
         // 1. Empty saved session -> creates single about:blank background window
         let (p1, rx1) = spawn_bg_cdp(json!([]), vec![]).await;
-        ensure_background_window_via_cdp(p1, &SavedSession::default(), Duration::from_secs(5))
+        ensure_background_window_via_cdp(p1, &SavedSession::default(), Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         let calls1 = rx1.await.unwrap();
@@ -1263,14 +1563,12 @@ mod tests {
         assert_eq!(creates1[0]["params"], json!({ "url": "about:blank", "newWindow": true, "background": true }));
 
         // 2. Saved multi-window session -> opens each window with newWindow:true for first tab and background:true for rest, no about:blank
-        let saved = SavedSession {
-            windows: vec![
-                SavedWindow { tabs: vec!["https://example.com/".into(), "https://example.org/".into()] },
-                SavedWindow { tabs: vec!["https://iana.org/".into()] },
-            ],
-        };
+        let saved = SavedSession::from_windows(vec![
+            SavedWindow::new(vec!["https://example.com/".into(), "https://example.org/".into()]),
+            SavedWindow::new(vec!["https://iana.org/".into()]),
+        ]);
         let (p2, rx2) = spawn_bg_cdp(json!([]), vec![]).await;
-        ensure_background_window_via_cdp(p2, &saved, Duration::from_secs(5))
+        ensure_background_window_via_cdp(p2, &saved, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         let calls2 = rx2.await.unwrap();
@@ -1280,30 +1578,44 @@ mod tests {
         assert_eq!(creates2[1]["params"], json!({ "url": "https://example.org/", "background": true }));
         assert_eq!(creates2[2]["params"], json!({ "url": "https://iana.org/", "newWindow": true, "background": true }));
 
-        // 3. Existing stray about:blank gets closed after restoring real tabs
+        // 3. Existing stray about:blank gets closed after restoring real tabs (and re-checking Target.getTargets)
         let (p3, rx3) = spawn_bg_cdp(
             json!([{ "targetId": "blank-0", "type": "page", "url": "about:blank" }]),
             vec![],
         )
         .await;
-        ensure_background_window_via_cdp(p3, &saved, Duration::from_secs(5))
+        ensure_background_window_via_cdp(p3, &saved, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         let calls3 = rx3.await.unwrap();
         assert!(calls3.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-0"));
+        assert!(calls3.iter().filter(|c| c["method"] == "Target.getTargets").count() >= 2);
 
-        // 4. If every saved tab fails to create, falls back to about:blank
-        let fail_saved = SavedSession {
-            windows: vec![SavedWindow { tabs: vec!["https://bad.example/".into()] }],
-        };
+        // 4. If every saved tab fails with protocol error, falls back to about:blank AND keeps URL in pending with attempt=1
+        let fail_saved = SavedSession::from_windows(vec![SavedWindow::new(vec!["https://bad.example/".into()])]);
         let (p4, rx4) = spawn_bg_cdp(json!([]), vec!["https://bad.example/"]).await;
-        ensure_background_window_via_cdp(p4, &fail_saved, Duration::from_secs(5))
+        let out4 = ensure_background_window_via_cdp(p4, &fail_saved, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         let calls4 = rx4.await.unwrap();
         let creates4: Vec<_> = calls4.iter().filter(|c| c["method"] == "Target.createTarget").collect();
         assert_eq!(creates4.len(), 2);
         assert_eq!(creates4[1]["params"], json!({ "url": "about:blank", "newWindow": true, "background": true }));
+        assert_eq!(out4.pending.windows.len(), 1);
+        assert_eq!(out4.pending.windows[0].tabs, vec!["https://bad.example/"]);
+        assert_eq!(out4.pending.failed_attempts.get("https://bad.example/"), Some(&1));
+
+        // Attempt 2 keeps it in pending (attempt=2); attempt 3 drops it permanently
+        let (p4b, _rx4b) = spawn_bg_cdp(json!([]), vec!["https://bad.example/"]).await;
+        let out4b = ensure_background_window_via_cdp(p4b, &out4.pending, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out4b.pending.failed_attempts.get("https://bad.example/"), Some(&2));
+        let (p4c, _rx4c) = spawn_bg_cdp(json!([]), vec!["https://bad.example/"]).await;
+        let out4c = ensure_background_window_via_cdp(p4c, &out4b.pending, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out4c.pending.is_empty(), "URL failing 3 times with protocol error must be dropped");
     }
 
     #[tokio::test]
@@ -1380,11 +1692,10 @@ mod tests {
         }
 
         // (a) Extension changelog tab + stray about:blank -> both saved tabs open, blank closed, extension tab NEVER closed
-        let saved_two = SavedSession {
-            windows: vec![SavedWindow {
-                tabs: vec!["https://example.com/".into(), "https://example.org/".into()],
-            }],
-        };
+        let saved_two = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://example.com/".into(),
+            "https://example.org/".into(),
+        ])]);
         let (p1, rx1) = spawn_custom_cdp(
             json!([
                 { "targetId": "ext-1", "type": "page", "url": "chrome-extension://abc/changelog.html" },
@@ -1394,7 +1705,7 @@ mod tests {
             None,
         )
         .await;
-        let out1 = ensure_background_window_via_cdp(p1, &saved_two, Duration::from_secs(5))
+        let out1 = ensure_background_window_via_cdp(p1, &saved_two, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         assert!(out1.pending.is_empty());
@@ -1409,15 +1720,11 @@ mod tests {
         assert!(!calls1.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "ext-1"));
 
         // (b) 1 of 2 duplicate URLs already open (without trailing slash) -> opens only the missing copies
-        let saved_dup = SavedSession {
-            windows: vec![SavedWindow {
-                tabs: vec![
-                    "https://example.com/".into(),
-                    "https://example.com/".into(),
-                    "https://other.example/page?q=1".into(),
-                ],
-            }],
-        };
+        let saved_dup = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://example.com/".into(),
+            "https://example.com/".into(),
+            "https://other.example/page?q=1".into(),
+        ])]);
         let (p2, rx2) = spawn_custom_cdp(
             json!([
                 { "targetId": "ext-1", "type": "page", "url": "chrome-extension://abc/changelog.html" },
@@ -1427,7 +1734,7 @@ mod tests {
             None,
         )
         .await;
-        let out2 = ensure_background_window_via_cdp(p2, &saved_dup, Duration::from_secs(5))
+        let out2 = ensure_background_window_via_cdp(p2, &saved_dup, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         assert!(out2.pending.is_empty());
@@ -1440,23 +1747,17 @@ mod tests {
         assert_eq!(created2, vec!["https://example.com/", "https://other.example/page?q=1"]);
         assert!(!calls2.iter().any(|c| c["method"] == "Target.closeTarget"));
 
-        // (c) CDP disconnect midway returns exact un-restored remainder in `pending`
-        let saved_multi = SavedSession {
-            windows: vec![
-                SavedWindow {
-                    tabs: vec![
-                        "https://w1-a.example/".into(),
-                        "https://w1-b.example/".into(),
-                        "https://w1-c.example/".into(),
-                    ],
-                },
-                SavedWindow {
-                    tabs: vec!["https://w2-a.example/".into()],
-                },
-            ],
-        };
+        // (c) CDP disconnect midway returns exact un-restored remainder in `pending` (with merge_into_last_window on broken window)
+        let saved_multi = SavedSession::from_windows(vec![
+            SavedWindow::new(vec![
+                "https://w1-a.example/".into(),
+                "https://w1-b.example/".into(),
+                "https://w1-c.example/".into(),
+            ]),
+            SavedWindow::new(vec!["https://w2-a.example/".into()]),
+        ]);
         let (p3, _rx3) = spawn_custom_cdp(json!([]), Some(2), None).await;
-        let out3 = ensure_background_window_via_cdp(p3, &saved_multi, Duration::from_secs(5))
+        let out3 = ensure_background_window_via_cdp(p3, &saved_multi, Duration::from_secs(5), CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(
@@ -1465,17 +1766,18 @@ mod tests {
                 windows: vec![
                     SavedWindow {
                         tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
+                        merge_into_last_window: true,
                     },
-                    SavedWindow {
-                        tabs: vec!["https://w2-a.example/".into()],
-                    },
+                    SavedWindow::new(vec!["https://w2-a.example/".into()]),
                 ],
+                failed_attempts: BTreeMap::new(),
+                is_unopened_remainder: true,
             }
         );
 
         // (d) CDP timeout midway returns exact un-restored remainder in `pending`
         let (p4, _rx4) = spawn_custom_cdp(json!([]), None, Some(2)).await;
-        let out4 = ensure_background_window_via_cdp(p4, &saved_multi, Duration::from_millis(350))
+        let out4 = ensure_background_window_via_cdp(p4, &saved_multi, Duration::from_millis(350), CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(
@@ -1484,12 +1786,197 @@ mod tests {
                 windows: vec![
                     SavedWindow {
                         tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
+                        merge_into_last_window: true,
                     },
-                    SavedWindow {
-                        tabs: vec!["https://w2-a.example/".into()],
-                    },
+                    SavedWindow::new(vec!["https://w2-a.example/".into()]),
                 ],
+                failed_attempts: BTreeMap::new(),
+                is_unopened_remainder: true,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn audit6_manual_restore_placeholder_recheck_batch_overflow_cancel_and_log_redaction() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Log URL redaction strips path, query, fragment, and credentials
+        assert_eq!(
+            redact_url_for_log("https://user:pass@secret.example.com/private/path?token=xyz#hash"),
+            "https://secret.example.com"
+        );
+        assert_eq!(
+            redact_url_for_log("chrome-extension://abcdefghijklmnop/options.html?k=1"),
+            "chrome-extension://abcdefghijklmnop"
+        );
+        assert_eq!(redact_url_for_log("not a url"), "<redacted-url>");
+
+        // Helper mock server with sequential Target.getTargets responses + optional delay per createTarget
+        async fn spawn_seq_cdp(
+            target_snapshots: Vec<Value>,
+            delay_on_create: Duration,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+            let (http, ws_l) = (
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            );
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut calls = Vec::new();
+                let mut get_idx = 0usize;
+                let mut creates = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            calls.push(req.clone());
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => {
+                                    let snap = target_snapshots
+                                        .get(get_idx)
+                                        .or_else(|| target_snapshots.last())
+                                        .cloned()
+                                        .unwrap_or_else(|| json!([]));
+                                    get_idx += 1;
+                                    json!({ "id": id, "result": { "targetInfos": snap } })
+                                }
+                                "Target.createTarget" => {
+                                    if !delay_on_create.is_zero() {
+                                        tokio::time::sleep(delay_on_create).await;
+                                    }
+                                    creates += 1;
+                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                }
+                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(calls);
+            });
+            (http_port, rx)
+        }
+
+        // 2. Manual restore: waits for --restore-last-session to populate tabs, opens missing WITHOUT newWindow:true, NEVER closes user's about:blank!
+        let (p_man, rx_man) = spawn_seq_cdp(
+            vec![
+                json!([{ "targetId": "user-blank", "type": "page", "url": "about:blank" }]),
+                json!([
+                    { "targetId": "user-blank", "type": "page", "url": "about:blank" },
+                    { "targetId": "restored-1", "type": "page", "url": "https://already.example/" }
+                ]),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let manual_session = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://already.example/".into(),
+            "https://missing.example/".into(),
+        ])]);
+        let out_man = restore_session_via_cdp_inner(
+            p_man,
+            &manual_session,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            RestoreMode::ManualExistingWindow {
+                stabilize_max: Duration::from_millis(250),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out_man.pending.is_empty());
+        let calls_man = rx_man.await.unwrap();
+        let creates_man: Vec<_> = calls_man.iter().filter(|c| c["method"] == "Target.createTarget").collect();
+        assert_eq!(creates_man.len(), 1);
+        assert_eq!(creates_man[0]["params"], json!({ "url": "https://missing.example/", "background": true }));
+        assert!(
+            !calls_man.iter().any(|c| c["method"] == "Target.closeTarget"),
+            "manual launch must NEVER close user's about:blank or loading tabs"
+        );
+
+        // 3. Background restore re-checks Target.getTargets before closing placeholders: if blank-0 navigated, keep it!
+        let (p_rechk, rx_rechk) = spawn_seq_cdp(
+            vec![
+                json!([
+                    { "targetId": "blank-stay", "type": "page", "url": "about:blank" },
+                    { "targetId": "blank-close", "type": "page", "url": "about:blank" }
+                ]),
+                json!([
+                    { "targetId": "blank-stay", "type": "page", "url": "https://user-opened.example/" },
+                    { "targetId": "blank-close", "type": "page", "url": "about:blank" }
+                ]),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let one_tab = SavedSession::from_windows(vec![SavedWindow::new(vec!["https://one.example/".into()])]);
+        ensure_background_window_via_cdp(p_rechk, &one_tab, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        let calls_rechk = rx_rechk.await.unwrap();
+        assert!(calls_rechk.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-close"));
+        assert!(!calls_rechk.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-stay"));
+
+        // 4. Batch limit (50 tabs) stops creating after 50 and puts the remaining tabs in pending without losing them
+        let big_tabs: Vec<String> = (0..55).map(|i| format!("https://tab{i}.example/")).collect();
+        let big_session = SavedSession::from_windows(vec![SavedWindow::new(big_tabs)]);
+        let (p_big, rx_big) = spawn_seq_cdp(vec![json!([])], Duration::ZERO).await;
+        let out_big = ensure_background_window_via_cdp(p_big, &big_session, Duration::from_secs(10), CancellationToken::new())
+            .await
+            .unwrap();
+        let calls_big = rx_big.await.unwrap();
+        let created_big_count = calls_big.iter().filter(|c| c["method"] == "Target.createTarget").count();
+        assert_eq!(created_big_count, MAX_RESTORED_TABS);
+        assert_eq!(out_big.pending.tab_count(), 5);
+        assert!(out_big.pending.is_unopened_remainder);
+        assert!(out_big.pending.windows[0].merge_into_last_window);
+        assert!(out_big.pending.failed_attempts.is_empty());
+
+        // 5. CancellationToken immediately aborts restore and preserves remaining tabs in pending
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_session = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://c1.example/".into(),
+            "https://c2.example/".into(),
+            "https://c3.example/".into(),
+        ])]);
+        let (p_can, _rx_can) = spawn_seq_cdp(vec![json!([])], Duration::from_millis(200)).await;
+        let t0 = Instant::now();
+        let out_can = ensure_background_window_via_cdp(p_can, &cancel_session, Duration::from_secs(5), cancel)
+            .await
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(500), "cancellation must abort promptly");
+        assert_eq!(out_can.pending.tab_count(), 3);
+        assert!(out_can.pending.failed_attempts.is_empty());
     }
 }

@@ -49,12 +49,20 @@ pub struct RuntimeDescriptor {
     pub readiness: String,
 }
 
+fn fallback_data_dir_from_home(home: &Path, is_windows: bool) -> PathBuf {
+    if is_windows {
+        home.join("AppData").join("Roaming").join(APP_IDENTIFIER)
+    } else {
+        home.join("Library").join("Application Support").join(APP_IDENTIFIER)
+    }
+}
+
 pub fn default_data_dir() -> PathBuf {
     if let Some(base) = dirs::data_dir() {
         return base.join(APP_IDENTIFIER);
     }
     if let Some(home) = dirs::home_dir() {
-        return home.join("Library").join("Application Support").join(APP_IDENTIFIER);
+        return fallback_data_dir_from_home(&home, cfg!(target_os = "windows"));
     }
     PathBuf::from(".").join(APP_IDENTIFIER)
 }
@@ -238,6 +246,7 @@ struct ApiUpdateProfileRequest {
 #[serde(default)]
 struct ApiCloseProfileRequest {
     pub expected_started_at: Option<i64>,
+    pub expected_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -245,6 +254,7 @@ struct ApiCloseProfileRequest {
 struct ApiOpenProfileRequest {
     pub headless: bool,
     pub sync_geoip: bool,
+    pub client_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -803,7 +813,16 @@ async fn handle_open_profile(raw_id: &str, body: &[u8], state: &LocalApiState) -
     let id = resolved.id.as_str();
     let outcome = state
         .launcher
-        .start_profile(id, LaunchOptions { headless: req.headless, automation_client: true, sync_geoip: req.sync_geoip })
+        .start_profile(
+            id,
+            LaunchOptions {
+                headless: req.headless,
+                automation_client: true,
+                sync_geoip: req.sync_geoip,
+                background: false,
+                client_request_id: req.client_request_id,
+            },
+        )
         .await
         .map_err(map_launcher_error)?;
     let name = state.store.get_profile(id).ok().flatten().map(|p| p.name).unwrap_or_default();
@@ -822,7 +841,12 @@ async fn handle_close_profile(raw_id: &str, body: &[u8], state: &LocalApiState) 
     let profile = resolve_profile_identifier(state, raw_id)?;
     let (outcome, instance_changed) = state
         .launcher
-        .stop_profile_if_started_at(&profile.id, true, req.expected_started_at)
+        .stop_profile_guarded(
+            &profile.id,
+            true,
+            req.expected_started_at,
+            req.expected_request_id.as_deref(),
+        )
         .await
         .map_err(map_launcher_error)?;
     Ok(json_ok(&json!({
@@ -1280,6 +1304,50 @@ mod tests {
             )
             .await;
         assert_eq!((st, &err_body["code"]), (400, &json!("invalid_input")));
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit6_close_profile_expected_request_id_and_windows_default_data_dir_fallback() {
+        // Windows fallback aligns with src-tauri/src/state.rs
+        let home = Path::new("/Users/test");
+        assert_eq!(
+            fallback_data_dir_from_home(home, true),
+            home.join("AppData").join("Roaming").join(APP_IDENTIFIER)
+        );
+        assert_eq!(
+            fallback_data_dir_from_home(home, false),
+            home.join("Library").join("Application Support").join(APP_IDENTIFIER)
+        );
+
+        let t = TestApi::start("audit6-req-id").await;
+        let p = mk_profile(&t.store, "ReqIdApiProfile", false);
+
+        // Running with req-1: closing with req-2 must NOT close and return instance_changed=true
+        t.launcher
+            .insert_test_running_handle_with_request(&p, 12345, Some("req-1".into()))
+            .await;
+        let (st1, body1) = t
+            .json(
+                Method::POST,
+                &format!("/v1/profiles/{}/close", p.id),
+                Some(&json!({ "expected_request_id": "req-2" })),
+            )
+            .await;
+        assert_eq!((st1, &body1["closed"], &body1["instance_changed"]), (200, &json!(false), &json!(true)));
+        assert!(t.launcher.runtime_view(&p.id).await.is_some());
+
+        // Closing with matching req-1 closes the profile
+        let (st2, body2) = t
+            .json(
+                Method::POST,
+                &format!("/v1/profiles/{}/close", p.id),
+                Some(&json!({ "expected_request_id": "req-1" })),
+            )
+            .await;
+        assert_eq!((st2, &body2["closed"], &body2["instance_changed"]), (200, &json!(true), &json!(false)));
+        assert!(t.launcher.runtime_view(&p.id).await.is_none());
 
         t.shutdown().await;
     }

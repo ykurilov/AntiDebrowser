@@ -95,6 +95,27 @@ pub fn compute_extension_id_from_pubkey(pubkey_der: &[u8]) -> String {
     out
 }
 
+/// Computes the exact 32-char extension ID Chromium assigns when loading an unpacked extension
+/// without a `"key"` field in `manifest.json` (`crx_file::id_util::GenerateIdForPath`).
+pub fn compute_extension_id_from_path(path: &Path) -> String {
+    let canon = canonicalize_or_abs(path);
+    #[cfg(target_os = "windows")]
+    {
+        let mut s = canon.to_string_lossy().into_owned();
+        if let Some(first) = s.as_bytes().first().copied() {
+            if first.is_ascii_lowercase() && s.as_bytes().get(1) == Some(&b':') {
+                s.replace_range(0..1, &(first.to_ascii_uppercase() as char).to_string());
+            }
+        }
+        let utf16_le: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        compute_extension_id_from_pubkey(&utf16_le)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        compute_extension_id_from_pubkey(canon.to_string_lossy().as_bytes())
+    }
+}
+
 pub fn install_extension_from_dir(source_dir: &Path, extensions_root: &Path) -> Result<ExtensionRecord, ExtensionError> {
     if !source_dir.is_dir() {
         return Err(ExtensionError::InvalidArchive(format!("source path '{}' is not a directory", source_dir.display())));
@@ -102,18 +123,23 @@ pub fn install_extension_from_dir(source_dir: &Path, extensions_root: &Path) -> 
     let manifest_dir = find_manifest_dir(source_dir)?;
     let manifest = read_and_validate_manifest(&manifest_dir)?;
     let name = resolve_localized_name(&manifest_dir, &manifest);
-    let extension_id = extension_id_from_manifest_key(&manifest)
-        .unwrap_or_else(|| compute_extension_id_from_pubkey(canonicalize_or_abs(&manifest_dir).to_string_lossy().as_bytes()));
+    let manifest_key_id = extension_id_from_manifest_key(&manifest);
+    let storage_id = manifest_key_id.clone().unwrap_or_else(|| {
+        compute_extension_id_from_pubkey(canonicalize_or_abs(&manifest_dir).to_string_lossy().as_bytes())
+    });
 
     fs::create_dir_all(extensions_root)?;
     let stage = DirCleanupGuard(extensions_root.join(format!(".stage-{}", Uuid::new_v4().simple())));
     copy_dir_recursive(&manifest_dir, &stage.0)?;
-    let final_dir = extensions_root.join(&extension_id);
+    let final_dir = extensions_root.join(&storage_id);
     replace_dir_atomic(&stage.0, &final_dir)?;
 
+    let canon_final = canonicalize_or_abs(&final_dir);
+    let extension_id = manifest_key_id.unwrap_or_else(|| compute_extension_id_from_path(&canon_final));
+
     Ok(ExtensionRecord {
-        id: extension_id.clone(), name, extension_id,
-        load_dir: canonicalize_or_abs(&final_dir).to_string_lossy().into_owned(),
+        id: storage_id, name, extension_id,
+        load_dir: canon_final.to_string_lossy().into_owned(),
         source: format!("dir:{}", source_dir.display()),
         created_at: Utc::now().timestamp_millis(),
     })
@@ -144,23 +170,30 @@ pub fn install_extension_from_archive(archive_path: &Path, extensions_root: &Pat
 
     let manifest_dir = find_manifest_dir(&stage.0)?;
     let mut manifest = read_and_validate_manifest(&manifest_dir)?;
-    let extension_id = if let Some(ref crx) = verified_crx {
+    let (storage_id, pinned_extension_id) = if let Some(ref crx) = verified_crx {
         if let Some(obj) = manifest.as_object_mut() {
             obj.insert("key".into(), Value::String(BASE64_STANDARD.encode(&crx.public_key_der)));
         }
         write_file_atomic(&manifest_dir.join("manifest.json"), &serde_json::to_vec_pretty(&manifest)?)?;
-        crx.extension_id.clone()
+        (crx.extension_id.clone(), Some(crx.extension_id.clone()))
     } else {
-        extension_id_from_manifest_key(&manifest).unwrap_or_else(|| compute_extension_id_from_pubkey(&Sha256::digest(zip_slice)))
+        let manifest_key_id = extension_id_from_manifest_key(&manifest);
+        let storage = manifest_key_id
+            .clone()
+            .unwrap_or_else(|| compute_extension_id_from_pubkey(&Sha256::digest(zip_slice)));
+        (storage, manifest_key_id)
     };
 
     let name = resolve_localized_name(&manifest_dir, &manifest);
-    let final_dir = extensions_root.join(&extension_id);
+    let final_dir = extensions_root.join(&storage_id);
     replace_dir_atomic(&manifest_dir, &final_dir)?;
 
+    let canon_final = canonicalize_or_abs(&final_dir);
+    let extension_id = pinned_extension_id.unwrap_or_else(|| compute_extension_id_from_path(&canon_final));
+
     Ok(ExtensionRecord {
-        id: extension_id.clone(), name, extension_id,
-        load_dir: canonicalize_or_abs(&final_dir).to_string_lossy().into_owned(),
+        id: storage_id, name, extension_id,
+        load_dir: canon_final.to_string_lossy().into_owned(),
         source: format!("{}:{}", if verified_crx.is_some() { "crx" } else { "zip" }, archive_path.display()),
         created_at: Utc::now().timestamp_millis(),
     })
@@ -585,10 +618,37 @@ mod tests {
         fs::write(src.join("_locales/en/messages.json"), br#"{"extname":{"message":"Super Privacy Shield"}}"#).unwrap();
         let rec = install_extension_from_dir(&src, &root).unwrap();
         assert_eq!((rec.name.as_str(), rec.extension_id.len()), ("Super Privacy Shield", 32));
+        assert_eq!(
+            rec.extension_id,
+            compute_extension_id_from_path(Path::new(&rec.load_dir)),
+            "unpacked dir without manifest.key must compute Chromium extension_id from final_dir"
+        );
 
         let valid_zip = tmp.0.join("valid.zip");
         fs::write(&valid_zip, build_zip(&[("my-ext-v1/manifest.json", br#"{"manifest_version":3,"name":"Wrapped Ext","version":"1.0"}"#)])).unwrap();
-        assert_eq!(install_extension_from_archive(&valid_zip, &root).unwrap().name, "Wrapped Ext");
+        let zip_rec = install_extension_from_archive(&valid_zip, &root).unwrap();
+        assert_eq!(zip_rec.name, "Wrapped Ext");
+        assert_eq!(
+            zip_rec.extension_id,
+            compute_extension_id_from_path(Path::new(&zip_rec.load_dir)),
+            "unpacked zip without manifest.key must compute Chromium extension_id from final_dir"
+        );
+
+        // Unpacked zip WITH manifest.key keeps key-derived extension_id (not path hash)
+        let raw_key = b"mock-public-key-der-bytes-1234";
+        let key_b64 = BASE64_STANDARD.encode(raw_key);
+        let keyed_zip = tmp.0.join("keyed.zip");
+        fs::write(
+            &keyed_zip,
+            build_zip(&[(
+                "manifest.json",
+                format!(r#"{{"manifest_version":3,"name":"Keyed Ext","version":"1.0","key":"{key_b64}"}}"#).as_bytes(),
+            )]),
+        )
+        .unwrap();
+        let keyed_rec = install_extension_from_archive(&keyed_zip, &root).unwrap();
+        assert_eq!(keyed_rec.extension_id, compute_extension_id_from_pubkey(raw_key));
+        assert_eq!(keyed_rec.id, keyed_rec.extension_id);
 
         let evil_zip = tmp.0.join("evil.zip");
         fs::write(&evil_zip, build_zip(&[("manifest.json", br#"{"manifest_version":3,"name":"Evil","version":"1.0"}"#), ("../../escaped.txt", b"pwned")])).unwrap();

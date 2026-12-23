@@ -1,7 +1,7 @@
 //! Thread-safe SQLite (WAL) persistence for profiles, groups, launches, extensions,
 //! settings, credentials, soft-delete trash, and safe profile cloning.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::Utc;
@@ -468,10 +468,7 @@ impl Store {
         }
         drop(conn);
         if has_dir {
-            if let Err(err) = remove_path_any(&doomed) {
-                eprintln!("[antidebrowser] warning: failed to remove purged profile dir '{}': {err}", doomed.display());
-                tracing::warn!(path = %doomed.display(), error = %err, "failed to remove purged profile directory after DB commit");
-            }
+            remove_purged_dir_with_retries(doomed);
         }
         Ok(())
     }
@@ -524,7 +521,7 @@ impl Store {
 
         let created = self.create_profile(
             ProfileCreateInput {
-                id: Some(new_id), custom_no: None,
+                id: Some(new_id.clone()), custom_no: None,
                 name: clean_opt_string(new_name).unwrap_or_else(|| format!("{} (Copy)", source.name)),
                 group_name: source.group_name, tags: source.tags, notes: source.notes, proxy: source.proxy,
                 platform_os: Some(fp.platform_os), fingerprint: Some(fp),
@@ -535,10 +532,49 @@ impl Store {
             chromium_major,
             host_cores,
         );
-        if created.is_err() {
-            if let Some(dir) = copied_dir { let _ = std::fs::remove_dir_all(dir); }
+        let profile = match created {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(dir) = copied_dir { let _ = std::fs::remove_dir_all(dir); }
+                return Err(err);
+            }
+        };
+
+        if mode == CloneMode::WithSessionData {
+            if let Err(err) = self.copy_profile_credentials(source_id, &new_id) {
+                if let Ok(conn) = self.lock() {
+                    let _ = conn.execute("DELETE FROM profiles WHERE id = ?1", params![&new_id]);
+                }
+                if let Some(dir) = copied_dir { let _ = std::fs::remove_dir_all(dir); }
+                return Err(err);
+            }
         }
-        created
+        Ok(profile)
+    }
+
+    fn copy_profile_credentials(&self, source_id: &str, target_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let rows: Vec<(String, String, String, String, String)> = query_all(
+            &conn,
+            "SELECT label, origin_pattern, username, password, notes FROM profile_credentials WHERE profile_id = ?1 ORDER BY created_at ASC, id ASC",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        for (idx, (label, origin_pattern, username, password, notes)) in rows.into_iter().enumerate() {
+            let cid = format!("c_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let ts = now.saturating_add(idx as i64);
+            tx.execute(
+                "INSERT INTO profile_credentials (id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                params![&cid, target_id, &label, &origin_pattern, &username, &password, &notes, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_keep_open(&self, id: &str, keep_open: bool) -> Result<Profile, StoreError> {
@@ -1258,6 +1294,70 @@ fn remove_path_any(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
+fn remove_purged_dir_with_retries(path: PathBuf) {
+    remove_purged_dir_with_retries_custom(
+        path,
+        3,
+        std::time::Duration::from_millis(150),
+        5,
+        std::time::Duration::from_secs(2),
+        remove_path_any,
+    );
+}
+
+fn remove_purged_dir_with_retries_custom<F>(
+    path: PathBuf,
+    sync_attempts: usize,
+    sync_delay: std::time::Duration,
+    bg_attempts: usize,
+    bg_delay: std::time::Duration,
+    remover: F,
+) where
+    F: Fn(&Path) -> Result<(), std::io::Error> + Send + 'static,
+{
+    let mut last_err = None;
+    for attempt in 0..sync_attempts.max(1) {
+        match remover(&path) {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < sync_attempts {
+                    std::thread::sleep(sync_delay);
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        eprintln!("[antidebrowser] warning: failed to remove purged profile dir '{}': {err}", path.display());
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to remove purged profile directory after DB commit; scheduling background retries"
+        );
+    }
+    if bg_attempts == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("purge-dir-retry".into())
+        .spawn(move || {
+            for attempt in 0..bg_attempts {
+                std::thread::sleep(bg_delay);
+                match remover(&path) {
+                    Ok(()) => return,
+                    Err(err) if attempt + 1 == bg_attempts => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "purged profile directory remained locked after background retries"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+}
+
 fn proxy_error_from_check(result: &ProxyCheckResult) -> Option<String> {
     if result.status == ProxyStatus::Failed {
         let msg = result.diagnostic_message.trim();
@@ -1962,5 +2062,122 @@ mod tests {
             p_mixed.id,
             actual_names
         );
+    }
+
+    #[test]
+    fn audit6_clone_with_session_copies_credentials_and_purge_retries_locked_dir() {
+        let tmp = std::env::temp_dir().join(format!("antidebrowser-store-audit6-{}", Uuid::new_v4().simple()));
+        let profiles_root = tmp.join("profiles");
+        std::fs::create_dir_all(&profiles_root).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let src = store
+            .create_profile(
+                ProfileCreateInput { id: Some("p_src_cred0001".into()), name: "CredSource".into(), ..Default::default() },
+                136,
+                8,
+            )
+            .unwrap();
+        let c1 = store
+            .create_credential(
+                &src.id,
+                CredentialCreateInput {
+                    label: "Suno".into(),
+                    origin_pattern: "suno.com".into(),
+                    username: "user1@example.com".into(),
+                    password: RedactedString::new("SUPER_SECRET_1"),
+                    notes: "Main account".into(),
+                },
+            )
+            .unwrap();
+        let c2 = store
+            .create_credential(
+                &src.id,
+                CredentialCreateInput {
+                    label: "GitHub".into(),
+                    origin_pattern: "https://github.com".into(),
+                    username: "octocat".into(),
+                    password: RedactedString::new("SUPER_SECRET_2"),
+                    notes: "".into(),
+                },
+            )
+            .unwrap();
+
+        // CloneMode::SettingsOnly must NOT copy credentials
+        let cfg_clone = store
+            .clone_profile(&src.id, Some("CfgOnly".into()), CloneMode::SettingsOnly, &profiles_root, false, 136, 8)
+            .unwrap();
+        assert!(store.list_credentials(&cfg_clone.id).unwrap().is_empty());
+
+        // CloneMode::WithSessionData MUST copy all credentials with fresh IDs and identical secrets
+        let sess_clone = store
+            .clone_profile(&src.id, Some("WithSess".into()), CloneMode::WithSessionData, &profiles_root, false, 136, 8)
+            .unwrap();
+        let cloned_creds = store.list_credentials(&sess_clone.id).unwrap();
+        assert_eq!(cloned_creds.len(), 2);
+        let cloned_suno = cloned_creds.iter().find(|c| c.label == "Suno").expect("cloned Suno credential");
+        let cloned_gh = cloned_creds.iter().find(|c| c.label == "GitHub").expect("cloned GitHub credential");
+        assert_ne!(cloned_suno.id, c1.id);
+        assert_ne!(cloned_gh.id, c2.id);
+        assert_eq!(cloned_suno.profile_id, sess_clone.id);
+        assert_eq!(cloned_gh.profile_id, sess_clone.id);
+        assert_eq!(
+            (cloned_suno.origin_pattern.as_str(), cloned_suno.username.as_str(), cloned_suno.notes.as_str()),
+            ("suno.com", "user1@example.com", "Main account")
+        );
+        assert_eq!(
+            (cloned_gh.origin_pattern.as_str(), cloned_gh.username.as_str(), cloned_gh.notes.as_str()),
+            ("https://github.com", "octocat", "")
+        );
+        let secret_suno = store.get_credential_secret(&cloned_suno.id).unwrap().unwrap();
+        let secret_gh = store.get_credential_secret(&cloned_gh.id).unwrap().unwrap();
+        assert_eq!(secret_suno.password.expose(), "SUPER_SECRET_1");
+        assert_eq!(secret_gh.password.expose(), "SUPER_SECRET_2");
+
+        // Purge retry helper: succeeds on sync retry 2
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sc = sync_calls.clone();
+        remove_purged_dir_with_retries_custom(
+            tmp.join("sync_retry"),
+            3,
+            std::time::Duration::from_millis(5),
+            0,
+            std::time::Duration::from_millis(5),
+            move |_| {
+                if sc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+
+        // Purge retry helper: falls back to background thread and cleans up when lock clears
+        let bg_calls = Arc::new(AtomicUsize::new(0));
+        let bc = bg_calls.clone();
+        remove_purged_dir_with_retries_custom(
+            tmp.join("bg_retry"),
+            2,
+            std::time::Duration::from_millis(5),
+            5,
+            std::time::Duration::from_millis(15),
+            move |_| {
+                if bc.fetch_add(1, Ordering::SeqCst) < 3 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "still locked"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while bg_calls.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < dl {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(bg_calls.load(Ordering::SeqCst), 4, "background thread must retry until removal succeeds");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

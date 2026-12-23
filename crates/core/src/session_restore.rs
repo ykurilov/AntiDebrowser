@@ -22,18 +22,22 @@ pub const MAX_RESTORED_TABS: usize = 50;
 /// Filename inside `<user_data_dir>` storing unrecovered tabs when a CDP restore aborts midway.
 pub const PENDING_RESTORE_FILENAME: &str = ".antidebrowser-pending-restore.json";
 
+/// Maximum consecutive CDP protocol-error attempts per URL before dropping an unrecoverable URL.
+pub const MAX_PROTOCOL_ERROR_ATTEMPTS: u32 = 3;
+
 const MAX_RESTORABLE_URL_BYTES: usize = 32_768;
 const SNSS_MAGIC: &[u8; 4] = b"SNSS";
 const SNSS_HEADER_LEN: usize = 8;
 
 // Chromium `components/sessions/core/session_service_commands.cc` command IDs.
+// Note: command ID 13 is `kCommandSetExtensionAppID` and must be ignored.
 const CMD_SET_TAB_WINDOW: u8 = 0;
 const CMD_SET_TAB_INDEX_IN_WINDOW: u8 = 2;
+const CMD_TAB_NAVIGATION_PATH_PRUNED_FROM_BACK: u8 = 5;
 const CMD_UPDATE_TAB_NAVIGATION: u8 = 6;
 const CMD_SET_SELECTED_NAVIGATION_INDEX: u8 = 7;
 const CMD_SET_WINDOW_TYPE: u8 = 9;
 const CMD_TAB_NAVIGATION_PATH_PRUNED_FROM_FRONT: u8 = 11;
-const CMD_TAB_NAVIGATION_PATH_PRUNED_FROM_BACK: u8 = 13;
 const CMD_TAB_CLOSED: u8 = 16;
 const CMD_WINDOW_CLOSED: u8 = 17;
 const CMD_TAB_NAVIGATION_PATH_PRUNED: u8 = 24;
@@ -43,20 +47,67 @@ const WINDOW_TYPE_NORMAL: i32 = 0;
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedWindow {
     pub tabs: Vec<String>,
+    /// True when these tabs are the unrecovered tail of an already-opened window so a subsequent
+    /// merge appends them back to the last window instead of spawning an extra browser window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_into_last_window: bool,
+}
+
+impl SavedWindow {
+    pub fn new(tabs: Vec<String>) -> Self {
+        Self {
+            tabs,
+            merge_into_last_window: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedSession {
     pub windows: Vec<SavedWindow>,
+    /// Consecutive CDP protocol-error attempt counters keyed by normalized URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_attempts: BTreeMap<String, u32>,
+    /// True when this pending record stores tabs that were NOT opened during a prior restore
+    /// (as opposed to a full pre-launch snapshot written before spawning Chromium).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unopened_remainder: bool,
 }
 
 impl SavedSession {
+    pub fn from_windows(windows: Vec<SavedWindow>) -> Self {
+        Self {
+            windows,
+            failed_attempts: BTreeMap::new(),
+            is_unopened_remainder: false,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
     }
 
     pub fn tab_count(&self) -> usize {
         self.windows.iter().map(|w| w.tabs.len()).sum()
+    }
+
+    /// Converts this session into a pre-launch snapshot representation so merging it back
+    /// with an intact SNSS session after a mid-startup crash deduplicates by multiplicity.
+    pub fn as_prelaunch_snapshot(&self) -> Self {
+        let windows = self
+            .windows
+            .iter()
+            .filter(|w| !w.tabs.is_empty())
+            .map(|w| SavedWindow {
+                tabs: w.tabs.clone(),
+                merge_into_last_window: false,
+            })
+            .collect();
+        sanitize_saved_session(Self {
+            windows,
+            failed_attempts: self.failed_attempts.clone(),
+            is_unopened_remainder: false,
+        })
     }
 }
 
@@ -87,23 +138,95 @@ pub fn normalize_url_for_dedup(url: &str) -> String {
 
 fn sanitize_saved_session(session: SavedSession) -> SavedSession {
     let mut result_windows = Vec::new();
-    let mut remaining_tabs = MAX_RESTORED_TABS;
+    let mut present_urls: HashSet<String> = HashSet::new();
     for window in session.windows {
-        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
-            break;
-        }
         let tabs: Vec<String> = window
             .tabs
             .into_iter()
             .filter(|url| is_restorable_url(url))
-            .take(remaining_tabs)
             .collect();
         if !tabs.is_empty() {
-            remaining_tabs -= tabs.len();
-            result_windows.push(SavedWindow { tabs });
+            for url in &tabs {
+                present_urls.insert(normalize_url_for_dedup(url));
+            }
+            result_windows.push(SavedWindow {
+                tabs,
+                merge_into_last_window: window.merge_into_last_window,
+            });
         }
     }
-    SavedSession { windows: result_windows }
+    let failed_attempts = session
+        .failed_attempts
+        .into_iter()
+        .filter(|(k, v)| *v > 0 && *v < MAX_PROTOCOL_ERROR_ATTEMPTS && present_urls.contains(k))
+        .collect();
+    let is_empty = result_windows.is_empty();
+    SavedSession {
+        windows: result_windows,
+        failed_attempts,
+        is_unopened_remainder: !is_empty && session.is_unopened_remainder,
+    }
+}
+
+/// Splits a full `SavedSession` into `(batch, overflow)` respecting `max_windows` and `max_tabs`
+/// without silently discarding tabs above the single-launch batch cap.
+pub fn split_session_batch(
+    session: &SavedSession,
+    max_windows: usize,
+    max_tabs: usize,
+) -> (SavedSession, SavedSession) {
+    let mut batch_windows = Vec::new();
+    let mut overflow_windows = Vec::new();
+    let mut remaining_tabs = max_tabs;
+
+    for window in &session.windows {
+        let valid_tabs: Vec<String> = window
+            .tabs
+            .iter()
+            .filter(|u| is_restorable_url(u))
+            .cloned()
+            .collect();
+        if valid_tabs.is_empty() {
+            continue;
+        }
+        if batch_windows.len() >= max_windows || remaining_tabs == 0 {
+            overflow_windows.push(SavedWindow {
+                tabs: valid_tabs,
+                merge_into_last_window: window.merge_into_last_window,
+            });
+            continue;
+        }
+        if valid_tabs.len() <= remaining_tabs {
+            remaining_tabs -= valid_tabs.len();
+            batch_windows.push(SavedWindow {
+                tabs: valid_tabs,
+                merge_into_last_window: window.merge_into_last_window,
+            });
+        } else {
+            let split_at = remaining_tabs;
+            remaining_tabs = 0;
+            batch_windows.push(SavedWindow {
+                tabs: valid_tabs[..split_at].to_vec(),
+                merge_into_last_window: window.merge_into_last_window,
+            });
+            overflow_windows.push(SavedWindow {
+                tabs: valid_tabs[split_at..].to_vec(),
+                merge_into_last_window: true,
+            });
+        }
+    }
+
+    let batch = sanitize_saved_session(SavedSession {
+        windows: batch_windows,
+        failed_attempts: session.failed_attempts.clone(),
+        is_unopened_remainder: session.is_unopened_remainder,
+    });
+    let overflow = sanitize_saved_session(SavedSession {
+        windows: overflow_windows,
+        failed_attempts: session.failed_attempts.clone(),
+        is_unopened_remainder: true,
+    });
+    (batch, overflow)
 }
 
 /// Reads any unrecovered pending restore file `<user_data_dir>/.antidebrowser-pending-restore.json`.
@@ -161,62 +284,78 @@ pub fn remove_pending_restore(user_data_dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Merges `primary` (e.g. Chromium SNSS session) with `pending` (unrecovered tabs from a prior
-/// interrupted restore) without duplicating URLs already present in `primary`, preserving multiplicity.
+/// Merges `primary` (e.g. Chromium SNSS session) with `pending` (either a pre-launch snapshot or
+/// an unopened remainder from a prior interrupted restore) without dropping tabs above batch caps.
+///
+/// - When `pending.is_unopened_remainder` is `true`, `pending` contains tabs that were NOT opened
+///   in the prior launch, so all of them are appended to `primary` preserving exact duplicate
+///   multiplicity (e.g., if 1 of 2 identical URLs opened before disconnect, the 2nd is preserved).
+/// - When `pending.is_unopened_remainder` is `false` (pre-launch snapshot / legacy file), URLs
+///   already present in `primary` are deduplicated with multiplicity.
+/// - Windows marked `merge_into_last_window` are appended to the last window in `result_windows`
+///   instead of spawning an extra browser window.
 pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> SavedSession {
-    let mut result_windows = Vec::new();
-    let mut remaining_tabs = MAX_RESTORED_TABS;
+    let mut result_windows: Vec<SavedWindow> = Vec::new();
     let mut existing_counts: HashMap<String, usize> = HashMap::new();
+    let mut merged_attempts = primary.failed_attempts;
+    for (k, v) in pending.failed_attempts {
+        let entry = merged_attempts.entry(k).or_insert(0);
+        *entry = (*entry).max(v);
+    }
 
     for window in primary.windows {
-        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
-            break;
-        }
         let mut tabs = Vec::new();
         for url in window.tabs {
-            if remaining_tabs == 0 {
-                break;
-            }
             if !is_restorable_url(&url) {
                 continue;
             }
             *existing_counts.entry(normalize_url_for_dedup(&url)).or_insert(0) += 1;
             tabs.push(url);
-            remaining_tabs -= 1;
         }
         if !tabs.is_empty() {
-            result_windows.push(SavedWindow { tabs });
+            result_windows.push(SavedWindow {
+                tabs,
+                merge_into_last_window: false,
+            });
         }
     }
 
     for window in pending.windows {
-        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
-            break;
-        }
         let mut tabs = Vec::new();
         for url in window.tabs {
-            if remaining_tabs == 0 {
-                break;
-            }
             if !is_restorable_url(&url) {
                 continue;
             }
-            let norm = normalize_url_for_dedup(&url);
-            if let Some(count) = existing_counts.get_mut(&norm) {
-                if *count > 0 {
-                    *count -= 1;
-                    continue;
+            if !pending.is_unopened_remainder {
+                let norm = normalize_url_for_dedup(&url);
+                if let Some(count) = existing_counts.get_mut(&norm) {
+                    if *count > 0 {
+                        *count -= 1;
+                        continue;
+                    }
                 }
             }
             tabs.push(url);
-            remaining_tabs -= 1;
         }
         if !tabs.is_empty() {
-            result_windows.push(SavedWindow { tabs });
+            if window.merge_into_last_window {
+                if let Some(last) = result_windows.last_mut() {
+                    last.tabs.extend(tabs);
+                    continue;
+                }
+            }
+            result_windows.push(SavedWindow {
+                tabs,
+                merge_into_last_window: false,
+            });
         }
     }
 
-    SavedSession { windows: result_windows }
+    sanitize_saved_session(SavedSession {
+        windows: result_windows,
+        failed_attempts: merged_attempts,
+        is_unopened_remainder: false,
+    })
 }
 
 /// Reads the latest Chromium SNSS session and merges any unrecovered pending restore file.
@@ -474,24 +613,18 @@ pub fn parse_snss_session(bytes: &[u8]) -> SavedSession {
     ordered_windows.sort_by_key(|(order, wid, _)| (*order, *wid));
 
     let mut result_windows = Vec::new();
-    let mut remaining_tabs = MAX_RESTORED_TABS;
     for (_, _, mut tab_list) in ordered_windows {
-        if result_windows.len() >= MAX_RESTORED_WINDOWS || remaining_tabs == 0 {
-            break;
-        }
         tab_list.sort_by_key(|(idx, seen, tid, _)| (*idx, *seen, *tid));
-        let urls: Vec<String> = tab_list
-            .into_iter()
-            .take(remaining_tabs)
-            .map(|(_, _, _, url)| url)
-            .collect();
+        let urls: Vec<String> = tab_list.into_iter().map(|(_, _, _, url)| url).collect();
         if !urls.is_empty() {
-            remaining_tabs -= urls.len();
-            result_windows.push(SavedWindow { tabs: urls });
+            result_windows.push(SavedWindow {
+                tabs: urls,
+                merge_into_last_window: false,
+            });
         }
     }
 
-    SavedSession { windows: result_windows }
+    SavedSession::from_windows(result_windows)
 }
 
 /// Returns true if `url` uses a safe scheme suitable for background session restoration.
@@ -732,6 +865,15 @@ mod tests {
             let mut p = Vec::new();
             p.extend_from_slice(&tab_id.to_le_bytes());
             p.extend_from_slice(&size.to_le_bytes());
+            self.push_cmd(5, &p);
+        }
+
+        fn set_extension_app_id(&mut self, tab_id: i32, app_id: &str) {
+            // Command ID 13 = kCommandSetExtensionAppID (pickle starting with tab_id, string len, string)
+            let mut p = Vec::new();
+            p.extend_from_slice(&tab_id.to_le_bytes());
+            p.extend_from_slice(&0i32.to_le_bytes());
+            p.extend_from_slice(app_id.as_bytes());
             self.push_cmd(13, &p);
         }
 
@@ -789,20 +931,14 @@ mod tests {
             let session = parse_snss_session(&b.finish());
             assert_eq!(
                 session,
-                SavedSession {
-                    windows: vec![
-                        SavedWindow {
-                            tabs: vec![
-                                "https://example.com/".into(),
-                                "https://example.org/".into(),
-                                "https://iana.org/first".into(),
-                            ],
-                        },
-                        SavedWindow {
-                            tabs: vec!["https://win2.example/b".into()],
-                        },
-                    ],
-                },
+                SavedSession::from_windows(vec![
+                    SavedWindow::new(vec![
+                        "https://example.com/".into(),
+                        "https://example.org/".into(),
+                        "https://iana.org/first".into(),
+                    ]),
+                    SavedWindow::new(vec!["https://win2.example/b".into()]),
+                ]),
                 "failed for SNSS version {version}"
             );
         }
@@ -857,16 +993,16 @@ mod tests {
         b.set_selected_nav(99, 1);
         b.prune_from_front(99, 1);
         b.prune_from_back(99, 1);
+        // Command 13 is SetExtensionAppID (NOT PrunedFromBack) and must NOT wipe navigations!
+        b.set_extension_app_id(99, "ext_app_id");
 
         let session = parse_snss_session(&b.finish());
         assert_eq!(
             session.windows,
-            vec![SavedWindow {
-                tabs: vec![
-                    "https://kept.example/".into(),
-                    "https://kept-after-front-prune.example/".into(),
-                ],
-            }]
+            vec![SavedWindow::new(vec![
+                "https://kept.example/".into(),
+                "https://kept-after-front-prune.example/".into(),
+            ])]
         );
     }
 
@@ -887,7 +1023,7 @@ mod tests {
         let parsed = parse_snss_session(&raw);
         assert_eq!(
             parsed.windows,
-            vec![SavedWindow { tabs: vec!["https://survived-crash.example/".into()] }]
+            vec![SavedWindow::new(vec!["https://survived-crash.example/".into()])]
         );
 
         let mut bad_pickle = SnssBuilder::new(3);
@@ -912,21 +1048,38 @@ mod tests {
     }
 
     #[test]
-    fn enforces_window_and_tab_limits() {
+    fn enforces_window_and_tab_limits_via_batch_split_without_dropping_overflow() {
         let mut b = SnssBuilder::new(3);
-        for w in 0..(MAX_RESTORED_WINDOWS as i32 + 5) {
+        let total_windows = MAX_RESTORED_WINDOWS + 5;
+        let tabs_per_window = 8usize;
+        for w in 0..(total_windows as i32) {
             let wid = 1000 + w;
             b.set_window_type(wid, 0);
-            for t in 0..8i32 {
+            for t in 0..(tabs_per_window as i32) {
                 let tid = wid * 100 + t;
                 b.set_tab_window(wid, tid);
                 b.set_tab_index(tid, t);
                 b.update_tab_navigation(tid, 0, &format!("https://w{w}t{t}.example/"));
             }
         }
-        let session = parse_snss_session(&b.finish());
-        assert!(session.windows.len() <= MAX_RESTORED_WINDOWS);
-        assert_eq!(session.tab_count(), MAX_RESTORED_TABS);
+        let full = parse_snss_session(&b.finish());
+        assert_eq!(full.windows.len(), total_windows);
+        assert_eq!(full.tab_count(), total_windows * tabs_per_window);
+
+        let (batch, overflow) = split_session_batch(&full, MAX_RESTORED_WINDOWS, MAX_RESTORED_TABS);
+        assert!(batch.windows.len() <= MAX_RESTORED_WINDOWS);
+        assert_eq!(batch.tab_count(), MAX_RESTORED_TABS);
+        assert!(overflow.is_unopened_remainder);
+        assert_eq!(batch.tab_count() + overflow.tab_count(), full.tab_count());
+        // Window 6 had 8 tabs: 2 went into batch (total 50), 6 went into overflow with merge_into_last_window=true
+        assert!(overflow.windows[0].merge_into_last_window);
+        assert_eq!(overflow.windows[0].tabs.len(), 6);
+
+        // Merging batch + overflow reconstructs the exact full session without extra windows or lost tabs
+        let reconstructed = merge_saved_sessions(batch, overflow);
+        assert_eq!(reconstructed.windows.len(), total_windows);
+        assert_eq!(reconstructed.tab_count(), full.tab_count());
+        assert_eq!(reconstructed.windows, full.windows);
     }
 
     #[test]
@@ -952,7 +1105,7 @@ mod tests {
         fs::write(sessions_dir.join("Tabs_99999999999999999"), b"SNSS\x03\x00\x00\x00").unwrap();
 
         let got = read_saved_session(tmp.path());
-        assert_eq!(got.windows, vec![SavedWindow { tabs: vec!["https://newer.example/".into()] }]);
+        assert_eq!(got.windows, vec![SavedWindow::new(vec!["https://newer.example/".into()])]);
 
         let mut closed_all = SnssBuilder::new(3);
         closed_all.set_tab_window(1, 4);
@@ -986,69 +1139,81 @@ mod tests {
         );
 
         let tmp = TempDirGuard::new("pending-restore");
-        let pending = SavedSession {
-            windows: vec![
-                SavedWindow {
-                    tabs: vec![
-                        "https://example.com/".into(),
-                        "https://example.com".into(),
-                        "javascript:alert(1)".into(),
-                        "https://pending-only.example/page?x=1".into(),
-                    ],
-                },
-                SavedWindow {
-                    tabs: vec!["https://win2.example/".into()],
-                },
-            ],
-        };
+        let pending = SavedSession::from_windows(vec![
+            SavedWindow::new(vec![
+                "https://example.com/".into(),
+                "https://example.com".into(),
+                "javascript:alert(1)".into(),
+                "https://pending-only.example/page?x=1".into(),
+            ]),
+            SavedWindow::new(vec!["https://win2.example/".into()]),
+        ]);
         write_pending_restore(tmp.path(), &pending).unwrap();
         assert!(pending_restore_path(tmp.path()).is_file());
 
         let loaded = read_pending_restore(tmp.path());
         assert_eq!(
             loaded,
-            SavedSession {
-                windows: vec![
-                    SavedWindow {
-                        tabs: vec![
-                            "https://example.com/".into(),
-                            "https://example.com".into(),
-                            "https://pending-only.example/page?x=1".into(),
-                        ],
-                    },
-                    SavedWindow {
-                        tabs: vec!["https://win2.example/".into()],
-                    },
-                ],
-            }
+            SavedSession::from_windows(vec![
+                SavedWindow::new(vec![
+                    "https://example.com/".into(),
+                    "https://example.com".into(),
+                    "https://pending-only.example/page?x=1".into(),
+                ]),
+                SavedWindow::new(vec!["https://win2.example/".into()]),
+            ])
         );
 
-        // Multiplicity-aware merge: primary already has 1 copy of example.com, pending has 2 -> keep 1 extra copy.
-        let primary = SavedSession {
-            windows: vec![SavedWindow {
-                tabs: vec!["https://example.com".into(), "https://existing.example/a".into()],
-            }],
-        };
+        // Multiplicity-aware merge for pre-launch snapshot: primary already has 1 copy of example.com, pending has 2 -> keep 1 extra copy.
+        let primary = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://example.com".into(),
+            "https://existing.example/a".into(),
+        ])]);
         let merged = merge_saved_sessions(primary, loaded);
         assert_eq!(
             merged,
-            SavedSession {
-                windows: vec![
-                    SavedWindow {
-                        tabs: vec!["https://example.com".into(), "https://existing.example/a".into()],
-                    },
-                    SavedWindow {
-                        tabs: vec![
-                            "https://example.com".into(),
-                            "https://pending-only.example/page?x=1".into(),
-                        ],
-                    },
-                    SavedWindow {
-                        tabs: vec!["https://win2.example/".into()],
-                    },
-                ],
-            }
+            SavedSession::from_windows(vec![
+                SavedWindow::new(vec![
+                    "https://example.com".into(),
+                    "https://existing.example/a".into(),
+                ]),
+                SavedWindow::new(vec![
+                    "https://example.com".into(),
+                    "https://pending-only.example/page?x=1".into(),
+                ]),
+                SavedWindow::new(vec!["https://win2.example/".into()]),
+            ])
         );
+
+        // Unopened remainder merge: if 1 of 2 identical URLs opened and the 2nd failed/disconnected,
+        // the remainder preserves exact duplicate multiplicity AND merges back into the same window!
+        let primary_partial = SavedSession::from_windows(vec![SavedWindow::new(vec![
+            "https://dup.example/".into(),
+        ])]);
+        let remainder = SavedSession {
+            windows: vec![
+                SavedWindow {
+                    tabs: vec!["https://dup.example/".into(), "https://tail.example/".into()],
+                    merge_into_last_window: true,
+                },
+                SavedWindow::new(vec!["https://second-window.example/".into()]),
+            ],
+            failed_attempts: BTreeMap::from([("https://tail.example/".into(), 1)]),
+            is_unopened_remainder: true,
+        };
+        let merged_rem = merge_saved_sessions(primary_partial, remainder);
+        assert_eq!(
+            merged_rem.windows,
+            vec![
+                SavedWindow::new(vec![
+                    "https://dup.example/".into(),
+                    "https://dup.example/".into(),
+                    "https://tail.example/".into(),
+                ]),
+                SavedWindow::new(vec!["https://second-window.example/".into()]),
+            ]
+        );
+        assert_eq!(merged_rem.failed_attempts.get("https://tail.example/"), Some(&1));
 
         // read_saved_session_with_pending combines SNSS and pending file
         let sessions_dir = tmp.path().join("Default/Sessions");
