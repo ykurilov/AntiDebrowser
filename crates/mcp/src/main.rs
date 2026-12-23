@@ -1,6 +1,6 @@
 //! Stdio entrypoint for `antidebrowser-mcp` (stdout = JSON-RPC 2.0 only, stderr = logs).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io::BufRead;
 use std::time::Duration;
@@ -74,7 +74,7 @@ async fn write_jsonrpc_line<W: AsyncWrite + Unpin>(stdout: &mut W, reply: &str) 
 
 struct IncomingRequestInfo {
     id: Option<Value>,
-    cancel_on_stdin_eof: bool,
+    is_browser_open: bool,
 }
 
 fn is_browser_open_msg(msg: &Value) -> bool {
@@ -84,7 +84,7 @@ fn is_browser_open_msg(msg: &Value) -> bool {
 
 fn inspect_incoming_request(line: &str) -> IncomingRequestInfo {
     let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-        return IncomingRequestInfo { id: None, cancel_on_stdin_eof: false };
+        return IncomingRequestInfo { id: None, is_browser_open: false };
     };
     match msg {
         Value::Object(_) if msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => {
@@ -94,25 +94,84 @@ fn inspect_incoming_request(line: &str) -> IncomingRequestInfo {
                 .cloned();
             IncomingRequestInfo {
                 id,
-                cancel_on_stdin_eof: is_browser_open_msg(&msg),
+                is_browser_open: is_browser_open_msg(&msg),
             }
         }
         Value::Array(ref batch) => IncomingRequestInfo {
             id: None,
-            cancel_on_stdin_eof: batch.iter().any(is_browser_open_msg),
+            is_browser_open: batch.iter().any(is_browser_open_msg),
         },
-        _ => IncomingRequestInfo { id: None, cancel_on_stdin_eof: false },
+        _ => IncomingRequestInfo { id: None, is_browser_open: false },
     }
 }
 
-fn is_cancellation_for(line: &str, active_id: &Value) -> bool {
-    let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-        return false;
-    };
-    msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+fn canonical_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn extract_cancelled_request_id(line: &str) -> Option<Value> {
+    let msg = serde_json::from_str::<Value>(line.trim()).ok()?;
+    if msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
         && msg.get("id").is_none()
         && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-        && msg.pointer("/params/requestId") == Some(active_id)
+    {
+        msg.pointer("/params/requestId")
+            .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
+            .cloned()
+    } else {
+        None
+    }
+}
+
+fn is_control_or_notification_msg(msg: &Value) -> bool {
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    method == "ping" || method.starts_with("notifications/")
+}
+
+fn is_control_or_notification_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    match msg {
+        Value::Object(_) => is_control_or_notification_msg(&msg),
+        Value::Array(ref batch) => batch.iter().all(is_control_or_notification_msg),
+        _ => false,
+    }
+}
+
+fn has_non_control_pending_request(pending: &VecDeque<std::io::Result<String>>) -> bool {
+    pending.iter().any(|item| match item {
+        Ok(line) => !is_control_or_notification_line(line),
+        Err(_) => false,
+    })
+}
+
+fn cancel_pending_request(
+    pending: &mut VecDeque<std::io::Result<String>>,
+    cancelled_ids: &mut HashSet<String>,
+    cancel_id: &Value,
+) {
+    let mut removed = false;
+    pending.retain(|item| match item {
+        Ok(line) => {
+            if inspect_incoming_request(line).id.as_ref() == Some(cancel_id) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        }
+        Err(_) => true,
+    });
+    if !removed {
+        cancelled_ids.insert(canonical_id_key(cancel_id));
+    }
 }
 
 enum LineOutcome {
@@ -132,9 +191,34 @@ async fn run_stdio_loop_rx<W, S>(
 {
     tokio::pin!(stop_signal);
     let mut pending_lines: VecDeque<std::io::Result<String>> = VecDeque::new();
+    let mut cancelled_ids: HashSet<String> = HashSet::new();
     let mut stdin_eof = false;
 
     loop {
+        if !stdin_eof {
+            for _ in 0..STDIN_CHANNEL_CAPACITY {
+                match lines_rx.try_recv() {
+                    Ok(Ok(next_line)) => {
+                        if let Some(cancel_id) = extract_cancelled_request_id(&next_line) {
+                            cancel_pending_request(&mut pending_lines, &mut cancelled_ids, &cancel_id);
+                        } else {
+                            pending_lines.push_back(Ok(next_line));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        pending_lines.push_back(Err(err));
+                        stdin_eof = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        stdin_eof = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+        }
+
         let next = if let Some(queued) = pending_lines.pop_front() {
             Some(queued)
         } else if stdin_eof {
@@ -150,13 +234,28 @@ async fn run_stdio_loop_rx<W, S>(
         };
         match next {
             Some(Ok(line)) => {
+                if let Some(cancel_id) = extract_cancelled_request_id(&line) {
+                    cancel_pending_request(&mut pending_lines, &mut cancelled_ids, &cancel_id);
+                    continue;
+                }
                 let req_info = inspect_incoming_request(&line);
+                if req_info
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| cancelled_ids.remove(&canonical_id_key(id)))
+                {
+                    tracing::debug!("dropping queued request already cancelled by notifications/cancelled");
+                    continue;
+                }
                 let outcome = {
                     let handle_fut = server.handle_line(&line);
                     tokio::pin!(handle_fut);
+                    let mut active_cancelled = false;
                     loop {
                         tokio::select! {
-                            reply = &mut handle_fut => break LineOutcome::Completed(reply),
+                            reply = &mut handle_fut => {
+                                break LineOutcome::Completed(if active_cancelled { None } else { reply });
+                            }
                             signal = &mut stop_signal => {
                                 tracing::debug!(signal, "termination signal received during request; cancelling and shutting down");
                                 break LineOutcome::Interrupted;
@@ -164,9 +263,18 @@ async fn run_stdio_loop_rx<W, S>(
                             maybe_next = lines_rx.recv(), if !stdin_eof => {
                                 match maybe_next {
                                     Some(Ok(next_line)) => {
-                                        if req_info.id.as_ref().is_some_and(|id| is_cancellation_for(&next_line, id)) {
-                                            tracing::debug!("notifications/cancelled received; cancelling in-flight request");
-                                            break LineOutcome::CancelledByClient;
+                                        if let Some(cancel_id) = extract_cancelled_request_id(&next_line) {
+                                            if req_info.id.as_ref() == Some(&cancel_id) {
+                                                if req_info.is_browser_open {
+                                                    tracing::debug!("notifications/cancelled received; cancelling in-flight browser_open");
+                                                    break LineOutcome::CancelledByClient;
+                                                }
+                                                tracing::debug!("notifications/cancelled received for non-open request; finishing safely and suppressing reply");
+                                                active_cancelled = true;
+                                            } else {
+                                                cancel_pending_request(&mut pending_lines, &mut cancelled_ids, &cancel_id);
+                                            }
+                                            continue;
                                         }
                                         pending_lines.push_back(Ok(next_line));
                                     }
@@ -176,8 +284,8 @@ async fn run_stdio_loop_rx<W, S>(
                                     }
                                     None => {
                                         stdin_eof = true;
-                                        if req_info.cancel_on_stdin_eof && pending_lines.is_empty() {
-                                            tracing::debug!("stdin EOF received during browser_open; cancelling and shutting down");
+                                        if req_info.is_browser_open && !has_non_control_pending_request(&pending_lines) {
+                                            tracing::debug!("stdin EOF received during browser_open with no non-control requests queued; cancelling and shutting down");
                                             break LineOutcome::Interrupted;
                                         }
                                     }
@@ -796,6 +904,257 @@ mod tests {
             .find(|(r, _)| r == "POST /v1/profiles/p2/close")
             .and_then(|(_, b)| b["expected_request_id"].as_str())
             .expect("notifications/cancelled must cancel in-flight open with expected_request_id");
+        assert_eq!(close_req_id, open_req_id);
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn queued_request_cancelled_before_execution_by_notifications_cancelled() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-main-qcancel-{}", uuid::Uuid::new_v4()));
+        write_runtime_descriptor(&data_dir, &RuntimeDescriptor {
+            protocol: 1, app_version: "test".into(), generation: "g".repeat(64),
+            nonce: "n".repeat(64), port, pid: std::process::id(), started_at: 0, readiness: "ready".into(),
+        }).unwrap();
+
+        let routes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let open_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (routes_bg, open_bg) = (routes.clone(), open_seen.clone());
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (routes_c, open_c) = (routes_bg.clone(), open_bg.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let route = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    if route != "GET /v1/health" {
+                        routes_c.lock().unwrap().push(route.clone());
+                    }
+                    let body = match route.as_str() {
+                        "GET /v1/health" => json!({ "ok": true, "app_version": "test", "pid": 1, "generation": "g", "active_profiles": 0 }).to_string(),
+                        "GET /v1/profiles/p2/status" => json!({ "profile_id": "p2", "name": "P2", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string(),
+                        "POST /v1/profiles/p2/open" => {
+                            open_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            json!({ "profile_id": "p2", "name": "P2", "debug_port": null, "ws_url": "ws://127.0.0.1:1/x", "already_open": false, "owned_by_connection": true, "keep_open": false, "headless": true, "started_at": 55 }).to_string()
+                        }
+                        "GET /v1/profiles" => json!({ "profiles": [], "default_agent_profile_id": null }).to_string(),
+                        "POST /v1/profiles/p2/close" => json!({ "profile_id": "p2", "closed": true, "kept_open": false, "keep_open": false, "instance_changed": false }).to_string(),
+                        _ => json!({ "error": "not found", "code": "not_found" }).to_string(),
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (mut stdin_tx, stdin_rx) = io::duplex(4096);
+        let (mut stdout_rx, stdout_tx) = io::duplex(65536);
+        let req1 = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "antidebrowser_browser_open", "arguments": { "profile_id": "p2" } } });
+        stdin_tx.write_all(format!("{req1}\n").as_bytes()).await.unwrap();
+
+        let open_wait = open_seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if open_wait.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Queue req2 (profiles_list) and then cancel req2 while req1 is still running,
+            // followed by a real non-control request (tools/list, id=21) so stdin EOF does not abort req1.
+            let req2 = json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": { "name": "antidebrowser_profiles_list", "arguments": {} } });
+            let cancel2 = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 20 } });
+            let req3 = json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/list", "params": {} });
+            let _ = stdin_tx.write_all(format!("{req2}\n{cancel2}\n{req3}\n").as_bytes()).await;
+            drop(stdin_tx);
+        });
+
+        let mut server = McpServer::new(LocalApiBridge::new(data_dir.clone(), true));
+        run_stdio_loop(&mut server, stdin_rx, stdout_tx, std::future::pending::<&'static str>()).await;
+
+        let mut out = String::new();
+        stdout_rx.read_to_string(&mut out).await.unwrap();
+        let replies: Vec<Value> = out.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ids: Vec<i64> = replies.iter().filter_map(|v| v["id"].as_i64()).collect();
+        assert_eq!(ids, vec![1, 21], "cancelled queued request id=20 must be dropped before execution, got replies: {out}");
+        assert!(
+            !routes.lock().unwrap().iter().any(|r| r == "GET /v1/profiles"),
+            "cancelled queued profiles_list must NEVER execute against local API"
+        );
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn notifications_cancelled_does_not_abort_non_open_tool_mid_flight_but_suppresses_reply() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-main-nonopen-cancel-{}", uuid::Uuid::new_v4()));
+        write_runtime_descriptor(&data_dir, &RuntimeDescriptor {
+            protocol: 1, app_version: "test".into(), generation: "g".repeat(64),
+            nonce: "n".repeat(64), port, pid: std::process::id(), started_at: 0, readiness: "ready".into(),
+        }).unwrap();
+
+        let close_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen_bg, fin_bg) = (close_seen.clone(), close_finished.clone());
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (seen_c, fin_c) = (seen_bg.clone(), fin_bg.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let route = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    let body = match route.as_str() {
+                        "GET /v1/health" => json!({ "ok": true, "app_version": "test", "pid": 1, "generation": "g", "active_profiles": 0 }).to_string(),
+                        "GET /v1/profiles/p1/status" => json!({ "profile_id": "p1", "name": "P1", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string(),
+                        "POST /v1/profiles/p1/open" => json!({ "profile_id": "p1", "name": "P1", "debug_port": null, "ws_url": "ws://127.0.0.1:1/x", "already_open": false, "owned_by_connection": true, "keep_open": false, "headless": true, "started_at": 55 }).to_string(),
+                        "POST /v1/profiles/p1/close" => {
+                            seen_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            fin_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "profile_id": "p1", "closed": true, "kept_open": false, "keep_open": false, "instance_changed": false }).to_string()
+                        }
+                        _ => json!({ "error": "not found", "code": "not_found" }).to_string(),
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (mut stdin_tx, stdin_rx) = io::duplex(4096);
+        let (mut stdout_rx, stdout_tx) = io::duplex(65536);
+        let req_open = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "antidebrowser_browser_open", "arguments": { "profile_id": "p1" } } });
+        let req_close = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "antidebrowser_browser_close", "arguments": { "profile_id": "p1" } } });
+        stdin_tx.write_all(format!("{req_open}\n{req_close}\n").as_bytes()).await.unwrap();
+
+        let close_wait = close_seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if close_wait.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Cancel browser_close mid-flight, then query browser_status to verify MCP state stayed consistent.
+            let cancel_close = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 2 } });
+            let req_status = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "antidebrowser_browser_status", "arguments": {} } });
+            let _ = stdin_tx.write_all(format!("{cancel_close}\n{req_status}\n").as_bytes()).await;
+            drop(stdin_tx);
+        });
+
+        let mut server = McpServer::new(LocalApiBridge::new(data_dir.clone(), true));
+        run_stdio_loop(&mut server, stdin_rx, stdout_tx, std::future::pending::<&'static str>()).await;
+
+        assert!(close_finished.load(std::sync::atomic::Ordering::SeqCst), "browser_close must run to completion instead of aborting mid-flight");
+        let mut out = String::new();
+        stdout_rx.read_to_string(&mut out).await.unwrap();
+        let replies: Vec<Value> = out.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ids: Vec<i64> = replies.iter().filter_map(|v| v["id"].as_i64()).collect();
+        assert_eq!(ids, vec![1, 3], "reply for cancelled non-open request id=2 must be suppressed, got: {out}");
+        let status_text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+        let status_json: Value = serde_json::from_str(status_text).unwrap();
+        assert_eq!(status_json["owned_profiles"].as_array().unwrap().len(), 0, "browser_close must have completed cleanly and removed p1 from owned_profiles");
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_during_browser_open_with_only_ping_and_notifications_queued_cancels_immediately() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-main-eof-ping-{}", uuid::Uuid::new_v4()));
+        write_runtime_descriptor(&data_dir, &RuntimeDescriptor {
+            protocol: 1, app_version: "test".into(), generation: "g".repeat(64),
+            nonce: "n".repeat(64), port, pid: std::process::id(), started_at: 0, readiness: "ready".into(),
+        }).unwrap();
+
+        let routes: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let open_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (routes_bg, open_bg) = (routes.clone(), open_seen.clone());
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (routes_c, open_c) = (routes_bg.clone(), open_bg.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let route = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    let req_body: Value = req.split_once("\r\n\r\n")
+                        .and_then(|(_, b)| serde_json::from_str(b).ok())
+                        .unwrap_or(Value::Null);
+                    if route != "GET /v1/health" {
+                        routes_c.lock().unwrap().push((route.clone(), req_body));
+                    }
+                    let body = match route.as_str() {
+                        "GET /v1/health" => json!({ "ok": true, "app_version": "test", "pid": 1, "generation": "g", "active_profiles": 0 }).to_string(),
+                        "GET /v1/profiles/p2/status" => json!({ "profile_id": "p2", "name": "P2", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string(),
+                        "POST /v1/profiles/p2/open" => {
+                            open_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                        "POST /v1/profiles/p2/close" => json!({ "profile_id": "p2", "closed": true, "kept_open": false, "keep_open": false, "instance_changed": false }).to_string(),
+                        _ => json!({ "error": "not found", "code": "not_found" }).to_string(),
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (mut stdin_tx, stdin_rx) = io::duplex(4096);
+        let (_stdout_rx, stdout_tx) = io::duplex(4096);
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "antidebrowser_browser_open", "arguments": { "profile_id": "p2" } } });
+        stdin_tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+
+        let open_wait = open_seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if open_wait.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Send only ping + notification, then close stdin (EOF).
+            let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": {} });
+            let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} });
+            let _ = stdin_tx.write_all(format!("{ping}\n{notif}\n").as_bytes()).await;
+            drop(stdin_tx);
+        });
+
+        let mut server = McpServer::new(LocalApiBridge::new(data_dir.clone(), true));
+        let t0 = Instant::now();
+        let finished = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_stdio_loop(&mut server, stdin_rx, stdout_tx, std::future::pending::<&'static str>()),
+        ).await;
+        assert!(finished.is_ok(), "stdin EOF during browser_open with only ping/notifications queued must interrupt immediately");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        let recorded = routes.lock().unwrap().clone();
+        let open_req_id = recorded.iter()
+            .find(|(r, _)| r == "POST /v1/profiles/p2/open")
+            .and_then(|(_, b)| b["client_request_id"].as_str())
+            .expect("open must send client_request_id");
+        let close_req_id = recorded.iter()
+            .find(|(r, _)| r == "POST /v1/profiles/p2/close")
+            .and_then(|(_, b)| b["expected_request_id"].as_str())
+            .expect("shutdown after EOF must close in-flight non-keep_open profile p2 with expected_request_id");
         assert_eq!(close_req_id, open_req_id);
 
         srv_task.abort();

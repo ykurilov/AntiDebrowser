@@ -23,7 +23,7 @@ use url::form_urlencoded;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(3500);
 const HEALTH_RETRY_DELAY: Duration = Duration::from_millis(300);
 const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(30);
-const OPEN_PROFILE_TIMEOUT: Duration = Duration::from_secs(150);
+const OPEN_PROFILE_TIMEOUT: Duration = Duration::from_secs(180);
 const AUTOSTART_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn macos_launch_plan_prefers_direct_binary_and_process_comm_excludes_mcp() {
         assert_eq!(HEALTH_TIMEOUT, Duration::from_millis(3500));
-        assert_eq!(OPEN_PROFILE_TIMEOUT, Duration::from_secs(150));
+        assert_eq!(OPEN_PROFILE_TIMEOUT, Duration::from_secs(180));
 
         let root = std::env::temp_dir().join(format!("antidebrowser-mcp-launch-plan-{}", uuid::Uuid::new_v4()));
         let bundle = root.join("AntiDebrowser.app");
