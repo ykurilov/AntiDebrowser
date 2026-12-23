@@ -333,8 +333,8 @@ mod tests {
         }).unwrap();
 
         let routes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let p2_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (routes_bg, p2_bg) = (routes.clone(), p2_started.clone());
+        let p2_started_at = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (routes_bg, p2_bg) = (routes.clone(), p2_started_at.clone());
         let srv_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let (routes_c, p2_c) = (routes_bg.clone(), p2_bg.clone());
@@ -351,14 +351,19 @@ mod tests {
                     let body = match route.as_str() {
                         "GET /v1/health" => json!({ "ok": true, "app_version": "test", "pid": 1, "generation": "g", "active_profiles": 0 }).to_string(),
                         "GET /v1/profiles/p2/status" => {
-                            if p2_c.load(std::sync::atomic::Ordering::SeqCst) {
-                                json!({ "profile_id": "p2", "name": "P2", "state": "running", "debug_port": null, "ws_url": "ws://127.0.0.1:1/p2", "keep_open": false, "pid": 99, "headless": true, "started_at": 777 }).to_string()
+                            let sa = p2_c.load(std::sync::atomic::Ordering::SeqCst);
+                            if sa > 0 {
+                                json!({ "profile_id": "p2", "name": "P2", "state": "running", "debug_port": null, "ws_url": "ws://127.0.0.1:1/p2", "keep_open": false, "pid": 99, "headless": true, "started_at": sa }).to_string()
                             } else {
                                 json!({ "profile_id": "p2", "name": "P2", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string()
                             }
                         }
                         "POST /v1/profiles/p2/open" => {
-                            p2_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as i64;
+                            p2_c.store(now_ms + 5, std::sync::atomic::Ordering::SeqCst);
                             tokio::time::sleep(Duration::from_secs(30)).await;
                             return;
                         }
@@ -377,10 +382,10 @@ mod tests {
         stdin_tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
 
         let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<&'static str>();
-        let p2_wait = p2_started.clone();
+        let p2_wait = p2_started_at.clone();
         tokio::spawn(async move {
             for _ in 0..100 {
-                if p2_wait.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                if p2_wait.load(std::sync::atomic::Ordering::SeqCst) > 0 { break; }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let _ = sig_tx.send("SIGTERM");
