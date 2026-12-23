@@ -90,6 +90,7 @@ impl McpStdioClient {
             .env("ANTIDEBROWSER_DATA_DIR", data_dir)
             .env("ANTIDEBROWSER_NO_AUTOSTART", "1")
             .env("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN", "1")
+            .env("ANTIDEBROWSER_VAULT_TEST_KEY", "antidebrowser-live-mcp-test-vault-key")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -185,6 +186,7 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
 #[tokio::test]
 async fn live_mcp_end_to_end_against_real_chromium() {
     std::env::set_var("ANTIDEBROWSER_ALLOW_MOCK_KEYCHAIN", "1");
+    std::env::set_var("ANTIDEBROWSER_VAULT_TEST_KEY", "antidebrowser-live-mcp-test-vault-key");
     let data_dir = std::env::temp_dir().join(format!("antidebrowser-live-mcp-{}", Uuid::new_v4()));
     fs::create_dir_all(&data_dir).unwrap();
     if discover_runtimes(&data_dir, None).is_empty() {

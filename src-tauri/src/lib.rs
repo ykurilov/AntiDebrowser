@@ -219,7 +219,13 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
-        fn open_state(&self) -> AppState { AppState::open(self.0.clone()).expect("open AppState") }
+        fn open_state(&self) -> AppState {
+            static INIT_TEST_VAULT: std::sync::Once = std::sync::Once::new();
+            INIT_TEST_VAULT.call_once(|| {
+                std::env::set_var("ANTIDEBROWSER_VAULT_TEST_KEY", "antidebrowser-shell-test-vault-key");
+            });
+            AppState::open(self.0.clone()).expect("open AppState")
+        }
     }
     impl Drop for TempDataDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
