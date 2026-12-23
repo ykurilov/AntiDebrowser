@@ -3,7 +3,7 @@
 //! over the browser-level WebSocket, and captures fingerprints in an isolated background tab
 //! fulfilled locally via `Fetch.fulfillRequest` (0 bytes of external traffic).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{origin_matches_pattern, parse_origin_pattern_spec};
 use crate::models::{CredentialFillResult, CredentialRecord, ObservedFingerprint, UaChBrand};
-use crate::session_restore::SavedSession;
+use crate::session_restore::{normalize_url_for_dedup, SavedSession, SavedWindow};
 
 const PROBE_ORIGIN: &str = "https://fingerprint.antidebrowser.invalid/";
 const PROBE_URL: &str = "https://fingerprint.antidebrowser.invalid/?probe=1";
@@ -124,6 +124,14 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
     }
 }
 
+/// Result of restoring a saved session via CDP.
+/// `pending` holds the exact remainder of windows/tabs that could not be opened due to a
+/// CDP transport disconnect or timeout so the next launch can finish restoring them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionRestoreOutcome {
+    pub pending: SavedSession,
+}
+
 /// Ensures a Chromium instance launched with `--no-startup-window` has background page windows
 /// without stealing OS focus, restoring `saved_session` tabs when available or falling back to a
 /// single `about:blank` background window.
@@ -131,7 +139,7 @@ pub async fn ensure_background_window_via_cdp(
     debug_port: u16,
     saved_session: &SavedSession,
     timeout: Duration,
-) -> Result<(), CdpError> {
+) -> Result<SessionRestoreOutcome, CdpError> {
     let deadline = Instant::now() + timeout;
     let mut conn = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline).await?;
     let targets = conn.call("Target.getTargets", json!({}), None, deadline).await?;
@@ -139,7 +147,7 @@ pub async fn ensure_background_window_via_cdp(
 
     if saved_session.is_empty() {
         if !existing_pages.is_empty() {
-            return Ok(());
+            return Ok(SessionRestoreOutcome::default());
         }
         conn.call(
             "Target.createTarget",
@@ -148,19 +156,44 @@ pub async fn ensure_background_window_via_cdp(
             deadline,
         )
         .await?;
-        return Ok(());
+        return Ok(SessionRestoreOutcome::default());
     }
 
-    // If Chromium already has real non-blank pages open, never duplicate them.
-    if existing_pages.iter().any(|(_, url)| !is_blank_placeholder_url(url)) {
-        return Ok(());
+    // Partition existing pages into blank placeholders (eligible for cleanup once real tabs open)
+    // and a normalized URL multiset of non-blank pages (skipped to prevent duplicating already-open
+    // tabs without letting an unrelated extension welcome/changelog page cancel session restore).
+    let mut placeholder_ids = Vec::new();
+    let mut existing_counts: HashMap<String, usize> = HashMap::new();
+    for (id, url) in existing_pages {
+        if is_blank_placeholder_url(&url) {
+            placeholder_ids.push(id);
+        } else {
+            *existing_counts.entry(normalize_url_for_dedup(&url)).or_insert(0) += 1;
+        }
     }
-    let placeholder_ids: Vec<String> = existing_pages.into_iter().map(|(id, _)| id).collect();
+    let has_non_blank_pages = !existing_counts.is_empty();
 
     let mut created_any = false;
-    'outer: for window in &saved_session.windows {
+    let mut aborted = false;
+    let mut pending_windows: Vec<SavedWindow> = Vec::new();
+
+    for window in &saved_session.windows {
         let mut window_opened = false;
+        let mut remaining_in_window: Vec<String> = Vec::new();
         for url in &window.tabs {
+            let norm = normalize_url_for_dedup(url);
+            if let Some(count) = existing_counts.get_mut(&norm) {
+                if *count > 0 {
+                    *count -= 1;
+                    continue;
+                }
+            }
+
+            if aborted {
+                remaining_in_window.push(url.clone());
+                continue;
+            }
+
             let params = if !window_opened {
                 json!({ "url": url, "newWindow": true, "background": true })
             } else {
@@ -172,14 +205,28 @@ pub async fn ensure_background_window_via_cdp(
                     created_any = true;
                 }
                 Err(err @ (CdpError::WebSocket(_) | CdpError::Timeout(_))) => {
-                    tracing::warn!(debug_port, url = %url, error = %err, "aborting session restore due to CDP transport/timeout error");
-                    break 'outer;
+                    tracing::warn!(
+                        debug_port,
+                        url = %url,
+                        error = %err,
+                        "aborting session restore due to CDP transport/timeout error; preserving remaining tabs"
+                    );
+                    aborted = true;
+                    remaining_in_window.push(url.clone());
                 }
                 Err(err) => {
                     tracing::warn!(debug_port, url = %url, error = %err, "failed to restore saved tab via CDP; continuing");
                 }
             }
         }
+        if !remaining_in_window.is_empty() {
+            pending_windows.push(SavedWindow { tabs: remaining_in_window });
+        }
+    }
+
+    let pending = SavedSession { windows: pending_windows };
+    if aborted {
+        return Ok(SessionRestoreOutcome { pending });
     }
 
     if created_any {
@@ -188,10 +235,10 @@ pub async fn ensure_background_window_via_cdp(
                 .call("Target.closeTarget", json!({ "targetId": blank_id }), None, deadline)
                 .await;
         }
-        return Ok(());
+        return Ok(SessionRestoreOutcome { pending });
     }
 
-    if placeholder_ids.is_empty() {
+    if !has_non_blank_pages && placeholder_ids.is_empty() {
         conn.call(
             "Target.createTarget",
             json!({ "url": "about:blank", "newWindow": true, "background": true }),
@@ -200,7 +247,7 @@ pub async fn ensure_background_window_via_cdp(
         )
         .await?;
     }
-    Ok(())
+    Ok(SessionRestoreOutcome { pending })
 }
 
 /// Brings a profile's window to the foreground, recreating `chrome://newtab` when 0 pages exist.
@@ -1257,5 +1304,192 @@ mod tests {
         let creates4: Vec<_> = calls4.iter().filter(|c| c["method"] == "Target.createTarget").collect();
         assert_eq!(creates4.len(), 2);
         assert_eq!(creates4[1]["params"], json!({ "url": "about:blank", "newWindow": true, "background": true }));
+    }
+
+    #[tokio::test]
+    async fn audit5_extension_tab_does_not_cancel_restore_and_deduplicates_with_multiplicity() {
+        use crate::session_restore::SavedWindow;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_custom_cdp(
+            initial_targets: Value,
+            disconnect_after_create: Option<usize>,
+            stall_on_create: Option<usize>,
+        ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+            let (http, ws_l) = (
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
+            );
+            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = http.accept().await {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let body = json!({
+                        "Browser": "Chrome/155.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
+                    })
+                    .to_string();
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut calls = Vec::new();
+                let mut creates = 0usize;
+                if let Ok((stream, _)) = ws_l.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            calls.push(req.clone());
+                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                            let resp = match method {
+                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
+                                "Target.createTarget" => {
+                                    creates += 1;
+                                    if disconnect_after_create == Some(creates) {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    if stall_on_create == Some(creates) {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        break;
+                                    }
+                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                }
+                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(calls);
+            });
+            (http_port, rx)
+        }
+
+        // (a) Extension changelog tab + stray about:blank -> both saved tabs open, blank closed, extension tab NEVER closed
+        let saved_two = SavedSession {
+            windows: vec![SavedWindow {
+                tabs: vec!["https://example.com/".into(), "https://example.org/".into()],
+            }],
+        };
+        let (p1, rx1) = spawn_custom_cdp(
+            json!([
+                { "targetId": "ext-1", "type": "page", "url": "chrome-extension://abc/changelog.html" },
+                { "targetId": "blank-0", "type": "page", "url": "about:blank" }
+            ]),
+            None,
+            None,
+        )
+        .await;
+        let out1 = ensure_background_window_via_cdp(p1, &saved_two, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(out1.pending.is_empty());
+        let calls1 = rx1.await.unwrap();
+        let created1: Vec<&str> = calls1
+            .iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .filter_map(|c| c.pointer("/params/url").and_then(Value::as_str))
+            .collect();
+        assert_eq!(created1, vec!["https://example.com/", "https://example.org/"]);
+        assert!(calls1.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "blank-0"));
+        assert!(!calls1.iter().any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "ext-1"));
+
+        // (b) 1 of 2 duplicate URLs already open (without trailing slash) -> opens only the missing copies
+        let saved_dup = SavedSession {
+            windows: vec![SavedWindow {
+                tabs: vec![
+                    "https://example.com/".into(),
+                    "https://example.com/".into(),
+                    "https://other.example/page?q=1".into(),
+                ],
+            }],
+        };
+        let (p2, rx2) = spawn_custom_cdp(
+            json!([
+                { "targetId": "ext-1", "type": "page", "url": "chrome-extension://abc/changelog.html" },
+                { "targetId": "open-1", "type": "page", "url": "https://example.com" }
+            ]),
+            None,
+            None,
+        )
+        .await;
+        let out2 = ensure_background_window_via_cdp(p2, &saved_dup, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(out2.pending.is_empty());
+        let calls2 = rx2.await.unwrap();
+        let created2: Vec<&str> = calls2
+            .iter()
+            .filter(|c| c["method"] == "Target.createTarget")
+            .filter_map(|c| c.pointer("/params/url").and_then(Value::as_str))
+            .collect();
+        assert_eq!(created2, vec!["https://example.com/", "https://other.example/page?q=1"]);
+        assert!(!calls2.iter().any(|c| c["method"] == "Target.closeTarget"));
+
+        // (c) CDP disconnect midway returns exact un-restored remainder in `pending`
+        let saved_multi = SavedSession {
+            windows: vec![
+                SavedWindow {
+                    tabs: vec![
+                        "https://w1-a.example/".into(),
+                        "https://w1-b.example/".into(),
+                        "https://w1-c.example/".into(),
+                    ],
+                },
+                SavedWindow {
+                    tabs: vec!["https://w2-a.example/".into()],
+                },
+            ],
+        };
+        let (p3, _rx3) = spawn_custom_cdp(json!([]), Some(2), None).await;
+        let out3 = ensure_background_window_via_cdp(p3, &saved_multi, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            out3.pending,
+            SavedSession {
+                windows: vec![
+                    SavedWindow {
+                        tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
+                    },
+                    SavedWindow {
+                        tabs: vec!["https://w2-a.example/".into()],
+                    },
+                ],
+            }
+        );
+
+        // (d) CDP timeout midway returns exact un-restored remainder in `pending`
+        let (p4, _rx4) = spawn_custom_cdp(json!([]), None, Some(2)).await;
+        let out4 = ensure_background_window_via_cdp(p4, &saved_multi, Duration::from_millis(350))
+            .await
+            .unwrap();
+        assert_eq!(
+            out4.pending,
+            SavedSession {
+                windows: vec![
+                    SavedWindow {
+                        tabs: vec!["https://w1-b.example/".into(), "https://w1-c.example/".into()],
+                    },
+                    SavedWindow {
+                        tabs: vec!["https://w2-a.example/".into()],
+                    },
+                ],
+            }
+        );
     }
 }

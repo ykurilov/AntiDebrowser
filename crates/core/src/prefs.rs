@@ -212,6 +212,15 @@ pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPol
     }
     if policy.clear_tabs {
         remove_paths(user_data_dir, RESTORABLE_SESSION_PATHS, false, "close cleanup tabs");
+        let pending_path = user_data_dir.join(crate::session_restore::PENDING_RESTORE_FILENAME);
+        if let Err(err) = remove_path_strict(&pending_path) {
+            tracing::debug!(
+                path = %pending_path.display(),
+                context = "close cleanup tabs",
+                error = %err,
+                "post-stop cleanup failed"
+            );
+        }
     }
     if policy.clear_cookies {
         remove_paths(user_data_dir, CLOSE_CLEANUP_COOKIES_SQLITE, true, "close cleanup cookies");
@@ -584,5 +593,23 @@ mod tests {
             assert_eq!(fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(fs::metadata(&group).unwrap().permissions().mode() & 0o777, 0o640);
         }
+    }
+
+    #[test]
+    fn audit5_clear_tabs_removes_pending_restore_file() {
+        let tmp = TempDirGuard::new("clear-tabs-pending");
+        let root = tmp.path();
+        let pending_rel = crate::session_restore::PENDING_RESTORE_FILENAME;
+        touch(root, pending_rel, br#"{"windows":[{"tabs":["https://example.com/"]}]}"#);
+        touch(root, "Default/Sessions/Session_1", b"SNSS");
+
+        // Unrelated cleanup category must keep pending restore file intact
+        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_history: true, ..Default::default() });
+        assert!(root.join(pending_rel).is_file());
+
+        // clear_tabs must remove pending restore file along with Chromium sessions
+        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_tabs: true, ..Default::default() });
+        assert!(!root.join(pending_rel).exists());
+        assert!(!root.join("Default/Sessions").exists());
     }
 }
