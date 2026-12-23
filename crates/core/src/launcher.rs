@@ -4239,7 +4239,7 @@ mod tests {
         let tmp = TempDirGuard::new("audit6-req-id");
         let store = Arc::new(Store::open_in_memory().unwrap());
         let spawned_flag = tmp.path().join("chromium_was_spawned");
-        let fake_chrome = tmp.path().join("fake-chrome");
+        let fake_chrome = tmp.path().join(if cfg!(windows) { "fake-chrome.cmd" } else { "fake-chrome" });
         #[cfg(unix)]
         {
             std::fs::write(
@@ -4252,6 +4252,17 @@ mod tests {
             .unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                &fake_chrome,
+                format!(
+                    "@if \"%~1\"==\"--version\" (echo Chromium 136.0.0.1 & exit /b 0)\r\n@if \"%~1\"==\"--help\" (exit /b 0)\r\n@type nul > \"{}\"\r\n@exit /b 1\r\n",
+                    spawned_flag.display()
+                ),
+            )
+            .unwrap();
         }
         store
             .save_settings(&AppSettings {
