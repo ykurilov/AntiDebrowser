@@ -306,9 +306,12 @@ export const mockApi = {
     };
   },
 
-  async checkProxySpec(proxy: T.ProxySpec, profileId?: string | null): Promise<T.ProxyCheckCommandResponse> {
+  async checkProxySpec(proxy: T.ProxySpec | null, profileId?: string | null): Promise<T.ProxyCheckCommandResponse> {
     await delay(220);
-    const fail = proxy.host.includes("402") || proxy.host.includes("brightgate");
+    const p = profileId ? profiles.find((x) => x.id === profileId) : undefined;
+    const effective = proxy ?? p?.proxy ?? null;
+    if (!effective) throw new Error("Укажите адрес прокси или профиль для проверки");
+    const fail = effective.host.includes("402") || effective.host.includes("brightgate");
     const res: T.ProxyCheckResult = fail
       ? {
           status: "failed", failure_reason: "payment_required", diagnostic_message: "HTTP 402: закончился баланс трафика.",
@@ -316,14 +319,13 @@ export const mockApi = {
           attempts: [{ ok: false, exit_ip: null, latency_ms: 112, failure_reason: "payment_required", http_status: 402, error_detail: "402" }],
         }
       : mkCheckOk(sgGeo, 48);
-    const p = profileId ? profiles.find((x) => x.id === profileId) : undefined;
     const matches = Boolean(
       p?.proxy &&
-      p.proxy.scheme === proxy.scheme &&
-      p.proxy.host === proxy.host &&
-      p.proxy.port === proxy.port &&
-      p.proxy.username === proxy.username &&
-      p.proxy.password === proxy.password,
+      p.proxy.scheme === effective.scheme &&
+      p.proxy.host === effective.host &&
+      p.proxy.port === effective.port &&
+      p.proxy.username === effective.username &&
+      (p.proxy.password ?? "") === (effective.password ?? ""),
     );
     if (p && matches) { p.last_proxy_check = res; p.proxy_error = fail ? res.diagnostic_message : null; }
     return clone({ ...res, persisted: matches });

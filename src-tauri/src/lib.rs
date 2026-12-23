@@ -205,7 +205,7 @@ mod tests {
         AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialUpdateInput,
         DomainPacingRule, FingerprintVerdict, LaunchRecord, ObservedFingerprint, PacingConfig,
         PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
-        ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
+        ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme,
         ProxyStatus, RedactedString, ThemePreference, WebRtcPolicy,
     };
     use antidebrowser_core::store::ProfileListFilter;
@@ -496,14 +496,8 @@ mod tests {
         let tmp = TempDataDir::new("proxy-check-race");
         let state = tmp.open_state();
 
-        let proxy_a = ProxySpec {
-            scheme: ProxyScheme::Socks5, host: "198.51.100.1".into(), port: 1080,
-            username: "u1".into(), password: RedactedString::new("p1"),
-        };
-        let proxy_b = ProxySpec {
-            scheme: ProxyScheme::Socks5, host: "198.51.100.2".into(), port: 1080,
-            username: "u2".into(), password: RedactedString::new("p2"),
-        };
+        let proxy_a = commands::parse_proxy_input("socks5://u1:p1@198.51.100.1:1080".into(), None).unwrap();
+        let proxy_b = commands::parse_proxy_input("socks5://u2:p2@198.51.100.2:1080".into(), None).unwrap();
         let working = ProxyCheckResult {
             status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
             exit_ip: Some("203.0.113.10".into()), direct_ip: Some("192.0.2.1".into()),

@@ -108,7 +108,7 @@ export const api = {
 
   parseProxyInput: (raw: string, defaultScheme: T.ProxyScheme = "socks5") =>
     call<T.ProxySpec>("parse_proxy_input", { raw, defaultScheme }, () => mockApi.parseProxyInput(raw, defaultScheme)),
-  checkProxySpec: (proxy: T.ProxySpec, profileId?: string | null) =>
+  checkProxySpec: (proxy: T.ProxySpec | null, profileId?: string | null) =>
     call<T.ProxyCheckCommandResponse>("check_proxy_spec", { proxy, profileId: profileId ?? null }, () => mockApi.checkProxySpec(proxy, profileId)),
 
   async checkLocaleTimezoneMismatch(locale: string, timezone: string): Promise<string | null> {
@@ -172,9 +172,9 @@ export const api = {
   async pickFile(options: { title: string; directory?: boolean; extensions?: string[]; filterName?: string }): Promise<string | null> {
     if (!isTauriRuntime()) {
       const sample = options.directory
-        ? "/Users/yury/Extensions/MyCustomExtension"
+        ? "/Users/example/Extensions/MyCustomExtension"
         : options.extensions?.includes("zip")
-          ? "/Users/yury/Downloads/DarkReader-MV3.zip"
+          ? "/Users/example/Downloads/DarkReader-MV3.zip"
           : options.extensions?.includes("exe")
             ? "C:\\Program Files\\Chromium\\chrome.exe"
             : "/Applications/Chromium.app/Contents/MacOS/Chromium";

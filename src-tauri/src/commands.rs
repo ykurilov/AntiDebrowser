@@ -246,7 +246,12 @@ async fn emit_keep_open(app: &AppHandle, state: &AppState, profile_id: &str, kee
 }
 
 pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayload, CommandError> {
-    let profiles = state.store.list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?;
+    let profiles = state
+        .store
+        .list_profiles(&ProfileListFilter { include_trashed: true, ..Default::default() })?
+        .into_iter()
+        .map(|p| p.redacted_for_ui())
+        .collect();
     let runtime_views = state.launcher.runtime_views().await;
     let groups = state.store.list_groups()?;
     let extensions = list_extensions_reconciled(state)?;
@@ -270,7 +275,7 @@ pub(crate) async fn update_profile_impl(
     } else {
         None
     };
-    Ok(state.store.update_profile(profile_id, patch)?)
+    Ok(state.store.update_profile(profile_id, patch)?.redacted_for_ui())
 }
 
 pub(crate) async fn trash_profile_impl(state: &AppState, profile_id: &str) -> Result<Profile, CommandError> {
@@ -279,13 +284,13 @@ pub(crate) async fn trash_profile_impl(state: &AppState, profile_id: &str) -> Re
     if state.launcher.is_profile_busy(profile_id).await {
         return Err(CommandError::msg("Сначала остановите профиль перед перемещением в корзину"));
     }
-    Ok(state.store.trash_profile(profile_id)?)
+    Ok(state.store.trash_profile(profile_id)?.redacted_for_ui())
 }
 
 pub(crate) async fn restore_profile_impl(state: &AppState, profile_id: &str) -> Result<Profile, CommandError> {
     let lock = state.launcher.get_profile_lock(profile_id);
     let _guard = lock.lock().await;
-    Ok(state.store.restore_profile(profile_id)?)
+    Ok(state.store.restore_profile(profile_id)?.redacted_for_ui())
 }
 
 pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Result<(), CommandError> {
@@ -310,7 +315,7 @@ pub(crate) async fn clone_profile_impl(
     } else {
         (None, false)
     };
-    Ok(state.store.clone_profile(profile_id, new_name, mode, &state.profiles_root(), is_running, state.active_chromium_major(), host_cores())?)
+    Ok(state.store.clone_profile(profile_id, new_name, mode, &state.profiles_root(), is_running, state.active_chromium_major(), host_cores())?.redacted_for_ui())
 }
 
 pub(crate) fn generate_fingerprint_preview_impl(
@@ -714,12 +719,17 @@ pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayloa
 
 #[tauri::command]
 pub fn list_profiles(state: State<'_, AppState>, filter: Option<ProfileListFilter>) -> Result<Vec<Profile>, CommandError> {
-    Ok(state.store.list_profiles(&filter.unwrap_or_default())?)
+    Ok(state
+        .store
+        .list_profiles(&filter.unwrap_or_default())?
+        .into_iter()
+        .map(|p| p.redacted_for_ui())
+        .collect())
 }
 
 #[tauri::command]
 pub fn create_profile(state: State<'_, AppState>, input: ProfileCreateInput) -> Result<Profile, CommandError> {
-    Ok(state.store.create_profile(input, state.active_chromium_major(), host_cores())?)
+    Ok(state.store.create_profile(input, state.active_chromium_major(), host_cores())?.redacted_for_ui())
 }
 
 #[tauri::command]
@@ -751,7 +761,7 @@ pub async fn clone_profile(state: State<'_, AppState>, profile_id: String, new_n
 
 #[tauri::command]
 pub async fn set_keep_open(app: AppHandle, state: State<'_, AppState>, profile_id: String, keep_open: bool) -> Result<Profile, CommandError> {
-    let updated = state.store.set_keep_open(&profile_id, keep_open)?;
+    let updated = state.store.set_keep_open(&profile_id, keep_open)?.redacted_for_ui();
     emit_keep_open(&app, &state, &profile_id, updated.keep_open).await;
     Ok(updated)
 }
@@ -785,7 +795,11 @@ pub fn generate_fingerprint_preview(state: State<'_, AppState>, platform_os: Pla
 #[tauri::command]
 pub async fn capture_profile_fingerprint(state: State<'_, AppState>, profile_id: String) -> Result<FingerprintAttestationPayload, CommandError> {
     let (observed, verdict) = state.launcher.capture_and_attest_fingerprint(&profile_id).await?;
-    let profile = state.store.get_profile(&profile_id)?.ok_or_else(|| CommandError::msg(format!("Профиль '{profile_id}' не найден")))?;
+    let profile = state
+        .store
+        .get_profile(&profile_id)?
+        .ok_or_else(|| CommandError::msg(format!("Профиль '{profile_id}' не найден")))?
+        .redacted_for_ui();
     Ok(FingerprintAttestationPayload { observed, verdict, profile })
 }
 
@@ -797,10 +811,38 @@ pub fn parse_proxy_input(raw: String, default_scheme: Option<ProxyScheme>) -> Re
 #[tauri::command]
 pub async fn check_proxy_spec(
     state: State<'_, AppState>,
-    proxy: ProxySpec,
+    proxy: Option<ProxySpec>,
     profile_id: Option<String>,
 ) -> Result<ProxyCheckCommandResponse, CommandError> {
-    let mut result = proxy::check_proxy(&proxy, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
+    let pid = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let effective_proxy = match proxy {
+        Some(spec) if spec.password.is_empty() && spec.has_password => {
+            let stored = pid
+                .map(|id| state.store.get_profile(id))
+                .transpose()?
+                .flatten()
+                .and_then(|p| p.proxy)
+                .filter(|s| {
+                    s.scheme == spec.scheme
+                        && s.host == spec.host
+                        && s.port == spec.port
+                        && s.username == spec.username
+                });
+            stored.ok_or_else(|| {
+                CommandError::msg("Не удалось найти сохранённый пароль прокси; введите прокси заново")
+            })?
+        }
+        Some(spec) => spec,
+        None => {
+            let id = pid.ok_or_else(|| CommandError::msg("Укажите адрес прокси или профиль для проверки"))?;
+            state
+                .store
+                .get_profile(id)?
+                .and_then(|p| p.proxy)
+                .ok_or_else(|| CommandError::msg(format!("У профиля '{id}' не настроен прокси")))?
+        }
+    };
+    let mut result = proxy::check_proxy(&effective_proxy, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
     if let Some(ref mut geo) = result.geo {
         geo.locale = Some(
             geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -808,8 +850,8 @@ pub async fn check_proxy_spec(
                 .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
         );
     }
-    let persisted = if let Some(pid) = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        persist_proxy_check_if_unchanged(&state, pid, &proxy, &result)?
+    let persisted = if let Some(pid) = pid {
+        persist_proxy_check_if_unchanged(&state, pid, &effective_proxy, &result)?
     } else {
         false
     };
