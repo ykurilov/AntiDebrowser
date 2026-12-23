@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>AntiDebrowser needs access to your microphone when websites you visit request audio input.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>AntiDebrowser needs access to your camera when websites you visit request video input.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>AntiDebrowser needs access to your location when websites you visit request geolocation.</string>
+  <key>NSLocationUsageDescription</key>
+  <string>AntiDebrowser needs access to your location when websites you visit request geolocation.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>AntiDebrowser needs access to Bluetooth when websites you visit request Web Bluetooth devices.</string>
+  <key>NSBluetoothPeripheralUsageDescription</key>
+  <string>AntiDebrowser needs access to Bluetooth peripherals when websites you visit request device access.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>AntiDebrowser needs access to devices on your local network when websites you visit connect to local services or cast media.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>AntiDebrowser needs screen recording permission when websites you visit request screen sharing.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>AntiDebrowser needs system audio capture permission when websites you visit request tab or screen audio sharing.</string>
+  <key>NSWebBrowserPublicKeyCredentialUsageDescription</key>
+  <string>AntiDebrowser needs access to passkeys and security keys when websites you visit request WebAuthn authentication.</string>
+</dict>
+</plist>
