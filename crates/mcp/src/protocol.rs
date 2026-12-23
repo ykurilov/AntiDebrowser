@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antidebrowser_core::credentials::normalize_domain_pattern;
@@ -71,10 +72,17 @@ struct SavedTabState {
 #[derive(Debug, Clone)]
 struct InFlightOpen {
     target: String,
+    request_id: String,
     pre_status_known: bool,
     pre_running: bool,
     pre_keep_open: bool,
-    requested_at_ms: i64,
+}
+
+static OPEN_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_open_request_id() -> String {
+    let counter = OPEN_REQUEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    format!("mcp-{}-{}-{}", std::process::id(), now_epoch_ms(), counter)
 }
 
 enum BrowserToolError {
@@ -228,7 +236,7 @@ impl McpServer {
             let saved = saved_states.remove(&pid);
             let mut bridge = base_bridge.clone();
             close_futs.push(async move {
-                let (remaining_session, tabs_handled, instance_already_changed) =
+                let (remaining_session, tabs_handled, instance_already_changed, _remaining_tabs) =
                     close_owned_tabs_for_closing_profile(&mut bridge, &pid, started_at, session, saved.as_ref()).await;
                 if instance_already_changed {
                     return;
@@ -248,7 +256,7 @@ impl McpServer {
 
         let inflight_fut = async move {
             let Some(inflight) = in_flight_open else { return };
-            if !inflight.pre_status_known || inflight.pre_keep_open || inflight.pre_running {
+            if inflight.pre_keep_open || inflight.pre_running {
                 return;
             }
             let canonical_guess = profile_aliases
@@ -258,18 +266,14 @@ impl McpServer {
             if closing_ids.contains(canonical_guess) {
                 return;
             }
+            tracing::debug!(
+                target = %inflight.target,
+                request_id = %inflight.request_id,
+                pre_status_known = inflight.pre_status_known,
+                "cancelling in-flight browser_open via expected_request_id"
+            );
             let mut bridge = base_bridge.clone();
-            let Ok(st) = bridge.profile_status(&inflight.target).await else { return };
-            if st.keep_open || closing_ids.contains(&st.profile_id) {
-                return;
-            }
-            if matches!(st.state.as_str(), "running" | "starting") {
-                let Some(sa) = st.started_at else { return };
-                if sa < inflight.requested_at_ms {
-                    return;
-                }
-                let _ = bridge.close_profile_if_instance(&st.profile_id, sa).await;
-            }
+            let _ = bridge.close_profile_if_request(&inflight.target, &inflight.request_id).await;
         };
 
         tokio::join!(join_all(close_futs), inflight_fut);
@@ -354,27 +358,37 @@ impl McpServer {
                 let id = req_str(&args, "profile_id")?;
                 let res = self.bridge.delete_profile(id).await;
                 let val = self.map_bridge(id, res).await?;
-                let canonical = val.get("profile_id").and_then(Value::as_str).unwrap_or(id);
-                self.owned_profiles.remove(canonical);
-                self.profile_meta.remove(canonical);
-                self.saved_tab_states.remove(canonical);
-                self.profile_last_action_at.remove(canonical);
-                self.credential_origins.retain(|(p, _), _| p != canonical);
-                if self.selected_profile_id.as_deref() == Some(canonical) { self.selected_profile_id = None; }
+                let canonical = val.get("profile_id").and_then(Value::as_str).unwrap_or(id).to_owned();
+                self.forget_session(&canonical).await;
+                if id != canonical {
+                    self.forget_session(id).await;
+                }
+                self.owned_profiles.remove(&canonical);
+                self.profile_meta.remove(&canonical);
+                self.saved_tab_states.remove(&canonical);
+                self.profile_last_action_at.remove(&canonical);
+                self.credential_origins.retain(|(p, _), _| p != &canonical);
+                self.profile_aliases.retain(|_, v| v != &canonical);
+                if self.selected_profile_id.as_deref() == Some(canonical.as_str()) { self.selected_profile_id = None; }
                 Ok(tool_json_result(&val))
             }
             "antidebrowser_browser_open" => {
                 let target = profile_target(&args, None);
                 let pre_status = self.bridge.profile_status(&target).await.ok();
-                let requested_at_ms = now_epoch_ms();
+                let request_id = next_open_request_id();
                 self.in_flight_open = Some(InFlightOpen {
                     target: pre_status.as_ref().map(|s| s.profile_id.clone()).unwrap_or_else(|| target.clone()),
+                    request_id: request_id.clone(),
                     pre_status_known: pre_status.is_some(),
                     pre_running: pre_status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "running" | "starting")),
                     pre_keep_open: pre_status.as_ref().is_some_and(|s| s.keep_open),
-                    requested_at_ms,
                 });
-                let res = self.bridge.open_profile(&target, opt_bool(&args, "headless").unwrap_or(false), opt_bool(&args, "sync_geoip").unwrap_or(false)).await;
+                let res = self.bridge.open_profile_with_request_id(
+                    &target,
+                    opt_bool(&args, "headless").unwrap_or(false),
+                    opt_bool(&args, "sync_geoip").unwrap_or(false),
+                    Some(&request_id),
+                ).await;
                 self.in_flight_open = None;
                 let opened = self.map_bridge(&target, res).await?;
                 self.record_alias(&target, &opened.profile_id);
@@ -465,7 +479,47 @@ impl McpServer {
             }
             "antidebrowser_browser_close" => {
                 let target = profile_target(&args, self.selected_profile_id.as_deref());
-                let res = match self.lookup_started_at(&target) {
+                let expected_sa = self.lookup_started_at(&target);
+                let canonical_guess = {
+                    let trimmed = target.trim();
+                    self.profile_aliases.get(trimmed).cloned().unwrap_or_else(|| trimmed.to_owned())
+                };
+                let known_keep_open = self.profile_meta.get(&canonical_guess).is_some_and(|m| m.keep_open);
+                let mut pre_remaining_owned_tabs: Vec<String> = Vec::new();
+                let mut pre_tabs_handled = false;
+                if !known_keep_open {
+                    if let Some(sa) = expected_sa {
+                        let has_owned = self.sessions.get(&canonical_guess).is_some_and(|s| !s.owned_tab_ids().is_empty())
+                            || self.saved_tab_states.get(&canonical_guess).is_some_and(|sv| !sv.owned_tab_ids.is_empty());
+                        if has_owned {
+                            let live_session = self.sessions.remove(&canonical_guess);
+                            if let Some(ref s) = live_session {
+                                if let Some(ts) = s.last_action_at() { self.record_profile_action_at(&canonical_guess, ts); }
+                            }
+                            let saved_snapshot = self.saved_tab_states.get(&canonical_guess).cloned();
+                            let mut pre_bridge = self.bridge.clone_no_autostart();
+                            let (remaining_session, tabs_handled, instance_already_changed, remaining_tabs) =
+                                close_owned_tabs_for_closing_profile(&mut pre_bridge, &canonical_guess, sa, live_session, saved_snapshot.as_ref()).await;
+                            if let Some(s) = remaining_session {
+                                self.sessions.insert(canonical_guess.clone(), s);
+                            }
+                            pre_tabs_handled = tabs_handled;
+                            if tabs_handled && !instance_already_changed {
+                                if remaining_tabs.is_empty() {
+                                    self.saved_tab_states.remove(&canonical_guess);
+                                } else {
+                                    pre_remaining_owned_tabs = remaining_tabs;
+                                    self.saved_tab_states.insert(canonical_guess.clone(), SavedTabState {
+                                        started_at: Some(sa),
+                                        active_target_id: None,
+                                        owned_tab_ids: pre_remaining_owned_tabs.iter().cloned().collect(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                let res = match expected_sa {
                     Some(sa) => self.bridge.close_profile_if_instance(&target, sa).await,
                     None => self.bridge.close_profile(&target).await,
                 };
@@ -473,36 +527,40 @@ impl McpServer {
                 let canonical = closed.profile_id.clone();
                 let mut remaining_owned_tabs: Vec<String> = Vec::new();
                 if !closed.closed && !closed.instance_changed {
-                    let live_session = self.sessions.remove(&canonical);
-                    if let Some(ref s) = live_session {
-                        if let Some(ts) = s.last_action_at() { self.record_profile_action_at(&canonical, ts); }
-                    }
-                    let saved_state = self.saved_tab_states.remove(&canonical);
-                    let fallback_sa = self.profile_meta.get(&canonical).and_then(|m| m.started_at)
-                        .or_else(|| saved_state.as_ref().and_then(|s| s.started_at))
-                        .or_else(|| self.owned_profiles.get(&canonical).copied());
-                    if let Some(mut s) = live_session {
-                        if let Some(saved) = saved_state {
-                            let mut merged = s.owned_tab_ids().clone();
-                            merged.extend(saved.owned_tab_ids);
-                            s.set_owned_tab_ids_raw(merged);
+                    if pre_tabs_handled && canonical == canonical_guess && !self.sessions.contains_key(&canonical) && self.saved_tab_states.get(&canonical).is_none_or(|sv| sv.owned_tab_ids.is_empty()) {
+                        remaining_owned_tabs = pre_remaining_owned_tabs;
+                    } else {
+                        let live_session = self.sessions.remove(&canonical);
+                        if let Some(ref s) = live_session {
+                            if let Some(ts) = s.last_action_at() { self.record_profile_action_at(&canonical, ts); }
                         }
-                        remaining_owned_tabs = s.close_owned_tabs().await;
-                        s.disconnect().await;
-                    } else if let Some(saved) = saved_state {
-                        if !saved.owned_tab_ids.is_empty() {
-                            let mut bridge = self.bridge.clone_no_autostart();
-                            remaining_owned_tabs = close_saved_tabs_guarded(&mut bridge, &canonical, saved.started_at.or(fallback_sa), saved.owned_tab_ids).await;
+                        let saved_state = self.saved_tab_states.remove(&canonical);
+                        let fallback_sa = self.profile_meta.get(&canonical).and_then(|m| m.started_at)
+                            .or_else(|| saved_state.as_ref().and_then(|s| s.started_at))
+                            .or_else(|| self.owned_profiles.get(&canonical).copied());
+                        if let Some(mut s) = live_session {
+                            if let Some(saved) = saved_state {
+                                let mut merged = s.owned_tab_ids().clone();
+                                merged.extend(saved.owned_tab_ids);
+                                s.set_owned_tab_ids_raw(merged);
+                            }
+                            remaining_owned_tabs = s.close_owned_tabs().await;
+                            s.disconnect().await;
+                        } else if let Some(saved) = saved_state {
+                            if !saved.owned_tab_ids.is_empty() {
+                                let mut bridge = self.bridge.clone_no_autostart();
+                                remaining_owned_tabs = close_saved_tabs_guarded(&mut bridge, &canonical, saved.started_at.or(fallback_sa), saved.owned_tab_ids).await;
+                            }
                         }
-                    }
-                    remaining_owned_tabs.sort();
-                    remaining_owned_tabs.dedup();
-                    if !remaining_owned_tabs.is_empty() {
-                        self.saved_tab_states.insert(canonical.clone(), SavedTabState {
-                            started_at: fallback_sa,
-                            active_target_id: None,
-                            owned_tab_ids: remaining_owned_tabs.iter().cloned().collect(),
-                        });
+                        remaining_owned_tabs.sort();
+                        remaining_owned_tabs.dedup();
+                        if !remaining_owned_tabs.is_empty() {
+                            self.saved_tab_states.insert(canonical.clone(), SavedTabState {
+                                started_at: fallback_sa,
+                                active_target_id: None,
+                                owned_tab_ids: remaining_owned_tabs.iter().cloned().collect(),
+                            });
+                        }
                     }
                 } else if let Some(mut s) = self.sessions.remove(&canonical) {
                     if let Some(ts) = s.last_action_at() { self.record_profile_action_at(&canonical, ts); }
@@ -936,10 +994,16 @@ impl McpServer {
         let pid = self.selected_profile_id.clone().ok_or_else(|| {
             "no browser profile selected; call antidebrowser_browser_open or antidebrowser_browser_select first".to_owned()
         })?;
+        let prev_active_target_id = self.sessions.get(&pid)
+            .and_then(|s| s.active_target_id().map(str::to_owned))
+            .or_else(|| self.saved_tab_states.get(&pid).and_then(|s| s.active_target_id.clone()));
+        let prev_started_at = self.profile_meta.get(&pid).and_then(|m| m.started_at)
+            .or_else(|| self.saved_tab_states.get(&pid).and_then(|s| s.started_at))
+            .or_else(|| self.owned_profiles.get(&pid).copied());
         let status_res = self.bridge.profile_status(&pid).await;
         let mut effective_status = self.map_bridge(&pid, status_res).await?;
         self.record_alias(&effective_status.name, &effective_status.profile_id);
-        self.reconcile_profile_ownership(&pid, effective_status.started_at, effective_status.keep_open).await;
+        let mut instance_changed = self.reconcile_profile_ownership(&pid, effective_status.started_at, effective_status.keep_open).await;
         if let Some(meta) = self.profile_meta.get_mut(&pid) {
             meta.keep_open = effective_status.keep_open;
             if effective_status.started_at.is_some() { meta.started_at = effective_status.started_at; }
@@ -966,7 +1030,9 @@ impl McpServer {
                 Err(CdpSessionError::Connection(_) | CdpSessionError::WebSocket(_)) => {
                     let st_res = self.bridge.profile_status(&pid).await;
                     let st = self.map_bridge(&pid, st_res).await?;
-                    self.reconcile_profile_ownership(&pid, st.started_at, st.keep_open).await;
+                    if self.reconcile_profile_ownership(&pid, st.started_at, st.keep_open).await {
+                        instance_changed = true;
+                    }
                     if st.state != "running" { return Err(format!("profile '{pid}' is no longer running")); }
                     let s = CdpBrowserSession::connect(st.ws_url.as_deref().unwrap_or(""), st.debug_port).await.map_err(|e| e.to_string())?;
                     effective_status = st;
@@ -991,25 +1057,27 @@ impl McpServer {
                 started_at: effective_started_at,
             });
 
-            let restore_err = if let Some(saved) = saved {
-                let same_instance = match (saved.started_at, effective_status.started_at) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                };
-                if !same_instance {
-                    saved.active_target_id.map(|tid| {
+            let restarted = instance_changed || match (prev_started_at, effective_status.started_at) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            let restore_err = if restarted {
+                prev_active_target_id
+                    .or_else(|| saved.and_then(|s| s.active_target_id))
+                    .map(|tid| {
                         format!("browser for profile '{pid}' restarted and previously active tab '{tid}' no longer exists; open or select a tab with browser_tabs before continuing")
                     })
-                } else {
-                    match session.restore_and_verify_tab_state(saved.active_target_id, saved.owned_tab_ids).await {
-                        Ok(()) => None,
-                        Err(CdpSessionError::TabNotFound(tid)) => Some(format!(
-                            "CDP reconnected to profile '{pid}', but previously active tab '{tid}' no longer exists (tab closed or browser restarted); open or select a tab with browser_tabs before continuing"
-                        )),
-                        Err(e) => Some(e.to_string()),
-                    }
+            } else if let Some(saved) = saved {
+                match session.restore_and_verify_tab_state(saved.active_target_id, saved.owned_tab_ids).await {
+                    Ok(()) => None,
+                    Err(CdpSessionError::TabNotFound(tid)) => Some(format!(
+                        "CDP reconnected to profile '{pid}', but previously active tab '{tid}' no longer exists (tab closed or browser restarted); open or select a tab with browser_tabs before continuing"
+                    )),
+                    Err(e) => Some(e.to_string()),
                 }
-            } else { None };
+            } else {
+                None
+            };
 
             self.sessions.insert(pid.clone(), session);
             if let Some(msg) = restore_err {
@@ -1060,34 +1128,34 @@ async fn close_saved_tabs_on_status(
 
 /// Closes agent-owned tabs on an owned non-`keep_open` profile before `close_profile_if_instance`
 /// so Chromium does not record agent tabs in `Default/Sessions/Session_*`.
-/// Returns `(remaining_session, tabs_handled, instance_already_changed)`.
+/// Returns `(remaining_session, tabs_handled, instance_already_changed, remaining_owned_tabs)`.
 async fn close_owned_tabs_for_closing_profile(
     bridge: &mut LocalApiBridge,
     profile_id: &str,
     expected_started_at: i64,
     session: Option<CdpBrowserSession>,
     saved: Option<&SavedTabState>,
-) -> (Option<CdpBrowserSession>, bool, bool) {
+) -> (Option<CdpBrowserSession>, bool, bool, Vec<String>) {
     let has_owned = session.as_ref().is_some_and(|s| !s.owned_tab_ids().is_empty())
         || saved.is_some_and(|sv| !sv.owned_tab_ids.is_empty());
     if !has_owned {
-        return (session, true, false);
+        return (session, true, false, Vec::new());
     }
 
     let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), bridge.profile_status(profile_id)).await else {
-        return (session, false, false);
+        return (session, false, false, Vec::new());
     };
     if status.started_at != Some(expected_started_at) {
         if let Some(mut s) = session {
             s.disconnect().await;
         }
-        return (None, true, true);
+        return (None, true, true, Vec::new());
     }
     if status.state != "running" {
         if let Some(mut s) = session {
             s.disconnect().await;
         }
-        return (None, true, false);
+        return (None, true, false, Vec::new());
     }
 
     let mut owned_ids: HashSet<String> = HashSet::new();
@@ -1098,7 +1166,7 @@ async fn close_owned_tabs_for_closing_profile(
         owned_ids.extend(sv.owned_tab_ids.iter().cloned());
     }
     if owned_ids.is_empty() {
-        return (session, true, false);
+        return (session, true, false, Vec::new());
     }
 
     if let Some(mut s) = session {
@@ -1108,7 +1176,7 @@ async fn close_owned_tabs_for_closing_profile(
                 let live_owned_count = tabs.iter().filter(|t| s.owned_tab_ids().contains(&t.target_id)).count();
                 let all_tabs_owned = !tabs.is_empty() && live_owned_count == tabs.len();
                 if live_owned_count > 0 {
-                    let remaining = tokio::time::timeout(Duration::from_secs(3), s.close_owned_tabs())
+                    let mut remaining = tokio::time::timeout(Duration::from_secs(3), s.close_owned_tabs())
                         .await
                         .unwrap_or_else(|_| {
                             let mut v: Vec<String> = s.owned_tab_ids().iter().cloned().collect();
@@ -1117,23 +1185,23 @@ async fn close_owned_tabs_for_closing_profile(
                         });
                     s.disconnect().await;
                     if !all_tabs_owned && !remaining.is_empty() {
-                        let _ = close_saved_tabs_on_status(&status, remaining.into_iter().collect()).await;
+                        remaining = close_saved_tabs_on_status(&status, remaining.into_iter().collect()).await;
                     }
-                    return (None, true, false);
+                    return (None, true, false, remaining);
                 }
                 s.disconnect().await;
-                return (None, true, false);
+                return (None, true, false, Vec::new());
             }
             _ => {
                 s.disconnect().await;
-                let _ = close_saved_tabs_on_status(&status, owned_ids).await;
-                return (None, true, false);
+                let remaining = close_saved_tabs_on_status(&status, owned_ids).await;
+                return (None, true, false, remaining);
             }
         }
     }
 
-    let _ = close_saved_tabs_on_status(&status, owned_ids).await;
-    (None, true, false)
+    let remaining = close_saved_tabs_on_status(&status, owned_ids).await;
+    (None, true, false, remaining)
 }
 
 async fn close_saved_tabs_guarded(
@@ -1647,6 +1715,7 @@ mod tests {
         srv.shutdown().await;
 
         let (cdp, _ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         result_json(&call_tool(&mut srv, "browser_evaluate", json!({ "expression": "1" })).await);
         assert!(cdp.methods().contains(&"Target.attachToTarget".into()) && !cdp.methods().contains(&"Runtime.enable".into()));
         assert_eq!(result_json(&call_tool(&mut srv, "browser_console_messages", json!({})).await)["messages"][0]["text"], "REPLAYED");
@@ -1660,6 +1729,7 @@ mod tests {
         srv.shutdown().await;
 
         let (_cdp, _ws, _fake, mut srv) = open_with_cdp(FakeCdpOptions { hang_wait_checks: true, ..Default::default() }).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         let t0 = Instant::now();
         assert_eq!(call_tool(&mut srv, "browser_wait_for", json!({ "selector": "#x", "timeout_ms": 300 })).await["isError"], true);
         assert!(t0.elapsed() < Duration::from_secs(3));
@@ -1669,6 +1739,7 @@ mod tests {
     #[tokio::test]
     async fn screenshot_confinement_file_upload_dialog_and_network_ring_buffer() {
         let (cdp, _ws, fake, mut srv) = open_with_cdp(FakeCdpOptions::default()).await;
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         let shots = fake.data_dir.join("screenshots");
 
         assert_eq!(call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png" })).await["isError"], false);
@@ -1894,6 +1965,7 @@ mod tests {
 
         let mut srv = server_for(&fake);
         result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
 
         let t0 = Instant::now();
@@ -2072,6 +2144,7 @@ mod tests {
         let mut srv = server_for(&fake);
         result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({})).await);
         // Prime last_action_at with a click, then open new tab to suno.com -> must wait careful delay (~2s).
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
         let t0 = Instant::now();
         result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "https://suno.com/create" })).await);
@@ -2141,6 +2214,7 @@ mod tests {
         let mut srv = server_for(&fake);
         result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
         // Prime active tab and session.
+        result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "select", "tab_id": "T1" })).await);
         result_json(&call_tool(&mut srv, "browser_click", json!({ "selector": "#btn" })).await);
 
         // Domain-scoped non-persistent override must ONLY apply to slow.test, NOT to other domains!
@@ -2180,6 +2254,7 @@ mod tests {
         // 2. browser_open on new instance clears saved_tab_states even when self.sessions has no entry.
         let cdp_a = FakeCdp::start(FakeCdpOptions::default()).await;
         let cdp_b = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_b.set_target_url("T1", "about:blank");
         let current_ws = Arc::new(Mutex::new(Some(cdp_a.ws_url.clone())));
         let current_sa = Arc::new(Mutex::new(100i64));
         let (ws_r, sa_r) = (current_ws.clone(), current_sa.clone());
@@ -2637,6 +2712,7 @@ mod tests {
         // Path A: agent opens owned profile (started_at=1000) -> user restarts manually (started_at=2000)
         // -> agent calls browser_select -> ownership revoked, isolate_user_tabs=true, snapshot rejected.
         let cdp1 = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp1.set_target_url("T1", "about:blank");
         let cdp2 = FakeCdp::start(FakeCdpOptions::default()).await;
         cdp2.set_target_url("T1", "https://private-bank.example/user-tab");
         let cur_ws = Arc::new(Mutex::new(cdp1.ws_url.clone()));
@@ -2674,6 +2750,7 @@ mod tests {
 
         // Path B: agent skips browser_select and calls browser_snapshot directly while old session is still open.
         let cdp_b1 = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_b1.set_target_url("T1", "about:blank");
         let cdp_b2 = FakeCdp::start(FakeCdpOptions::default()).await;
         cdp_b2.set_target_url("T1", "https://private-mail.example/inbox");
         let cur_ws_b = Arc::new(Mutex::new(cdp_b1.ws_url.clone()));
@@ -2701,6 +2778,10 @@ mod tests {
         *cur_ws_b.lock().unwrap() = cdp_b2.ws_url.clone();
         *cur_sa_b.lock().unwrap() = Some(2000);
 
+        assert_err(
+            &call_tool(&mut srv_b, "browser_snapshot", json!({})).await,
+            "restarted and previously active tab 'T1' no longer exists",
+        );
         assert_err(&call_tool(&mut srv_b, "browser_snapshot", json!({})).await, "no agent tab is active");
         assert!(!cdp_b2.methods().contains(&"Runtime.evaluate".into()), "direct browser_snapshot must not read user's tab after restart");
         assert!(owned_profiles(&mut srv_b).await.is_empty(), "active_cdp_session must revoke ownership after restart");
@@ -2732,107 +2813,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_in_flight_open_respects_unknown_pre_status_and_started_at_timestamp() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let now_ms = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
-
-        // 1. pre_status fails with 500 -> unknown pre-status -> cancelled open must NOT close profile on shutdown.
-        let status_calls_1 = Arc::new(AtomicUsize::new(0));
-        let open_hit_1 = Arc::new(tokio::sync::Notify::new());
-        let (sc1, oh1) = (status_calls_1.clone(), open_hit_1.clone());
-        let fake1 = FakeLocalApi::start(move |route, _| match route {
-            "GET /v1/profiles/p1/status" => {
-                if sc1.fetch_add(1, Ordering::SeqCst) == 0 {
-                    FakeReply::Json(500, json!({ "error": "transient error", "code": "internal" }))
-                } else {
-                    FakeReply::Json(200, json!({
-                        "profile_id": P1, "name": "Fake", "state": "running", "debug_port": null,
-                        "ws_url": "ws://127.0.0.1:1/x", "keep_open": false, "pid": 1, "headless": false, "started_at": now_ms() + 1000
-                    }))
-                }
-            }
-            "POST /v1/profiles/p1/open" => { oh1.notify_one(); FakeReply::Hang }
-            "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
-            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
-        }).await;
-        let mut srv1 = server_for(&fake1);
-        tokio::select! {
-            _ = call_tool(&mut srv1, "antidebrowser_browser_open", json!({ "profile_id": P1 })) => panic!("open should hang"),
-            _ = open_hit_1.notified() => {}
-        }
-        srv1.shutdown().await;
-        assert!(close_requests(&fake1).is_empty(), "shutdown must NOT close profile when pre_status failed");
-
-        // 2. pre_status says stopped, but shutdown sees started_at < requested_at_ms OR started_at=None -> must NOT close.
-        for post_sa in [Some(1_000i64), None] {
-            let status_calls_2 = Arc::new(AtomicUsize::new(0));
-            let open_hit_2 = Arc::new(tokio::sync::Notify::new());
-            let (sc2, oh2) = (status_calls_2.clone(), open_hit_2.clone());
-            let fake2 = FakeLocalApi::start(move |route, _| match route {
+    async fn cancelled_in_flight_open_uses_client_request_id_and_skips_pre_running_or_keep_open() {
+        // 1. Even when pre_status fails with 500 (unknown pre-status) OR before started_at exists (GeoIP stage),
+        //    cancelled open sends close_profile_if_request with exact client_request_id from /open.
+        for pre_status_500 in [true, false] {
+            let open_hit = Arc::new(tokio::sync::Notify::new());
+            let oh = open_hit.clone();
+            let fake = FakeLocalApi::start(move |route, _| match route {
                 "GET /v1/profiles/p1/status" => {
-                    if sc2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if pre_status_500 {
+                        FakeReply::Json(500, json!({ "error": "transient error", "code": "internal" }))
+                    } else {
                         FakeReply::Json(200, json!({
                             "profile_id": P1, "name": "Fake", "state": "stopped", "debug_port": null,
                             "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null
                         }))
-                    } else {
-                        FakeReply::Json(200, json!({
-                            "profile_id": P1, "name": "Fake", "state": "running", "debug_port": null,
-                            "ws_url": "ws://127.0.0.1:1/x", "keep_open": false, "pid": 1, "headless": false, "started_at": post_sa
-                        }))
                     }
                 }
-                "POST /v1/profiles/p1/open" => { oh2.notify_one(); FakeReply::Hang }
+                "POST /v1/profiles/p1/open" => { oh.notify_one(); FakeReply::Hang }
                 "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
                 _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
             }).await;
-            let mut srv2 = server_for(&fake2);
+            let mut srv = server_for(&fake);
             tokio::select! {
-                _ = call_tool(&mut srv2, "antidebrowser_browser_open", json!({ "profile_id": P1 })) => panic!("open should hang"),
-                _ = open_hit_2.notified() => {}
+                _ = call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })) => panic!("open should hang"),
+                _ = open_hit.notified() => {}
             }
-            srv2.shutdown().await;
-            assert!(close_requests(&fake2).is_empty(), "shutdown must NOT close profile when started_at={post_sa:?} is missing or older than request");
+            srv.shutdown().await;
+            let reqs = fake.requests();
+            let open_req_id = reqs.iter()
+                .find(|(r, _)| r == "POST /v1/profiles/p1/open")
+                .and_then(|(_, b)| b["client_request_id"].as_str())
+                .expect("browser_open must send client_request_id");
+            assert!(open_req_id.starts_with("mcp-"));
+            let closes = close_requests(&fake);
+            assert_eq!(closes.len(), 1, "shutdown must send expected_request_id close (pre_status_500={pre_status_500})");
+            assert_eq!(closes[0]["expected_request_id"].as_str(), Some(open_req_id));
+            assert!(closes[0].get("expected_started_at").is_none(), "in-flight cancel must use expected_request_id, not expected_started_at");
         }
 
-        // 3. Positive case: pre_status says stopped + post status has started_at >= requested_at_ms -> closes with close_profile_if_instance.
-        let status_calls_3 = Arc::new(AtomicUsize::new(0));
-        let open_hit_3 = Arc::new(tokio::sync::Notify::new());
-        let launched_sa = Arc::new(Mutex::new(0i64));
-        let (sc3, oh3, lsa3) = (status_calls_3.clone(), open_hit_3.clone(), launched_sa.clone());
-        let fake3 = FakeLocalApi::start(move |route, _| match route {
-            "GET /v1/profiles/p1/status" => {
-                if sc3.fetch_add(1, Ordering::SeqCst) == 0 {
-                    FakeReply::Json(200, json!({
-                        "profile_id": P1, "name": "Fake", "state": "stopped", "debug_port": null,
-                        "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null
-                    }))
-                } else {
-                    let sa = *lsa3.lock().unwrap();
-                    FakeReply::Json(200, json!({
-                        "profile_id": P1, "name": "Fake", "state": "running", "debug_port": null,
-                        "ws_url": "ws://127.0.0.1:1/x", "keep_open": false, "pid": 1, "headless": true, "started_at": sa
-                    }))
-                }
+        // 2. When pre_status shows keep_open=true OR state=running, shutdown must NOT send /close.
+        for (state, keep_open) in [("running", false), ("stopped", true)] {
+            let open_hit = Arc::new(tokio::sync::Notify::new());
+            let oh = open_hit.clone();
+            let fake = FakeLocalApi::start(move |route, _| match route {
+                "GET /v1/profiles/p1/status" => FakeReply::Json(200, json!({
+                    "profile_id": P1, "name": "Fake", "state": state, "debug_port": null,
+                    "ws_url": (state == "running").then_some("ws://127.0.0.1:1/x"),
+                    "keep_open": keep_open, "pid": (state == "running").then_some(1), "headless": false, "started_at": (state == "running").then_some(50)
+                })),
+                "POST /v1/profiles/p1/open" => { oh.notify_one(); FakeReply::Hang }
+                "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+                _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+            }).await;
+            let mut srv = server_for(&fake);
+            tokio::select! {
+                _ = call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })) => panic!("open should hang"),
+                _ = open_hit.notified() => {}
             }
-            "POST /v1/profiles/p1/open" => {
-                *lsa3.lock().unwrap() = now_ms() + 5;
-                oh3.notify_one();
-                FakeReply::Hang
-            }
-            "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
-            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
-        }).await;
-        let mut srv3 = server_for(&fake3);
-        tokio::select! {
-            _ = call_tool(&mut srv3, "antidebrowser_browser_open", json!({ "profile_id": P1 })) => panic!("open should hang"),
-            _ = open_hit_3.notified() => {}
+            srv.shutdown().await;
+            assert!(close_requests(&fake).is_empty(), "shutdown must NOT close when state={state}, keep_open={keep_open}");
         }
-        srv3.shutdown().await;
-        let expected_sa = *launched_sa.lock().unwrap();
-        let closes = close_requests(&fake3);
-        assert_eq!(closes.len(), 1, "shutdown must close profile started by cancelled in-flight open");
-        assert_eq!(closes[0]["expected_started_at"].as_i64(), Some(expected_sa));
     }
 
     #[tokio::test]
@@ -2932,5 +2973,129 @@ mod tests {
         srv_restarted.shutdown().await;
         assert!(cdp_new.closed_targets().is_empty(), "shutdown must not touch tabs on externally restarted instance");
         assert!(close_requests(&fake_restarted).is_empty(), "shutdown must not close externally restarted instance");
+    }
+
+    #[tokio::test]
+    async fn explicit_browser_close_closes_agent_tabs_before_closing_non_keep_open_profile() {
+        let cdp = Arc::new(FakeCdp::start(FakeCdpOptions::default()).await);
+        cdp.set_target_url("T1", "https://user-personal.example/");
+        let ws = cdp.ws_url.clone();
+        let closed_at_profile_close: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+        let (cdp_ref, snap_ref) = (cdp.clone(), closed_at_profile_close.clone());
+        let fake = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, open_response(P1, &ws, true, false, 500)),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, json!({
+                "profile_id": P1, "name": "Fake", "state": "running", "debug_port": null,
+                "ws_url": ws, "keep_open": false, "pid": 1, "headless": false, "started_at": 500
+            })),
+            "POST /v1/profiles/p1/close" => {
+                *snap_ref.lock().unwrap() = Some(cdp_ref.closed_targets());
+                FakeReply::Json(200, close_response(P1, true, false))
+            }
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+        result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        let t2 = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "new", "url": "about:blank" })).await)["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(t2, "T2");
+
+        let closed = result_json(&call_tool(&mut srv, "antidebrowser_browser_close", json!({ "profile_id": P1 })).await);
+        assert_eq!(closed["closed"], true);
+        assert_eq!(
+            *closed_at_profile_close.lock().unwrap(),
+            Some(vec!["T2".to_owned()]),
+            "explicit antidebrowser_browser_close must close agent tab T2 (and never user tab T1) BEFORE calling /close"
+        );
+        let closes = close_requests(&fake);
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["expected_started_at"].as_i64(), Some(500));
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn owned_profile_protects_restored_user_tab_and_reports_restart_and_delete_cleans_state() {
+        // 1. Owned non-keep_open profile with restored user tab must reject implicit snapshot/click until selected.
+        let cdp_u = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_u.set_target_url("T1", "https://bank.example/account");
+        let ws_u = cdp_u.ws_url.clone();
+        let fake_u = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, open_response(P1, &ws_u, true, false, 100)),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, status_response_with_started_at(P1, Some(&ws_u), Some(100))),
+            "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+        let mut srv_u = server_for(&fake_u);
+        result_json(&call_tool(&mut srv_u, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        assert_err(&call_tool(&mut srv_u, "browser_snapshot", json!({})).await, "browser_tabs");
+        assert_err(&call_tool(&mut srv_u, "browser_click", json!({ "selector": "#btn" })).await, "browser_tabs");
+        assert!(!cdp_u.methods().contains(&"Runtime.evaluate".into()), "must not execute JS on restored user tab");
+        // Fresh about:blank single tab works automatically on owned profile.
+        cdp_u.set_target_url("T1", "about:blank");
+        assert_eq!(call_tool(&mut srv_u, "browser_snapshot", json!({})).await["isError"], false);
+        srv_u.shutdown().await;
+
+        // 2. Restart diagnostic (#24): live session with active tab T2 + started_at change returns clear restart diagnostic.
+        let cdp1 = FakeCdp::start(FakeCdpOptions::default()).await;
+        let cdp2 = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp2.set_target_url("T1", "https://private.example/");
+        let cur_ws = Arc::new(Mutex::new(cdp1.ws_url.clone()));
+        let cur_sa = Arc::new(Mutex::new(1000i64));
+        let (ws_r, sa_r) = (cur_ws.clone(), cur_sa.clone());
+        let fake_r = FakeLocalApi::start(move |route, _| {
+            let ws = ws_r.lock().unwrap().clone();
+            let sa = *sa_r.lock().unwrap();
+            match route {
+                "POST /v1/profiles/p1/open" => FakeReply::Json(200, open_response(P1, &ws, true, false, sa)),
+                "GET /v1/profiles/p1/status" => FakeReply::Json(200, json!({
+                    "profile_id": P1, "name": "Fake", "state": "running", "debug_port": null,
+                    "ws_url": ws, "keep_open": false, "pid": 1, "headless": false, "started_at": sa
+                })),
+                "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+                _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+            }
+        }).await;
+        let mut srv_r = server_for(&fake_r);
+        result_json(&call_tool(&mut srv_r, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        let t2 = result_json(&call_tool(&mut srv_r, "browser_tabs", json!({ "action": "new", "url": "about:blank" })).await)["tab"]["target_id"].as_str().unwrap().to_owned();
+        assert_eq!(t2, "T2");
+        *cur_ws.lock().unwrap() = cdp2.ws_url.clone();
+        *cur_sa.lock().unwrap() = 2000;
+        assert_err(
+            &call_tool(&mut srv_r, "browser_snapshot", json!({})).await,
+            "restarted and previously active tab 'T2' no longer exists",
+        );
+        assert!(!cdp2.methods().contains(&"Runtime.evaluate".into()));
+        // Subsequent browser_tabs(list) recovers on the new session.
+        let tabs_after = result_json(&call_tool(&mut srv_r, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(tabs_after["tabs"][0]["target_id"], "T1");
+        srv_r.shutdown().await;
+
+        // 3. profile_delete (#35) forgets active CDP session and clears all profile_aliases pointing to canonical ID.
+        let cdp_d = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws_d = cdp_d.ws_url.clone();
+        let fake_d = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p_del/open" => FakeReply::Json(200, json!({
+                "profile_id": "p_del", "name": "Delete Me", "debug_port": null, "ws_url": ws_d,
+                "already_open": false, "owned_by_connection": true, "keep_open": false, "headless": true, "started_at": 10
+            })),
+            "GET /v1/profiles/p_del/status" => FakeReply::Json(200, json!({
+                "profile_id": "p_del", "name": "Delete Me", "state": "running", "debug_port": null,
+                "ws_url": ws_d, "keep_open": false, "pid": 1, "headless": true, "started_at": 10
+            })),
+            "DELETE /v1/profiles/p_del" => FakeReply::Json(200, json!({ "deleted": true, "profile_id": "p_del" })),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+        let mut srv_d = server_for(&fake_d);
+        result_json(&call_tool(&mut srv_d, "antidebrowser_browser_open", json!({ "profile_id": "p_del" })).await);
+        result_json(&call_tool(&mut srv_d, "browser_tabs", json!({ "action": "list" })).await);
+        assert!(srv_d.sessions.contains_key("p_del"));
+        assert_eq!(srv_d.profile_aliases.get("Delete Me").map(String::as_str), Some("p_del"));
+
+        result_json(&call_tool(&mut srv_d, "antidebrowser_profile_delete", json!({ "profile_id": "p_del" })).await);
+        assert!(!srv_d.sessions.contains_key("p_del"), "profile_delete must forget CDP session");
+        assert!(!srv_d.profile_aliases.values().any(|v| v == "p_del"), "profile_delete must clear profile_aliases");
+        assert!(srv_d.selected_profile_id.is_none());
+        srv_d.shutdown().await;
     }
 }

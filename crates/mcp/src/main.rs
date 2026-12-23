@@ -9,7 +9,7 @@ use tokio::io::{self, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const STDIN_CHANNEL_CAPACITY: usize = 16;
 
 #[tokio::main]
@@ -183,7 +183,7 @@ mod tests {
     use std::time::Instant;
     use antidebrowser_core::local_api::{write_runtime_descriptor, RuntimeDescriptor};
     use antidebrowser_mcp::bridge::LocalApiBridge;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -332,12 +332,12 @@ mod tests {
             nonce: "n".repeat(64), port, pid: std::process::id(), started_at: 0, readiness: "ready".into(),
         }).unwrap();
 
-        let routes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let p2_started_at = Arc::new(std::sync::atomic::AtomicI64::new(0));
-        let (routes_bg, p2_bg) = (routes.clone(), p2_started_at.clone());
+        let routes: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let open_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (routes_bg, open_bg) = (routes.clone(), open_seen.clone());
         let srv_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let (routes_c, p2_c) = (routes_bg.clone(), p2_bg.clone());
+                let (routes_c, open_c) = (routes_bg.clone(), open_bg.clone());
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -345,25 +345,19 @@ mod tests {
                     let first_line = req.lines().next().unwrap_or("");
                     let mut parts = first_line.split_whitespace();
                     let route = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    let req_body: Value = req.split_once("\r\n\r\n")
+                        .and_then(|(_, b)| serde_json::from_str(b).ok())
+                        .unwrap_or(Value::Null);
                     if route != "GET /v1/health" {
-                        routes_c.lock().unwrap().push(route.clone());
+                        routes_c.lock().unwrap().push((route.clone(), req_body));
                     }
                     let body = match route.as_str() {
                         "GET /v1/health" => json!({ "ok": true, "app_version": "test", "pid": 1, "generation": "g", "active_profiles": 0 }).to_string(),
                         "GET /v1/profiles/p2/status" => {
-                            let sa = p2_c.load(std::sync::atomic::Ordering::SeqCst);
-                            if sa > 0 {
-                                json!({ "profile_id": "p2", "name": "P2", "state": "running", "debug_port": null, "ws_url": "ws://127.0.0.1:1/p2", "keep_open": false, "pid": 99, "headless": true, "started_at": sa }).to_string()
-                            } else {
-                                json!({ "profile_id": "p2", "name": "P2", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string()
-                            }
+                            json!({ "profile_id": "p2", "name": "P2", "state": "stopped", "debug_port": null, "ws_url": null, "keep_open": false, "pid": null, "headless": null, "started_at": null }).to_string()
                         }
                         "POST /v1/profiles/p2/open" => {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as i64;
-                            p2_c.store(now_ms + 5, std::sync::atomic::Ordering::SeqCst);
+                            open_c.store(true, std::sync::atomic::Ordering::SeqCst);
                             tokio::time::sleep(Duration::from_secs(30)).await;
                             return;
                         }
@@ -382,10 +376,10 @@ mod tests {
         stdin_tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
 
         let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<&'static str>();
-        let p2_wait = p2_started_at.clone();
+        let open_wait = open_seen.clone();
         tokio::spawn(async move {
             for _ in 0..100 {
-                if p2_wait.load(std::sync::atomic::Ordering::SeqCst) > 0 { break; }
+                if open_wait.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let _ = sig_tx.send("SIGTERM");
@@ -393,7 +387,16 @@ mod tests {
 
         let mut server = McpServer::new(LocalApiBridge::new(data_dir.clone(), true));
         run_stdio_loop(&mut server, stdin_rx, stdout_tx, async move { sig_rx.await.unwrap_or("SIGTERM") }).await;
-        assert!(routes.lock().unwrap().iter().any(|r| r == "POST /v1/profiles/p2/close"), "shutdown must best-effort close in-flight non-keep_open profile p2");
+        let recorded = routes.lock().unwrap().clone();
+        let open_req_id = recorded.iter()
+            .find(|(r, _)| r == "POST /v1/profiles/p2/open")
+            .and_then(|(_, b)| b["client_request_id"].as_str())
+            .expect("open must send client_request_id");
+        let close_req_id = recorded.iter()
+            .find(|(r, _)| r == "POST /v1/profiles/p2/close")
+            .and_then(|(_, b)| b["expected_request_id"].as_str())
+            .expect("shutdown must close in-flight non-keep_open profile p2 with expected_request_id");
+        assert_eq!(close_req_id, open_req_id, "close expected_request_id must match open client_request_id");
 
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -467,7 +470,7 @@ mod tests {
 
     #[test]
     fn shutdown_timeout_matches_chromium_stop_budget() {
-        assert!(SHUTDOWN_TIMEOUT >= Duration::from_secs(15), "SHUTDOWN_TIMEOUT must be >= 15s, got {:?}", SHUTDOWN_TIMEOUT);
+        assert!(SHUTDOWN_TIMEOUT >= Duration::from_secs(30), "SHUTDOWN_TIMEOUT must be >= 30s, got {:?}", SHUTDOWN_TIMEOUT);
     }
 
     #[cfg(unix)]

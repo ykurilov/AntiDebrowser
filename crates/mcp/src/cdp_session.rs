@@ -1177,11 +1177,16 @@ impl CdpBrowserSession {
                 return Err(CdpSessionError::TabNotFound(
                     "no agent tab is active in this shared/keep_open profile; call browser_navigate, browser_tabs(action='new'), or browser_tabs(action='select') explicitly".into(),
                 ));
-            } else if let Some(first) = tabs.into_iter().next() {
-                self.st.active_target_id = Some(first.target_id.clone());
-                first.target_id
-            } else {
+            } else if tabs.is_empty() {
                 self.new_tab(Some("about:blank"), false).await?.target_id
+            } else if tabs.len() == 1 && is_blank_placeholder_url(&tabs[0].url) {
+                let tid = tabs[0].target_id.clone();
+                self.st.active_target_id = Some(tid.clone());
+                tid
+            } else {
+                return Err(CdpSessionError::TabNotFound(
+                    "no agent tab is active and this profile contains existing non-blank tabs; select a tab explicitly with browser_tabs(action='select') or open a new tab with browser_tabs(action='new') / browser_navigate".into(),
+                ));
             }
         };
         let sid = match self.st.attached_sessions.get(&target_id).cloned() {
@@ -1610,6 +1615,16 @@ fn proto_err(method: &str, message: impl Into<String>) -> CdpSessionError {
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str { v.get(key).and_then(Value::as_str).unwrap_or("") }
 fn bool_field(v: &Value, key: &str) -> bool { v.get(key).and_then(Value::as_bool).unwrap_or(false) }
 fn ptr_str<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> { v.pointer(ptr).and_then(Value::as_str) }
+
+fn is_blank_placeholder_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("chrome://newtab")
+        || trimmed.eq_ignore_ascii_case("chrome://newtab/")
+        || trimmed.eq_ignore_ascii_case("chrome://new-tab-page")
+        || trimmed.eq_ignore_ascii_case("chrome://new-tab-page/")
+}
 
 fn resolve_tab_choice(tabs: &[TabInfo], index: Option<usize>, target_id: Option<&str>) -> Result<TabInfo, CdpSessionError> {
     if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2608,6 +2623,7 @@ mod tests {
         use crate::test_support::{FakeCdp, FakeCdpOptions};
         let cdp = FakeCdp::start(FakeCdpOptions { shadow_only_file_input: true, ..Default::default() }).await;
         let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
         let tmp = std::env::temp_dir().join(format!("adb-shadow-up-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, b"hi").unwrap();
         let res = session.file_upload(&[tmp.to_string_lossy().into_owned()], None, None).await.unwrap();
@@ -2806,6 +2822,7 @@ mod tests {
         let cdp_spa = FakeCdp::start(FakeCdpOptions { spa_history_back: true, ..Default::default() }).await;
         cdp_spa.set_history(vec![(1, "https://fake.test/board".into()), (2, "https://fake.test/board/42".into())], 1);
         let mut s_spa = CdpBrowserSession::connect(&cdp_spa.ws_url, None).await.unwrap();
+        s_spa.select_tab(None, Some("T1")).await.unwrap();
         s_spa.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
         let t2 = Instant::now();
         let back_spa = s_spa.navigate_back().await.unwrap();
@@ -2817,6 +2834,7 @@ mod tests {
         let cdp_back = FakeCdp::start(FakeCdpOptions { iframe_stopped_loading_first: true, navigation_delay_ms: 220, ..Default::default() }).await;
         cdp_back.set_history(vec![(1, "https://suno.com/create".into()), (2, "https://example.com/page".into())], 1);
         let mut s_back = CdpBrowserSession::connect(&cdp_back.ws_url, None).await.unwrap();
+        s_back.select_tab(None, Some("T1")).await.unwrap();
         s_back.set_pacing_config(PacingConfig {
             default_mode: PacingMode::Fast,
             domain_rules: vec![DomainPacingRule { domain: "suno.com".into(), mode: PacingMode::Careful }],
@@ -2835,6 +2853,7 @@ mod tests {
 
         let cdp = Arc::new(FakeCdp::start(FakeCdpOptions { wait_returns_false: true, ..Default::default() }).await);
         let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
         let cdp_bg = cdp.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2847,6 +2866,7 @@ mod tests {
 
         let cdp2 = Arc::new(FakeCdp::start(FakeCdpOptions { wait_returns_false: true, ..Default::default() }).await);
         let mut session2 = CdpBrowserSession::connect(&cdp2.ws_url, None).await.unwrap();
+        session2.select_tab(None, Some("T1")).await.unwrap();
         let cdp2_bg = cdp2.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2886,6 +2906,7 @@ mod tests {
 
         let cdp = FakeCdp::start(FakeCdpOptions { one_shot_console_replay: true, ..Default::default() }).await;
         let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
 
         let first = session.console_messages(false).await.unwrap();
         assert_eq!(first.len(), 1);
@@ -2913,6 +2934,7 @@ mod tests {
 
         let cdp = FakeCdp::start(FakeCdpOptions { radio_fill_returns_unchecked: true, ..Default::default() }).await;
         let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
         session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
         let res = session.fill_form(&[FormFieldInput {
             ref_id: None,
@@ -2977,6 +2999,7 @@ mod tests {
         // 1. Invalid CSS selector fails immediately as InvalidArgument.
         let cdp_syn = FakeCdp::start(FakeCdpOptions { invalid_selector_syntax_error: true, ..Default::default() }).await;
         let mut s_syn = CdpBrowserSession::connect(&cdp_syn.ws_url, None).await.unwrap();
+        s_syn.select_tab(None, Some("T1")).await.unwrap();
         let t0 = Instant::now();
         let err = s_syn.wait_for(Some("[unclosed"), None, 30_000).await.unwrap_err();
         assert!(t0.elapsed() < Duration::from_secs(2), "invalid CSS selector must fail immediately, took {:?}", t0.elapsed());
@@ -2986,6 +3009,7 @@ mod tests {
         // 2. Open JS dialog returns immediately with pending_dialog info instead of waiting 120s.
         let cdp_dlg = FakeCdp::start(FakeCdpOptions::default()).await;
         let mut s_dlg = CdpBrowserSession::connect(&cdp_dlg.ws_url, None).await.unwrap();
+        s_dlg.select_tab(None, Some("T1")).await.unwrap();
         let _ = s_dlg.evaluate("1").await.unwrap();
         cdp_dlg.set_dialog_open(true);
         cdp_dlg.emit_event(json!({
@@ -3008,6 +3032,7 @@ mod tests {
         // 1. fill_form: text/number mismatch must fail; radio/checkbox use .click() and radio group search.
         let cdp_f = FakeCdp::start(FakeCdpOptions { text_fill_mismatch: true, ..Default::default() }).await;
         let mut s_f = CdpBrowserSession::connect(&cdp_f.ws_url, None).await.unwrap();
+        s_f.select_tab(None, Some("T1")).await.unwrap();
         s_f.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
         let fill_res = s_f.fill_form(&[FormFieldInput {
             ref_id: None, selector: Some("#amount".into()), value: "12,5".into(), kind: Some("text".into()),
@@ -3023,6 +3048,7 @@ mod tests {
         // 2. select_option multiple: missing value must fail without mutating DOM.
         let cdp_sel = FakeCdp::start(FakeCdpOptions { select_multiple_missing_option: true, ..Default::default() }).await;
         let mut s_sel = CdpBrowserSession::connect(&cdp_sel.ws_url, None).await.unwrap();
+        s_sel.select_tab(None, Some("T1")).await.unwrap();
         s_sel.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
         let sel_err = s_sel.select_option(None, Some("#multi"), &["B".into(), "C".into()]).await.unwrap_err();
         assert!(matches!(sel_err, CdpSessionError::InvalidArgument(ref m) if m.contains("C")), "must report missing option C, got {sel_err:?}");
@@ -3031,6 +3057,7 @@ mod tests {
         // 3. console_messages(clear=true) checks Runtime.discardConsoleEntries error and preserves buffer.
         let cdp_ce = FakeCdp::start(FakeCdpOptions { fail_console_discard: true, ..Default::default() }).await;
         let mut s_ce = CdpBrowserSession::connect(&cdp_ce.ws_url, None).await.unwrap();
+        s_ce.select_tab(None, Some("T1")).await.unwrap();
         let initial = s_ce.console_messages(false).await.unwrap();
         assert_eq!(initial.len(), 1);
         assert!(s_ce.console_messages(true).await.is_err(), "clear=true must fail if Runtime.discardConsoleEntries errors");
@@ -3040,6 +3067,7 @@ mod tests {
         // 4. console_messages(clear=false) with >500 replayed messages preserves exact newest 500 without corruption.
         let cdp_big = FakeCdp::start(FakeCdpOptions { console_replay_count: 600, ..Default::default() }).await;
         let mut s_big = CdpBrowserSession::connect(&cdp_big.ws_url, None).await.unwrap();
+        s_big.select_tab(None, Some("T1")).await.unwrap();
         let first = s_big.console_messages(false).await.unwrap();
         assert_eq!(first.len(), 500);
         assert_eq!((first.first().unwrap().text.as_str(), first.last().unwrap().text.as_str()), ("msg-100", "msg-599"));
@@ -3168,5 +3196,50 @@ mod tests {
         let closed = cdp.closed_targets();
         assert!(closed.contains(&tab_regular.target_id) && closed.contains(&tab_window.target_id));
         session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_active_session_refuses_restored_user_tab_but_allows_single_blank_tab() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        // 1. Owned non-keep_open profile (isolate_user_tabs=false) with restored user URL:
+        //    must NOT silently attach & evaluate on the user's restored tab without explicit select.
+        let cdp_user = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_user.set_target_url("T1", "https://bank.example/accounts");
+        let mut s_user = CdpBrowserSession::connect(&cdp_user.ws_url, None).await.unwrap();
+        s_user.set_isolate_user_tabs(false);
+        let err = s_user.evaluate("1+1").await.unwrap_err();
+        assert!(
+            matches!(err, CdpSessionError::TabNotFound(ref msg) if msg.contains("browser_tabs")),
+            "expected explicit tab selection error, got {err:?}"
+        );
+        assert!(!cdp_user.methods().contains(&"Runtime.evaluate".into()), "must not touch restored user tab");
+        // Explicit select allows operating on T1.
+        s_user.select_tab(None, Some("T1")).await.unwrap();
+        assert!(s_user.evaluate("1+1").await.is_ok());
+        s_user.disconnect().await;
+
+        // 2. Single blank placeholder tab (about:blank or chrome://newtab) on owned profile:
+        //    auto-selection is allowed and marks the blank tab active.
+        for blank_url in ["about:blank", "chrome://newtab", "chrome://newtab/", ""] {
+            let cdp_blank = FakeCdp::start(FakeCdpOptions::default()).await;
+            cdp_blank.set_target_url("T1", blank_url);
+            let mut s_blank = CdpBrowserSession::connect(&cdp_blank.ws_url, None).await.unwrap();
+            s_blank.set_isolate_user_tabs(false);
+            assert!(s_blank.evaluate("1+1").await.is_ok(), "single blank tab '{blank_url}' must auto-select");
+            assert_eq!(s_blank.active_target_id(), Some("T1"));
+            s_blank.disconnect().await;
+        }
+
+        // 3. Multiple tabs (even if first is about:blank and second is a restored user page):
+        //    must refuse auto-selection.
+        let cdp_multi = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_multi.set_target_url("T1", "about:blank");
+        cdp_multi.add_target("T_USER", "Bank", "https://bank.example/");
+        let mut s_multi = CdpBrowserSession::connect(&cdp_multi.ws_url, None).await.unwrap();
+        s_multi.set_isolate_user_tabs(false);
+        assert!(matches!(s_multi.evaluate("1+1").await, Err(CdpSessionError::TabNotFound(_))));
+        assert!(!cdp_multi.methods().contains(&"Runtime.evaluate".into()));
+        s_multi.disconnect().await;
     }
 }
