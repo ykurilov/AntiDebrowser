@@ -116,6 +116,28 @@ pub fn compute_extension_id_from_path(path: &Path) -> String {
     }
 }
 
+/// Public contract alias computing the exact Chromium unpacked extension ID from `canonicalize_or_abs(dir)`.
+pub fn compute_extension_id_from_dir_path(dir: &Path) -> String {
+    compute_extension_id_from_path(dir)
+}
+
+/// Reads `dir/manifest.json` and returns `true` if it contains a valid non-empty base64 `"key"`.
+pub fn manifest_has_key(dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw)) else {
+        return false;
+    };
+    extension_id_from_manifest_key(&val).is_some()
+}
+
+/// Computes a deterministic storage ID from the canonicalized source path so re-installing an
+/// updated unsigned archive or directory from the same path updates it in place instead of duplicating.
+pub fn extension_storage_id_from_source(source_path: &Path) -> String {
+    compute_extension_id_from_pubkey(canonicalize_or_abs(source_path).to_string_lossy().as_bytes())
+}
+
 pub fn install_extension_from_dir(source_dir: &Path, extensions_root: &Path) -> Result<ExtensionRecord, ExtensionError> {
     if !source_dir.is_dir() {
         return Err(ExtensionError::InvalidArchive(format!("source path '{}' is not a directory", source_dir.display())));
@@ -146,6 +168,14 @@ pub fn install_extension_from_dir(source_dir: &Path, extensions_root: &Path) -> 
 }
 
 pub fn install_extension_from_archive(archive_path: &Path, extensions_root: &Path) -> Result<ExtensionRecord, ExtensionError> {
+    install_extension_from_archive_with_id(archive_path, extensions_root, None)
+}
+
+pub fn install_extension_from_archive_with_id(
+    archive_path: &Path,
+    extensions_root: &Path,
+    existing_storage_id: Option<&str>,
+) -> Result<ExtensionRecord, ExtensionError> {
     let len = fs::metadata(archive_path)?.len();
     if len > MAX_EXTENSION_ARCHIVE_BYTES {
         return Err(ExtensionError::ArchiveTooLarge(format!("archive is {len} bytes, max {MAX_EXTENSION_ARCHIVE_BYTES}")));
@@ -178,9 +208,14 @@ pub fn install_extension_from_archive(archive_path: &Path, extensions_root: &Pat
         (crx.extension_id.clone(), Some(crx.extension_id.clone()))
     } else {
         let manifest_key_id = extension_id_from_manifest_key(&manifest);
+        let safe_existing = existing_storage_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .map(str::to_owned);
         let storage = manifest_key_id
             .clone()
-            .unwrap_or_else(|| compute_extension_id_from_pubkey(&Sha256::digest(zip_slice)));
+            .or(safe_existing)
+            .unwrap_or_else(|| extension_storage_id_from_source(archive_path));
         (storage, manifest_key_id)
     };
 
@@ -740,5 +775,82 @@ mod tests {
         let root_204 = tmp.0.join("r204");
         let ep_204 = spawn_mock_webstore(vec![(204, vec![], Vec::new())]).await;
         assert!(matches!(install_extension_from_webstore(id, &root_204, Some(&ep_204)).await, Err(ExtensionError::WebStoreNotFound)) && !root_204.exists());
+    }
+
+    #[test]
+    fn audit7_public_id_manifest_key_and_unsigned_zip_reinstall_no_duplicate() {
+        let tmp = temp_dir("audit7");
+        let root = tmp.0.join("extensions");
+
+        let ext_no_key = tmp.0.join("no_key");
+        fs::create_dir_all(&ext_no_key).unwrap();
+        fs::write(
+            ext_no_key.join("manifest.json"),
+            br#"{"manifest_version":3,"name":"No Key","version":"1.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compute_extension_id_from_dir_path(&ext_no_key),
+            compute_extension_id_from_path(&ext_no_key)
+        );
+        assert!(!manifest_has_key(&ext_no_key));
+
+        let ext_bad_key = tmp.0.join("bad_key");
+        fs::create_dir_all(&ext_bad_key).unwrap();
+        fs::write(
+            ext_bad_key.join("manifest.json"),
+            br#"{"manifest_version":3,"name":"Bad Key","version":"1.0","key":"not!valid!base64"}"#,
+        )
+        .unwrap();
+        assert!(!manifest_has_key(&ext_bad_key));
+
+        let ext_with_key = tmp.0.join("with_key");
+        fs::create_dir_all(&ext_with_key).unwrap();
+        let key_b64 = BASE64_STANDARD.encode(b"valid-public-key-der-bytes");
+        fs::write(
+            ext_with_key.join("manifest.json"),
+            format!(r#"{{"manifest_version":3,"name":"With Key","version":"1.0","key":"{key_b64}"}}"#),
+        )
+        .unwrap();
+        assert!(manifest_has_key(&ext_with_key));
+
+        // Re-installing an updated unsigned ZIP from the same path must keep the same storage id (no duplicate!)
+        let zip_path = tmp.0.join("unsigned-ext.zip");
+        fs::write(
+            &zip_path,
+            build_zip(&[("manifest.json", br#"{"manifest_version":3,"name":"Unsigned v1","version":"1.0"}"#)]),
+        )
+        .unwrap();
+        let rec_v1 = install_extension_from_archive(&zip_path, &root).unwrap();
+        assert_eq!(rec_v1.id, extension_storage_id_from_source(&zip_path));
+
+        fs::write(
+            &zip_path,
+            build_zip(&[
+                ("manifest.json", br#"{"manifest_version":3,"name":"Unsigned v2","version":"2.0"}"#),
+                ("extra.js", b"console.log('v2');"),
+            ]),
+        )
+        .unwrap();
+        let rec_v2 = install_extension_from_archive(&zip_path, &root).unwrap();
+        assert_eq!(rec_v2.id, rec_v1.id, "updating unsigned ZIP from same path must not create duplicate storage_id");
+        assert_eq!(rec_v2.name, "Unsigned v2");
+        let installed_dirs: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .collect();
+        assert_eq!(installed_dirs.len(), 1, "only one extension directory must exist after reinstall");
+
+        // Explicit existing_storage_id override replaces target slot even from a different archive path
+        let zip_path_moved = tmp.0.join("unsigned-ext-renamed.zip");
+        fs::write(
+            &zip_path_moved,
+            build_zip(&[("manifest.json", br#"{"manifest_version":3,"name":"Unsigned v3","version":"3.0"}"#)]),
+        )
+        .unwrap();
+        let rec_v3 = install_extension_from_archive_with_id(&zip_path_moved, &root, Some(&rec_v1.id)).unwrap();
+        assert_eq!(rec_v3.id, rec_v1.id);
+        assert_eq!(rec_v3.name, "Unsigned v3");
     }
 }

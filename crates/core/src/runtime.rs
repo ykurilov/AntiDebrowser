@@ -485,12 +485,43 @@ fn swap_staged_runtime_dir<RenameFn, FindBinFn, ProbeFn>(
     stage_dir: &Path,
     install_src: &Path,
     final_dir: &Path,
-    mut rename_dir: RenameFn,
+    rename_dir: RenameFn,
     find_bin: FindBinFn,
     probe_version: ProbeFn,
 ) -> Result<(PathBuf, String), RuntimeError>
 where
     RenameFn: FnMut(&Path, &Path) -> io::Result<()>,
+    FindBinFn: Fn(&Path) -> Option<PathBuf>,
+    ProbeFn: Fn(&Path) -> Option<String>,
+{
+    swap_staged_runtime_dir_with_remove(
+        runtimes_root,
+        dir_name,
+        stage_dir,
+        install_src,
+        final_dir,
+        rename_dir,
+        |p| fs::remove_dir_all(p),
+        find_bin,
+        probe_version,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_staged_runtime_dir_with_remove<RenameFn, RemoveFn, FindBinFn, ProbeFn>(
+    runtimes_root: &Path,
+    dir_name: &str,
+    stage_dir: &Path,
+    install_src: &Path,
+    final_dir: &Path,
+    mut rename_dir: RenameFn,
+    mut remove_dir: RemoveFn,
+    find_bin: FindBinFn,
+    probe_version: ProbeFn,
+) -> Result<(PathBuf, String), RuntimeError>
+where
+    RenameFn: FnMut(&Path, &Path) -> io::Result<()>,
+    RemoveFn: FnMut(&Path) -> io::Result<()>,
     FindBinFn: Fn(&Path) -> Option<PathBuf>,
     ProbeFn: Fn(&Path) -> Option<String>,
 {
@@ -541,12 +572,21 @@ where
             Ok((final_bin, probed))
         }
         None => {
-            let rm_res = match fs::remove_dir_all(final_dir) {
+            let cleared_res = match remove_dir(final_dir) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
+                Err(rm_err) => {
+                    let broken_dir = runtimes_root.join(format!(".broken-{}", Uuid::new_v4().simple()));
+                    match rename_dir(final_dir, &broken_dir) {
+                        Ok(()) => {
+                            let _ = remove_dir(&broken_dir);
+                            Ok(())
+                        }
+                        Err(_) => Err(rm_err),
+                    }
+                }
             };
-            match (backup, rm_res) {
+            match (backup, cleared_res) {
                 (None, Ok(())) => Err(RuntimeError::UnpackFailed(
                     "установленный движок Chromium не прошёл проверку после переноса; установка отменена".into(),
                 )),
@@ -1871,5 +1911,48 @@ mod tests {
             msg_rb.contains("резервная копия сохранена") && msg_rb.contains("-old-"),
             "rollback failure must include backup path in error message: {msg_rb}"
         );
+    }
+
+    #[test]
+    fn audit7_swap_rollback_moves_broken_final_dir_aside_when_remove_fails() {
+        let tmp = TempDirGuard::new("swap-broken-aside");
+        let root = tmp.path().join("runtimes");
+        fs::create_dir_all(&root).unwrap();
+
+        let final_dir = root.join("patched-chromium-155");
+        let stage_dir = root.join(".stage-broken");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::write(final_dir.join("chrome"), b"old-working").unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("chrome"), b"new-broken").unwrap();
+
+        let err = swap_staged_runtime_dir_with_remove(
+            &root,
+            "patched-chromium-155",
+            &stage_dir,
+            &stage_dir,
+            &final_dir,
+            |from, to| fs::rename(from, to),
+            |_dir| Err(io::Error::new(io::ErrorKind::PermissionDenied, "file locked by antivirus")),
+            |dir| Some(dir.join("chrome")),
+            |_| None,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("восстановлена предыдущая версия"),
+            "expected successful rollback after moving broken dir aside, got: {err}"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("chrome")).unwrap(),
+            b"old-working",
+            "previous working runtime must be restored to final_dir"
+        );
+        let broken_dirs: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".broken-"))
+            .collect();
+        assert_eq!(broken_dirs.len(), 1, "broken dir must be moved aside as .broken-<uuid>");
     }
 }

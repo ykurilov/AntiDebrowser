@@ -16,9 +16,15 @@ use serde::{Deserialize, Serialize};
 /// Maximum SNSS file size read into memory (32 MiB).
 pub const MAX_SESSION_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum number of windows restored in a single background launch.
-pub const MAX_RESTORED_WINDOWS: usize = 10;
+pub const MAX_RESTORED_WINDOWS: usize = 20;
 /// Maximum total number of tabs restored across all windows in a single background launch.
-pub const MAX_RESTORED_TABS: usize = 50;
+pub const MAX_RESTORED_TABS: usize = 200;
+/// Hard defensive memory ceiling for total windows parsed from SNSS or kept in a SavedSession.
+pub const MAX_STORED_WINDOWS: usize = 30;
+/// Hard defensive memory ceiling for total tabs parsed from SNSS or kept in a SavedSession.
+pub const MAX_STORED_TABS: usize = 300;
+/// Maximum number of anchor URLs stored per unrecovered tail window.
+pub const MAX_ANCHOR_URLS: usize = 2;
 /// Filename inside `<user_data_dir>` storing unrecovered tabs when a CDP restore aborts midway.
 pub const PENDING_RESTORE_FILENAME: &str = ".antidebrowser-pending-restore.json";
 
@@ -47,17 +53,18 @@ const WINDOW_TYPE_NORMAL: i32 = 0;
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedWindow {
     pub tabs: Vec<String>,
-    /// True when these tabs are the unrecovered tail of an already-opened window so a subsequent
-    /// merge appends them back to the last window instead of spawning an extra browser window.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub merge_into_last_window: bool,
+    /// First 1–2 URLs of the originating window when `tabs` represents an unrecovered tail,
+    /// so `merge_saved_sessions` appends the tail into the exact matching window in SNSS
+    /// instead of blindly appending to the last window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_urls: Vec<String>,
 }
 
 impl SavedWindow {
     pub fn new(tabs: Vec<String>) -> Self {
         Self {
             tabs,
-            merge_into_last_window: false,
+            anchor_urls: Vec::new(),
         }
     }
 }
@@ -100,7 +107,7 @@ impl SavedSession {
             .filter(|w| !w.tabs.is_empty())
             .map(|w| SavedWindow {
                 tabs: w.tabs.clone(),
-                merge_into_last_window: false,
+                anchor_urls: Vec::new(),
             })
             .collect();
         sanitize_saved_session(Self {
@@ -139,20 +146,30 @@ pub fn normalize_url_for_dedup(url: &str) -> String {
 fn sanitize_saved_session(session: SavedSession) -> SavedSession {
     let mut result_windows = Vec::new();
     let mut present_urls: HashSet<String> = HashSet::new();
+    let mut total_tabs = 0usize;
     for window in session.windows {
+        if result_windows.len() >= MAX_STORED_WINDOWS || total_tabs >= MAX_STORED_TABS {
+            break;
+        }
+        let remaining = MAX_STORED_TABS - total_tabs;
         let tabs: Vec<String> = window
             .tabs
             .into_iter()
             .filter(|url| is_restorable_url(url))
+            .take(remaining)
             .collect();
         if !tabs.is_empty() {
+            total_tabs += tabs.len();
             for url in &tabs {
                 present_urls.insert(normalize_url_for_dedup(url));
             }
-            result_windows.push(SavedWindow {
-                tabs,
-                merge_into_last_window: window.merge_into_last_window,
-            });
+            let anchor_urls: Vec<String> = window
+                .anchor_urls
+                .into_iter()
+                .filter(|url| is_restorable_url(url))
+                .take(MAX_ANCHOR_URLS)
+                .collect();
+            result_windows.push(SavedWindow { tabs, anchor_urls });
         }
     }
     let failed_attempts = session
@@ -166,67 +183,6 @@ fn sanitize_saved_session(session: SavedSession) -> SavedSession {
         failed_attempts,
         is_unopened_remainder: !is_empty && session.is_unopened_remainder,
     }
-}
-
-/// Splits a full `SavedSession` into `(batch, overflow)` respecting `max_windows` and `max_tabs`
-/// without silently discarding tabs above the single-launch batch cap.
-pub fn split_session_batch(
-    session: &SavedSession,
-    max_windows: usize,
-    max_tabs: usize,
-) -> (SavedSession, SavedSession) {
-    let mut batch_windows = Vec::new();
-    let mut overflow_windows = Vec::new();
-    let mut remaining_tabs = max_tabs;
-
-    for window in &session.windows {
-        let valid_tabs: Vec<String> = window
-            .tabs
-            .iter()
-            .filter(|u| is_restorable_url(u))
-            .cloned()
-            .collect();
-        if valid_tabs.is_empty() {
-            continue;
-        }
-        if batch_windows.len() >= max_windows || remaining_tabs == 0 {
-            overflow_windows.push(SavedWindow {
-                tabs: valid_tabs,
-                merge_into_last_window: window.merge_into_last_window,
-            });
-            continue;
-        }
-        if valid_tabs.len() <= remaining_tabs {
-            remaining_tabs -= valid_tabs.len();
-            batch_windows.push(SavedWindow {
-                tabs: valid_tabs,
-                merge_into_last_window: window.merge_into_last_window,
-            });
-        } else {
-            let split_at = remaining_tabs;
-            remaining_tabs = 0;
-            batch_windows.push(SavedWindow {
-                tabs: valid_tabs[..split_at].to_vec(),
-                merge_into_last_window: window.merge_into_last_window,
-            });
-            overflow_windows.push(SavedWindow {
-                tabs: valid_tabs[split_at..].to_vec(),
-                merge_into_last_window: true,
-            });
-        }
-    }
-
-    let batch = sanitize_saved_session(SavedSession {
-        windows: batch_windows,
-        failed_attempts: session.failed_attempts.clone(),
-        is_unopened_remainder: session.is_unopened_remainder,
-    });
-    let overflow = sanitize_saved_session(SavedSession {
-        windows: overflow_windows,
-        failed_attempts: session.failed_attempts.clone(),
-        is_unopened_remainder: true,
-    });
-    (batch, overflow)
 }
 
 /// Reads any unrecovered pending restore file `<user_data_dir>/.antidebrowser-pending-restore.json`.
@@ -285,15 +241,15 @@ pub fn remove_pending_restore(user_data_dir: &Path) -> io::Result<()> {
 }
 
 /// Merges `primary` (e.g. Chromium SNSS session) with `pending` (either a pre-launch snapshot or
-/// an unopened remainder from a prior interrupted restore) without dropping tabs above batch caps.
+/// an unopened remainder from a prior interrupted restore) within `MAX_STORED_WINDOWS`/`MAX_STORED_TABS`.
 ///
 /// - When `pending.is_unopened_remainder` is `true`, `pending` contains tabs that were NOT opened
 ///   in the prior launch, so all of them are appended to `primary` preserving exact duplicate
-///   multiplicity (e.g., if 1 of 2 identical URLs opened before disconnect, the 2nd is preserved).
-/// - When `pending.is_unopened_remainder` is `false` (pre-launch snapshot / legacy file), URLs
-///   already present in `primary` are deduplicated with multiplicity.
-/// - Windows marked `merge_into_last_window` are appended to the last window in `result_windows`
-///   instead of spawning an extra browser window.
+///   multiplicity (e.g., if 1 of 2 identical URLs opened before batch cap, the 2nd is preserved).
+/// - When `pending.is_unopened_remainder` is `false` (pre-launch snapshot / aborted restore / legacy file),
+///   URLs already present in `primary` are deduplicated with multiplicity.
+/// - Windows with non-empty `anchor_urls` are appended to the matching window in `result_windows`
+///   that contains those anchor URLs, or opened as a separate window when no matching window exists.
 pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> SavedSession {
     let mut result_windows: Vec<SavedWindow> = Vec::new();
     let mut existing_counts: HashMap<String, usize> = HashMap::new();
@@ -313,10 +269,7 @@ pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> Sav
             tabs.push(url);
         }
         if !tabs.is_empty() {
-            result_windows.push(SavedWindow {
-                tabs,
-                merge_into_last_window: false,
-            });
+            result_windows.push(SavedWindow::new(tabs));
         }
     }
 
@@ -338,16 +291,19 @@ pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> Sav
             tabs.push(url);
         }
         if !tabs.is_empty() {
-            if window.merge_into_last_window {
-                if let Some(last) = result_windows.last_mut() {
-                    last.tabs.extend(tabs);
+            if !window.anchor_urls.is_empty() {
+                let norm_anchors: Vec<String> = window
+                    .anchor_urls
+                    .iter()
+                    .filter(|u| is_restorable_url(u))
+                    .map(|u| normalize_url_for_dedup(u))
+                    .collect();
+                if let Some(target_idx) = find_anchor_window_index(&result_windows, &norm_anchors) {
+                    result_windows[target_idx].tabs.extend(tabs);
                     continue;
                 }
             }
-            result_windows.push(SavedWindow {
-                tabs,
-                merge_into_last_window: false,
-            });
+            result_windows.push(SavedWindow::new(tabs));
         }
     }
 
@@ -356,6 +312,21 @@ pub fn merge_saved_sessions(primary: SavedSession, pending: SavedSession) -> Sav
         failed_attempts: merged_attempts,
         is_unopened_remainder: false,
     })
+}
+
+fn find_anchor_window_index(windows: &[SavedWindow], norm_anchors: &[String]) -> Option<usize> {
+    if norm_anchors.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, w) in windows.iter().enumerate() {
+        let tab_norms: HashSet<String> = w.tabs.iter().map(|u| normalize_url_for_dedup(u)).collect();
+        let matches = norm_anchors.iter().filter(|a| tab_norms.contains(*a)).count();
+        if matches > 0 && best.is_none_or(|(_, best_matches)| matches > best_matches) {
+            best = Some((idx, matches));
+        }
+    }
+    best.map(|(idx, _)| idx)
 }
 
 /// Reads the latest Chromium SNSS session and merges any unrecovered pending restore file.
@@ -613,14 +584,21 @@ pub fn parse_snss_session(bytes: &[u8]) -> SavedSession {
     ordered_windows.sort_by_key(|(order, wid, _)| (*order, *wid));
 
     let mut result_windows = Vec::new();
+    let mut total_tabs = 0usize;
     for (_, _, mut tab_list) in ordered_windows {
+        if result_windows.len() >= MAX_STORED_WINDOWS || total_tabs >= MAX_STORED_TABS {
+            break;
+        }
         tab_list.sort_by_key(|(idx, seen, tid, _)| (*idx, *seen, *tid));
-        let urls: Vec<String> = tab_list.into_iter().map(|(_, _, _, url)| url).collect();
+        let remaining = MAX_STORED_TABS - total_tabs;
+        let urls: Vec<String> = tab_list
+            .into_iter()
+            .take(remaining)
+            .map(|(_, _, _, url)| url)
+            .collect();
         if !urls.is_empty() {
-            result_windows.push(SavedWindow {
-                tabs: urls,
-                merge_into_last_window: false,
-            });
+            total_tabs += urls.len();
+            result_windows.push(SavedWindow::new(urls));
         }
     }
 
@@ -1048,10 +1026,10 @@ mod tests {
     }
 
     #[test]
-    fn enforces_window_and_tab_limits_via_batch_split_without_dropping_overflow() {
+    fn enforces_stored_memory_limits_when_parsing_large_snss_sessions() {
         let mut b = SnssBuilder::new(3);
-        let total_windows = MAX_RESTORED_WINDOWS + 5;
-        let tabs_per_window = 8usize;
+        let total_windows = MAX_STORED_WINDOWS + 5;
+        let tabs_per_window = 12usize;
         for w in 0..(total_windows as i32) {
             let wid = 1000 + w;
             b.set_window_type(wid, 0);
@@ -1062,24 +1040,9 @@ mod tests {
                 b.update_tab_navigation(tid, 0, &format!("https://w{w}t{t}.example/"));
             }
         }
-        let full = parse_snss_session(&b.finish());
-        assert_eq!(full.windows.len(), total_windows);
-        assert_eq!(full.tab_count(), total_windows * tabs_per_window);
-
-        let (batch, overflow) = split_session_batch(&full, MAX_RESTORED_WINDOWS, MAX_RESTORED_TABS);
-        assert!(batch.windows.len() <= MAX_RESTORED_WINDOWS);
-        assert_eq!(batch.tab_count(), MAX_RESTORED_TABS);
-        assert!(overflow.is_unopened_remainder);
-        assert_eq!(batch.tab_count() + overflow.tab_count(), full.tab_count());
-        // Window 6 had 8 tabs: 2 went into batch (total 50), 6 went into overflow with merge_into_last_window=true
-        assert!(overflow.windows[0].merge_into_last_window);
-        assert_eq!(overflow.windows[0].tabs.len(), 6);
-
-        // Merging batch + overflow reconstructs the exact full session without extra windows or lost tabs
-        let reconstructed = merge_saved_sessions(batch, overflow);
-        assert_eq!(reconstructed.windows.len(), total_windows);
-        assert_eq!(reconstructed.tab_count(), full.tab_count());
-        assert_eq!(reconstructed.windows, full.windows);
+        let parsed = parse_snss_session(&b.finish());
+        assert!(parsed.windows.len() <= MAX_STORED_WINDOWS);
+        assert_eq!(parsed.tab_count(), MAX_STORED_TABS);
     }
 
     #[test]
@@ -1185,8 +1148,8 @@ mod tests {
             ])
         );
 
-        // Unopened remainder merge: if 1 of 2 identical URLs opened and the 2nd failed/disconnected,
-        // the remainder preserves exact duplicate multiplicity AND merges back into the same window!
+        // Unopened remainder merge: if 1 of 2 identical URLs opened and the 2nd overflowed,
+        // the remainder preserves exact duplicate multiplicity AND merges back into the anchor window!
         let primary_partial = SavedSession::from_windows(vec![SavedWindow::new(vec![
             "https://dup.example/".into(),
         ])]);
@@ -1194,7 +1157,7 @@ mod tests {
             windows: vec![
                 SavedWindow {
                     tabs: vec!["https://dup.example/".into(), "https://tail.example/".into()],
-                    merge_into_last_window: true,
+                    anchor_urls: vec!["https://dup.example/".into()],
                 },
                 SavedWindow::new(vec!["https://second-window.example/".into()]),
             ],
@@ -1237,5 +1200,75 @@ mod tests {
         write_pending_restore(tmp.path(), &SavedSession::default()).unwrap();
         assert!(!pending_restore_path(tmp.path()).exists());
         remove_pending_restore(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn audit7_limits_memory_ceiling_and_anchor_url_window_merge() {
+        assert_eq!(MAX_RESTORED_TABS, 200);
+        assert_eq!(MAX_RESTORED_WINDOWS, 20);
+        assert_eq!(MAX_STORED_TABS, 300);
+        assert_eq!(MAX_STORED_WINDOWS, 30);
+
+        // Hard memory ceiling in SNSS parser and sanitize_saved_session
+        let mut b = SnssBuilder::new(3);
+        for w in 0..35i32 {
+            let wid = 100 + w;
+            b.set_window_type(wid, 0);
+            for t in 0..12i32 {
+                let tid = wid * 100 + t;
+                b.set_tab_window(wid, tid);
+                b.set_tab_index(tid, t);
+                b.update_tab_navigation(tid, 0, &format!("https://w{w}t{t}.example/"));
+            }
+        }
+        let parsed = parse_snss_session(&b.finish());
+        assert!(parsed.windows.len() <= MAX_STORED_WINDOWS);
+        assert_eq!(parsed.tab_count(), MAX_STORED_TABS);
+
+        let oversized = SavedSession::from_windows(
+            (0..35)
+                .map(|w| SavedWindow::new((0..12).map(|t| format!("https://s{w}t{t}.example/")).collect()))
+                .collect(),
+        );
+        let sanitized = sanitize_saved_session(oversized);
+        assert!(sanitized.windows.len() <= MAX_STORED_WINDOWS);
+        assert_eq!(sanitized.tab_count(), MAX_STORED_TABS);
+
+        // Anchor-based tail merge attaches to the exact originating window, not blindly to the last window
+        let snss_primary = SavedSession::from_windows(vec![
+            SavedWindow::new(vec!["https://w1-a.example/".into(), "https://w1-b.example/".into()]),
+            SavedWindow::new(vec!["https://w2-new.example/".into()]),
+        ]);
+        let pending_anchored = SavedSession {
+            windows: vec![
+                SavedWindow {
+                    tabs: vec!["https://w1-c.example/".into(), "https://w1-d.example/".into()],
+                    anchor_urls: vec!["https://w1-a.example/".into(), "https://w1-b.example/".into()],
+                },
+                SavedWindow {
+                    tabs: vec!["https://orphan-tail.example/".into()],
+                    anchor_urls: vec!["https://closed-window.example/".into()],
+                },
+            ],
+            failed_attempts: BTreeMap::new(),
+            is_unopened_remainder: true,
+        };
+        let merged = merge_saved_sessions(snss_primary, pending_anchored);
+        assert_eq!(merged.windows.len(), 3);
+        assert_eq!(
+            merged.windows[0].tabs,
+            vec![
+                "https://w1-a.example/",
+                "https://w1-b.example/",
+                "https://w1-c.example/",
+                "https://w1-d.example/",
+            ]
+        );
+        assert_eq!(merged.windows[1].tabs, vec!["https://w2-new.example/"]);
+        assert_eq!(
+            merged.windows[2].tabs,
+            vec!["https://orphan-tail.example/"],
+            "tail whose anchor window was closed must open as a separate window"
+        );
     }
 }
