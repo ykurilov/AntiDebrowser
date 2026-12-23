@@ -511,7 +511,13 @@ where
     if let Err(err) = rename_dir(install_src, final_dir) {
         let _ = fs::remove_dir_all(stage_dir);
         if let Some(bak) = backup {
-            let _ = rename_dir(&bak, final_dir);
+            if let Err(rb_err) = rename_dir(&bak, final_dir) {
+                return Err(RuntimeError::UnpackFailed(format!(
+                    "не удалось установить новый движок Chromium в '{}': {err}; также не удалось автоматически восстановить прежнюю версию ({rb_err}); резервная копия сохранена в '{}'",
+                    final_dir.display(),
+                    bak.display()
+                )));
+            }
         }
         return Err(RuntimeError::UnpackFailed(format!(
             "не удалось установить новый движок Chromium в '{}': {err}",
@@ -535,13 +541,34 @@ where
             Ok((final_bin, probed))
         }
         None => {
-            let _ = fs::remove_dir_all(final_dir);
-            if let Some(bak) = backup {
-                let _ = rename_dir(&bak, final_dir);
+            let rm_res = match fs::remove_dir_all(final_dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+            match (backup, rm_res) {
+                (None, Ok(())) => Err(RuntimeError::UnpackFailed(
+                    "установленный движок Chromium не прошёл проверку после переноса; установка отменена".into(),
+                )),
+                (None, Err(rm_err)) => Err(RuntimeError::UnpackFailed(format!(
+                    "установленный движок Chromium не прошёл проверку после переноса; не удалось удалить повреждённый каталог '{}': {rm_err}",
+                    final_dir.display()
+                ))),
+                (Some(bak), Err(rm_err)) => Err(RuntimeError::UnpackFailed(format!(
+                    "установленный движок Chromium не прошёл проверку после переноса; не удалось удалить повреждённый каталог '{}' для отката ({rm_err}); резервная копия сохранена в '{}'",
+                    final_dir.display(),
+                    bak.display()
+                ))),
+                (Some(bak), Ok(())) => match rename_dir(&bak, final_dir) {
+                    Ok(()) => Err(RuntimeError::UnpackFailed(
+                        "установленный движок Chromium не прошёл проверку после переноса; восстановлена предыдущая версия".into(),
+                    )),
+                    Err(rb_err) => Err(RuntimeError::UnpackFailed(format!(
+                        "установленный движок Chromium не прошёл проверку после переноса; не удалось восстановить предыдущую версию ({rb_err}); резервная копия сохранена в '{}'",
+                        bak.display()
+                    ))),
+                },
             }
-            Err(RuntimeError::UnpackFailed(
-                "установленный движок Chromium не прошёл проверку после переноса; восстановлена предыдущая версия".into(),
-            ))
         }
     }
 }
@@ -1782,5 +1809,67 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("-old-"))
             .collect();
         assert!(leftovers4.is_empty(), "backup dir must be removed after verified swap");
+    }
+
+    #[test]
+    fn audit6_swap_staged_runtime_first_install_message_and_rollback_failure_reports_backup_path() {
+        let tmp = TempDirGuard::new("swap-audit6");
+        let root = tmp.path().join("runtimes");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. First install (no backup) failing verification must NOT claim previous version was restored
+        let fresh_final = root.join("patched-first-install");
+        let stage1 = root.join(".stage-first");
+        fs::create_dir_all(&stage1).unwrap();
+        fs::write(stage1.join("chrome"), b"broken").unwrap();
+        let err_first = swap_staged_runtime_dir(
+            &root,
+            "patched-first-install",
+            &stage1,
+            &stage1,
+            &fresh_final,
+            |from, to| fs::rename(from, to),
+            |dir| Some(dir.join("chrome")),
+            |_| None,
+        )
+        .unwrap_err();
+        let msg_first = err_first.to_string();
+        assert!(
+            !msg_first.contains("восстановлена предыдущая версия"),
+            "first install failure must not claim previous version was restored: {msg_first}"
+        );
+        assert!(!fresh_final.exists(), "broken first-install dir must be removed");
+
+        // 2. Rollback rename failure must report the preserved backup path in error message
+        let existing_final = root.join("patched-upgrade");
+        let stage2 = root.join(".stage-upgrade");
+        fs::create_dir_all(&existing_final).unwrap();
+        fs::write(existing_final.join("chrome"), b"old-good").unwrap();
+        fs::create_dir_all(&stage2).unwrap();
+        fs::write(stage2.join("chrome"), b"new-broken").unwrap();
+        let mut rename_calls = 0usize;
+        let err_rb = swap_staged_runtime_dir(
+            &root,
+            "patched-upgrade",
+            &stage2,
+            &stage2,
+            &existing_final,
+            |from, to| {
+                rename_calls += 1;
+                if rename_calls == 3 {
+                    // 1: final->bak, 2: stage->final, 3: bak->final (fail rollback!)
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "rollback rename denied"));
+                }
+                fs::rename(from, to)
+            },
+            |dir| Some(dir.join("chrome")),
+            |_| None,
+        )
+        .unwrap_err();
+        let msg_rb = err_rb.to_string();
+        assert!(
+            msg_rb.contains("резервная копия сохранена") && msg_rb.contains("-old-"),
+            "rollback failure must include backup path in error message: {msg_rb}"
+        );
     }
 }

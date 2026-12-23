@@ -221,7 +221,7 @@ fn paths_match_windows(a: &Path, b: &Path) -> bool {
     let nb = strip_windows_verbatim_prefix(b.to_path_buf())
         .to_string_lossy()
         .replace('/', "\\");
-    na.trim_end_matches('\\').eq_ignore_ascii_case(nb.trim_end_matches('\\'))
+    na.trim_end_matches('\\').to_lowercase() == nb.trim_end_matches('\\').to_lowercase()
 }
 
 /// Extracts a CLI flag value in either `--flag=value` or `["--flag", "value"]` form.
@@ -461,6 +461,13 @@ mod tests {
             Path::new(r"C:\Users\Alice\Profiles\p_1"),
             Path::new(r"C:\Users\Alice\Profiles\p_2")
         ));
+        assert!(
+            paths_match_windows(
+                Path::new(r"\\?\C:\Users\Юрий\Профили\p_1"),
+                Path::new(r"c:/users/юрий/профили/p_1/")
+            ),
+            "Unicode Cyrillic paths in different cases must match on Windows"
+        );
     }
 
     #[cfg(target_os = "windows")]

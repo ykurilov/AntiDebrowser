@@ -196,22 +196,26 @@ pub fn has_restorable_session(user_data_dir: &Path) -> bool {
 
 /// Deletes rebuildable GPU/shader caches after stop, preserving all session/auth/prefs/SW data.
 pub fn clean_post_stop_caches(user_data_dir: &Path) {
-    remove_paths(user_data_dir, POST_STOP_CACHE_DIRS, false, "rebuildable post-stop cache");
+    let mut ignored = Vec::new();
+    remove_paths(user_data_dir, POST_STOP_CACHE_DIRS, false, "rebuildable post-stop cache", &mut ignored);
 }
 
 /// Applies optional post-close cleanup policy after Chromium stops.
 /// Surgically prunes `Default/Preferences` without deleting it; never touches
 /// `Default/Secure Preferences`, `Local State`, or `_antidebrowser_stealth`.
-pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPolicy) {
+///
+/// Returns a list of per-path errors encountered during cleanup (`Vec::new()` on full success).
+pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPolicy) -> Vec<String> {
     if !policy.is_any_enabled() {
-        return;
+        return Vec::new();
     }
+    let mut errors = Vec::new();
     if policy.clear_history {
-        remove_paths(user_data_dir, CLOSE_CLEANUP_HISTORY_SQLITE, true, "close cleanup history");
-        remove_paths(user_data_dir, CLOSE_CLEANUP_HISTORY_PATHS, false, "close cleanup history");
+        remove_paths(user_data_dir, CLOSE_CLEANUP_HISTORY_SQLITE, true, "close cleanup history", &mut errors);
+        remove_paths(user_data_dir, CLOSE_CLEANUP_HISTORY_PATHS, false, "close cleanup history", &mut errors);
     }
     if policy.clear_tabs {
-        remove_paths(user_data_dir, RESTORABLE_SESSION_PATHS, false, "close cleanup tabs");
+        remove_paths(user_data_dir, RESTORABLE_SESSION_PATHS, false, "close cleanup tabs", &mut errors);
         let pending_path = user_data_dir.join(crate::session_restore::PENDING_RESTORE_FILENAME);
         if let Err(err) = remove_path_strict(&pending_path) {
             tracing::debug!(
@@ -220,20 +224,26 @@ pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPol
                 error = %err,
                 "post-stop cleanup failed"
             );
+            errors.push(format!("close cleanup tabs ({}): {err}", pending_path.display()));
         }
     }
     if policy.clear_cookies {
-        remove_paths(user_data_dir, CLOSE_CLEANUP_COOKIES_SQLITE, true, "close cleanup cookies");
-        remove_paths(user_data_dir, CLOSE_CLEANUP_COOKIES_PATHS, false, "close cleanup cookies");
+        remove_paths(user_data_dir, CLOSE_CLEANUP_COOKIES_SQLITE, true, "close cleanup cookies", &mut errors);
+        remove_paths(user_data_dir, CLOSE_CLEANUP_COOKIES_PATHS, false, "close cleanup cookies", &mut errors);
     }
     if policy.clear_site_storage {
-        remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_SQLITE, true, "close cleanup site storage");
-        remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_PATHS, false, "close cleanup site storage");
+        remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_SQLITE, true, "close cleanup site storage", &mut errors);
+        remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_PATHS, false, "close cleanup site storage", &mut errors);
     }
-    prune_preferences_for_close_cleanup(user_data_dir, policy);
+    prune_preferences_for_close_cleanup(user_data_dir, policy, &mut errors);
+    errors
 }
 
-fn prune_preferences_for_close_cleanup(user_data_dir: &Path, policy: &CloseCleanupPolicy) {
+fn prune_preferences_for_close_cleanup(
+    user_data_dir: &Path,
+    policy: &CloseCleanupPolicy,
+    errors: &mut Vec<String>,
+) {
     if !(policy.clear_history || policy.clear_cookies || policy.clear_tabs) {
         return;
     }
@@ -241,7 +251,15 @@ fn prune_preferences_for_close_cleanup(user_data_dir: &Path, policy: &CloseClean
     if !fs::symlink_metadata(&prefs_path).is_ok_and(|m| m.is_file()) {
         return;
     }
-    let Ok(Value::Object(mut root)) = fs::read(&prefs_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(()) else {
+    let raw = match fs::read(&prefs_path) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::debug!(path = %prefs_path.display(), error = %err, "failed to read Preferences for cleanup");
+            errors.push(format!("close cleanup preferences ({}): {err}", prefs_path.display()));
+            return;
+        }
+    };
+    let Ok(Value::Object(mut root)) = serde_json::from_slice(&raw) else {
         return;
     };
 
@@ -264,6 +282,7 @@ fn prune_preferences_for_close_cleanup(user_data_dir: &Path, policy: &CloseClean
     if changed {
         if let Err(err) = serialize_prefs(&root).and_then(|enc| write_file_atomic(&prefs_path, &enc)) {
             tracing::debug!(path = %prefs_path.display(), error = %err, "failed to write pruned Preferences");
+            errors.push(format!("close cleanup preferences ({}): {err}", prefs_path.display()));
         }
     }
 }
@@ -279,21 +298,26 @@ fn remove_exception_keys(root: &mut Map<String, Value>, keys: &[&str]) -> bool {
     keys.iter().fold(false, |acc, k| acc | ex.remove(*k).is_some())
 }
 
-fn remove_sqlite_with_sidecars(dir: &Path, rel: &str, context: &str) {
+fn remove_sqlite_with_sidecars(dir: &Path, rel: &str, context: &str, errors: &mut Vec<String>) {
     for suffix in SQLITE_SIDECARS {
         let p = if suffix.is_empty() { dir.join(rel) } else { dir.join(format!("{rel}{suffix}")) };
         if let Err(err) = remove_path_strict(&p) {
             tracing::debug!(path = %p.display(), context, error = %err, "post-stop cleanup failed");
+            errors.push(format!("{context} ({}): {err}", p.display()));
         }
     }
 }
 
-fn remove_paths(dir: &Path, list: &[&str], sqlite: bool, context: &str) {
+fn remove_paths(dir: &Path, list: &[&str], sqlite: bool, context: &str, errors: &mut Vec<String>) {
     for rel in list {
         if sqlite {
-            remove_sqlite_with_sidecars(dir, rel, context);
-        } else if let Err(err) = remove_path_strict(&dir.join(rel)) {
-            tracing::debug!(path = %dir.join(rel).display(), context, error = %err, "post-stop cleanup failed");
+            remove_sqlite_with_sidecars(dir, rel, context, errors);
+        } else {
+            let p = dir.join(rel);
+            if let Err(err) = remove_path_strict(&p) {
+                tracing::debug!(path = %p.display(), context, error = %err, "post-stop cleanup failed");
+                errors.push(format!("{context} ({}): {err}", p.display()));
+            }
         }
     }
 }
@@ -608,8 +632,32 @@ mod tests {
         assert!(root.join(pending_rel).is_file());
 
         // clear_tabs must remove pending restore file along with Chromium sessions
-        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_tabs: true, ..Default::default() });
+        let errs = apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_tabs: true, ..Default::default() });
+        assert!(errs.is_empty());
         assert!(!root.join(pending_rel).exists());
         assert!(!root.join("Default/Sessions").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit6_apply_close_cleanup_policy_reports_removal_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDirGuard::new("cleanup-errors");
+        let root = tmp.path();
+        touch(root, "Default/Network/Cookies", b"cookie-bytes");
+        let net_dir = root.join("Default/Network");
+        fs::set_permissions(&net_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let errs = apply_close_cleanup_policy(
+            root,
+            &CloseCleanupPolicy { clear_cookies: true, ..Default::default() },
+        );
+        fs::set_permissions(&net_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!errs.is_empty(), "expected cleanup error when Cookies parent directory is read-only");
+        assert!(errs.iter().any(|e| e.contains("close cleanup cookies") && e.contains("Cookies")));
     }
 }

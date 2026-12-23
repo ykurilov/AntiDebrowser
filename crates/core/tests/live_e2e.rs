@@ -77,7 +77,7 @@ fn setup_store_and_launcher(guard: &LiveTestGuard) -> (Arc<Store>, Launcher) {
 }
 
 fn headless_opts() -> LaunchOptions {
-    LaunchOptions { headless: true, automation_client: true, sync_geoip: false }
+    LaunchOptions { headless: true, automation_client: true, sync_geoip: false, ..Default::default() }
 }
 
 async fn start_test_http_server(cancel: CancellationToken) -> (u16, tokio::task::JoinHandle<()>) {
@@ -418,7 +418,7 @@ async fn live_e2e_background_launch_preserves_saved_tabs_and_respects_clear_tabs
         .unwrap();
     guard.register_profile(&prof.id);
 
-    let bg_opts = LaunchOptions { headless: false, automation_client: true, sync_geoip: false };
+    let bg_opts = LaunchOptions { headless: false, automation_client: true, sync_geoip: false, ..Default::default() };
     let expected_urls = vec![
         format!("http://127.0.0.1:{http_port}/tab1"),
         format!("http://127.0.0.1:{http_port}/tab2"),
@@ -426,7 +426,7 @@ async fn live_e2e_background_launch_preserves_saved_tabs_and_respects_clear_tabs
     ];
 
     // 1. First background launch: open 3 real tabs, remove initial about:blank, stop cleanly.
-    let dp1 = launcher.start_profile(&prof.id, bg_opts).await.unwrap().runtime.debug_port.unwrap();
+    let dp1 = launcher.start_profile(&prof.id, bg_opts.clone()).await.unwrap().runtime.debug_port.unwrap();
     let mut cdp1 = CdpTestClient::connect(dp1).await.unwrap();
     let initial_blanks = page_target_ids(&cdp1.rpc("Target.getTargets", json!({}), None).await.unwrap());
     for u in &expected_urls {
@@ -464,7 +464,7 @@ async fn live_e2e_background_launch_preserves_saved_tabs_and_respects_clear_tabs
     );
 
     // 2. Second background launch: all 3 user tabs must be restored without stray about:blank.
-    let dp2 = launcher.start_profile(&prof.id, bg_opts).await.unwrap().runtime.debug_port.unwrap();
+    let dp2 = launcher.start_profile(&prof.id, bg_opts.clone()).await.unwrap().runtime.debug_port.unwrap();
     let mut cdp2 = CdpTestClient::connect(dp2).await.unwrap();
     let dl = Instant::now() + Duration::from_secs(8);
     let mut page_urls: Vec<String> = Vec::new();
