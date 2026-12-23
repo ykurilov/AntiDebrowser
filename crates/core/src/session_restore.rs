@@ -319,14 +319,33 @@ fn find_anchor_window_index(windows: &[SavedWindow], norm_anchors: &[String]) ->
         return None;
     }
     let mut best: Option<(usize, usize)> = None;
+    let mut tied = false;
     for (idx, w) in windows.iter().enumerate() {
         let tab_norms: HashSet<String> = w.tabs.iter().map(|u| normalize_url_for_dedup(u)).collect();
         let matches = norm_anchors.iter().filter(|a| tab_norms.contains(*a)).count();
-        if matches > 0 && best.is_none_or(|(_, best_matches)| matches > best_matches) {
-            best = Some((idx, matches));
+        if matches == 0 {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((idx, matches));
+                tied = false;
+            }
+            Some((_, best_matches)) if matches > best_matches => {
+                best = Some((idx, matches));
+                tied = false;
+            }
+            Some((_, best_matches)) if matches == best_matches => {
+                tied = true;
+            }
+            _ => {}
         }
     }
-    best.map(|(idx, _)| idx)
+    if tied {
+        None
+    } else {
+        best.map(|(idx, _)| idx)
+    }
 }
 
 /// Reads the latest Chromium SNSS session and merges any unrecovered pending restore file.
@@ -1269,6 +1288,55 @@ mod tests {
             merged.windows[2].tabs,
             vec!["https://orphan-tail.example/"],
             "tail whose anchor window was closed must open as a separate window"
+        );
+    }
+
+    #[test]
+    fn audit8_c3_anchor_tie_opens_separate_window() {
+        // Two windows in SNSS tie on max anchor match score -> must NOT blindly attach to window 0
+        let snss_tied = SavedSession::from_windows(vec![
+            SavedWindow::new(vec!["https://shared.example/".into(), "https://w1-other.example/".into()]),
+            SavedWindow::new(vec!["https://shared.example/".into(), "https://w2-other.example/".into()]),
+        ]);
+        let pending_tied = SavedSession {
+            windows: vec![SavedWindow {
+                tabs: vec!["https://tail-tied.example/".into()],
+                anchor_urls: vec!["https://shared.example/".into()],
+            }],
+            failed_attempts: BTreeMap::new(),
+            is_unopened_remainder: true,
+        };
+        let merged = merge_saved_sessions(snss_tied, pending_tied);
+        assert_eq!(
+            merged.windows.len(),
+            3,
+            "tied anchor match must open remainder as a separate window instead of attaching to window 0"
+        );
+        assert_eq!(merged.windows[2].tabs, vec!["https://tail-tied.example/"]);
+
+        // Unique strictly higher score beats earlier tie
+        let snss_unique_winner = SavedSession::from_windows(vec![
+            SavedWindow::new(vec!["https://shared.example/".into()]),
+            SavedWindow::new(vec!["https://shared.example/".into()]),
+            SavedWindow::new(vec!["https://shared.example/".into(), "https://unique.example/".into()]),
+        ]);
+        let pending_unique = SavedSession {
+            windows: vec![SavedWindow {
+                tabs: vec!["https://tail-win.example/".into()],
+                anchor_urls: vec!["https://shared.example/".into(), "https://unique.example/".into()],
+            }],
+            failed_attempts: BTreeMap::new(),
+            is_unopened_remainder: true,
+        };
+        let merged_win = merge_saved_sessions(snss_unique_winner, pending_unique);
+        assert_eq!(merged_win.windows.len(), 3);
+        assert_eq!(
+            merged_win.windows[2].tabs,
+            vec![
+                "https://shared.example/",
+                "https://unique.example/",
+                "https://tail-win.example/",
+            ]
         );
     }
 }

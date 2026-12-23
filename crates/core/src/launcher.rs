@@ -211,16 +211,16 @@ async fn restore_session_after_launch(
     needs_background_window_init: bool,
     clear_tabs: bool,
     cancel: CancellationToken,
-) {
+) -> SavedSession {
     if !needs_background_window_init && saved_session.is_empty() {
-        return;
+        return SavedSession::default();
     }
     if cancel.is_cancelled() {
         if !clear_tabs && !saved_session.is_empty() {
-            let snapshot = saved_session.as_prelaunch_snapshot();
-            persist_pending_restore_outcome(user_data_dir, &snapshot, false).await;
+            persist_pending_restore_outcome(user_data_dir, saved_session, false).await;
+            return saved_session.clone();
         }
-        return;
+        return SavedSession::default();
     }
     let init_timeout = session_restore_timeout(saved_session);
     let result = if needs_background_window_init {
@@ -228,16 +228,14 @@ async fn restore_session_after_launch(
     } else {
         restore_pending_tabs_in_existing_window(debug_port, saved_session, init_timeout, cancel.clone()).await
     };
-    if cancel.is_cancelled() {
-        if !clear_tabs && !saved_session.is_empty() {
-            let snapshot = saved_session.as_prelaunch_snapshot();
-            persist_pending_restore_outcome(user_data_dir, &snapshot, false).await;
-        }
-        return;
-    }
     match result {
         Ok(outcome) => {
             persist_pending_restore_outcome(user_data_dir, &outcome.pending, clear_tabs).await;
+            if clear_tabs {
+                SavedSession::default()
+            } else {
+                outcome.pending
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -247,9 +245,12 @@ async fn restore_session_after_launch(
                 "failed to create initial background window / restore session via CDP"
             );
             if !saved_session.is_empty() {
-                let snapshot = saved_session.as_prelaunch_snapshot();
-                persist_pending_restore_outcome(user_data_dir, &snapshot, clear_tabs).await;
+                persist_pending_restore_outcome(user_data_dir, saved_session, clear_tabs).await;
+                if !clear_tabs {
+                    return saved_session.clone();
+                }
             }
+            SavedSession::default()
         }
     }
 }
@@ -496,6 +497,7 @@ struct LauncherState {
     shutting_down: Arc<AtomicBool>,
     updating_paused: Arc<AtomicBool>,
     paused_keep_open_profiles: StdMutex<Vec<String>>,
+    rollback_cleanup_errors: StdMutex<Vec<String>>,
     shutdown_cancel: StdMutex<CancellationToken>,
     status_tx: broadcast::Sender<ProfileRuntimeView>,
 }
@@ -523,6 +525,7 @@ impl Launcher {
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 updating_paused: Arc::new(AtomicBool::new(false)),
                 paused_keep_open_profiles: StdMutex::new(Vec::new()),
+                rollback_cleanup_errors: StdMutex::new(Vec::new()),
                 shutdown_cancel: StdMutex::new(CancellationToken::new()),
                 status_tx,
             }),
@@ -700,7 +703,8 @@ impl Launcher {
                     profile = fresh;
                     continue;
                 }
-                let meta_changed = fresh.keep_open != profile.keep_open
+                let meta_changed = fresh.name != profile.name
+                    || fresh.keep_open != profile.keep_open
                     || fresh.extensions != profile.extensions
                     || fresh.close_cleanup != profile.close_cleanup;
                 profile = fresh;
@@ -853,7 +857,7 @@ impl Launcher {
             }
         };
 
-        restore_session_after_launch(
+        let persisted_pending = restore_session_after_launch(
             profile_id,
             debug_port,
             &user_data_dir,
@@ -865,7 +869,7 @@ impl Launcher {
         .await;
 
         if let Some(err) = self.launch_cancel_error(&launch_cancel) {
-            if !profile.close_cleanup.clear_tabs && !saved_session.is_empty() {
+            if !profile.close_cleanup.clear_tabs && persisted_pending.is_empty() && !saved_session.is_empty() {
                 let snapshot = saved_session.as_prelaunch_snapshot();
                 persist_pending_restore_outcome(&user_data_dir, &snapshot, false).await;
             }
@@ -1354,6 +1358,18 @@ impl Launcher {
                 errors.push("фоновая очистка кэша и данных профилей не успела завершиться вовремя".into());
             }
         }
+        let rollback_errors = std::mem::take(
+            &mut *self
+                .inner
+                .rollback_cleanup_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for e in rollback_errors {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
         (errors, stopped_keep_open)
     }
 
@@ -1674,7 +1690,17 @@ impl Launcher {
         if let Some(r) = relay { r.close(); }
         if close_cleanup.is_any_enabled() {
             let clear_rx = self.spawn_post_stop_cache_clear(profile_id.to_owned(), user_data_dir.to_path_buf());
-            let _ = await_cache_clear_rx(clear_rx).await;
+            let cleanup_errs = await_cache_clear_rx(clear_rx).await;
+            if !cleanup_errs.is_empty() && self.is_launch_blocked() {
+                let mut buf = self
+                    .inner
+                    .rollback_cleanup_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for e in cleanup_errs {
+                    buf.push(format!("очистка профиля '{profile_id}': {e}"));
+                }
+            }
         }
         self.broadcast_error(profile_id, keep_open, error);
     }
@@ -4714,6 +4740,161 @@ mod tests {
             assert!(
                 logged.lines().any(|l| l == "--no-startup-window"),
                 "concurrent keep_open=true during GeoIP must recompute background_launch:\n{logged}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit8_c3_rollback_cleanup_errors_and_name_change_during_geoip() {
+        let tmp = TempDirGuard::new("audit8-c3");
+        let store = Arc::new(Store::open(&tmp.path().join("test.db")).unwrap());
+        let restart_log = tmp.path().join("chrome-args.log");
+        let patched_dir = tmp.path().join("runtimes/patched-chromium-155.0.8059.85");
+        std::fs::create_dir_all(&patched_dir).unwrap();
+        let fake_chrome = patched_dir.join("chrome");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_chrome,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 155.0.8059.85'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nexit 1\n",
+                    restart_log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        store
+            .save_settings(&AppSettings {
+                active_runtime_id: Some("custom".into()),
+                custom_chromium_path: Some(fake_chrome.to_string_lossy().into_owned()),
+                data_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let launcher = Arc::new(Launcher::new(store.clone(), tmp.path().to_path_buf()));
+
+        // 1. C3 #3: Rollback cleanup errors during cancelled launch must propagate to stop_all_internal
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let p_rb = store
+                .create_profile(
+                    ProfileCreateInput {
+                        id: Some("p_rb_clnerr001".into()),
+                        name: "RollbackCleanupErr".into(),
+                        close_cleanup: Some(CloseCleanupPolicy {
+                            clear_cookies: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    155,
+                    8,
+                )
+                .unwrap();
+            let d_rb = resolve_profile_dir(&launcher.profiles_root(), &p_rb.id).unwrap();
+            let net_dir = d_rb.join("Default/Network");
+            std::fs::create_dir_all(&net_dir).unwrap();
+            std::fs::write(net_dir.join("Cookies"), b"locked-cookie").unwrap();
+            std::fs::set_permissions(&net_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let launcher_bg = launcher.clone();
+            let pid_bg = p_rb.id.clone();
+            let dir_bg = d_rb.clone();
+            let cleanup_policy = p_rb.close_cleanup.clone();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let bg_task = tokio::spawn(async move {
+                let tok = launcher_bg.current_shutdown_token().child_token();
+                let _sg = StartingGuard::enter(
+                    &launcher_bg.inner.starting_profiles,
+                    &launcher_bg.inner.starting_entry_seq,
+                    &pid_bg,
+                    None,
+                    tok.clone(),
+                );
+                let lock = launcher_bg.get_profile_lock(&pid_bg);
+                let _guard = lock.lock().await;
+                let _ = ready_tx.send(());
+                tok.cancelled().await;
+                launcher_bg
+                    .rollback_failed_launch_after_exit(
+                        &pid_bg,
+                        9699,
+                        None,
+                        false,
+                        &dir_bg,
+                        &cleanup_policy,
+                        "cancelled during shutdown".into(),
+                    )
+                    .await;
+            });
+
+            ready_rx.await.unwrap();
+            let err = launcher
+                .stop_all_graceful_checked_with_timeout(Duration::from_secs(5))
+                .await
+                .expect_err("stop_all_graceful_checked must report rollback cleanup failure");
+            let _ = bg_task.await;
+            std::fs::set_permissions(&net_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                err.contains("Cookies") || err.contains("очист"),
+                "expected rollback cleanup error in stop_all output, got: {err}"
+            );
+        }
+
+        // 2. C3 #20: Concurrent name change during GeoIP rebuilds spec with updated --aliasmode-window-label
+        #[cfg(unix)]
+        {
+            let stall_p = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stall_port = stall_p.local_addr().unwrap().port();
+            let p_ren = store
+                .create_profile(
+                    ProfileCreateInput {
+                        id: Some("p_geo_ren00001".into()),
+                        name: "OriginalName".into(),
+                        proxy: Some(ProxySpec {
+                            scheme: ProxyScheme::Http,
+                            host: "127.0.0.1".into(),
+                            port: stall_port,
+                            username: String::new(),
+                            password: RedactedString::default(),
+                        }),
+                        ..Default::default()
+                    },
+                    155,
+                    8,
+                )
+                .unwrap();
+            let sc = store.clone();
+            let pid_r = p_ren.id.clone();
+            let mut_task = tokio::spawn(async move {
+                let _acc = stall_p.accept().await;
+                let _ = sc.update_profile(
+                    &pid_r,
+                    ProfileUpdateInput {
+                        name: Some("RenamedDuringGeoIP".into()),
+                        ..Default::default()
+                    },
+                );
+            });
+            let _ = std::fs::remove_file(&restart_log);
+            let _ = launcher
+                .start_profile(
+                    &p_ren.id,
+                    LaunchOptions {
+                        sync_geoip: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            mut_task.abort();
+            let logged = std::fs::read_to_string(&restart_log).unwrap();
+            assert!(
+                logged.lines().any(|l| l == "--aliasmode-window-label=RenamedDuringGeoIP"),
+                "concurrent name change during GeoIP must update --aliasmode-window-label:\n{logged}"
             );
         }
     }

@@ -147,6 +147,22 @@ pub fn is_forbidden_runtime_path(path: &Path) -> bool {
         || n.contains("aliasmode")
 }
 
+fn cleanup_orphaned_broken_runtime_dirs(runtimes_root: &Path) {
+    let Ok(entries) = fs::read_dir(runtimes_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().ok().is_some_and(|ft| ft.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".broken-"))
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Discovers usable Chromium runtimes, prioritizing `PatchedChromium` above `ChromeForTesting` and `StockChromium`.
 pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<RuntimeInfo> {
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
@@ -160,7 +176,9 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
     }
 
     // 2. Managed runtimes under <data_dir>/runtimes/*/
-    if let Ok(entries) = fs::read_dir(data_dir.join("runtimes")) {
+    let runtimes_root = data_dir.join("runtimes");
+    cleanup_orphaned_broken_runtime_dirs(&runtimes_root);
+    if let Ok(entries) = fs::read_dir(&runtimes_root) {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -285,6 +303,7 @@ async fn install_runtime_archive(
     let runtime_id = format!("managed-{}", spec.dir_name);
     let runtimes_root = data_dir.join("runtimes");
     fs::create_dir_all(&runtimes_root)?;
+    cleanup_orphaned_broken_runtime_dirs(&runtimes_root);
     let final_dir = runtimes_root.join(spec.dir_name);
     let emit = |stage: &str, dl: u64, tot: Option<u64>| {
         on_progress(RuntimeDownloadProgress { runtime_id: runtime_id.clone(), downloaded_bytes: dl, total_bytes: tot, stage: stage.into() });
@@ -1954,5 +1973,25 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".broken-"))
             .collect();
         assert_eq!(broken_dirs.len(), 1, "broken dir must be moved aside as .broken-<uuid>");
+    }
+
+    #[test]
+    fn audit8_c3_discover_runtimes_cleans_orphaned_broken_dirs() {
+        let tmp = TempDirGuard::new("clean-broken-dirs");
+        let root = tmp.path().join("runtimes");
+        let broken1 = root.join(".broken-11111111");
+        let broken2 = root.join(".broken-22222222");
+        let kept = root.join("patched-chromium-155");
+        fs::create_dir_all(&broken1).unwrap();
+        fs::write(broken1.join("junk.bin"), b"junk").unwrap();
+        fs::create_dir_all(&broken2).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("keep.txt"), b"ok").unwrap();
+
+        let _ = discover_runtimes(tmp.path(), None);
+
+        assert!(!broken1.exists(), "discover_runtimes must remove orphaned .broken-* dirs");
+        assert!(!broken2.exists(), "discover_runtimes must remove all orphaned .broken-* dirs");
+        assert!(kept.exists(), "non-broken runtime dirs must not be removed");
     }
 }
