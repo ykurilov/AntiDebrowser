@@ -1179,7 +1179,7 @@ impl CdpBrowserSession {
                 ));
             } else if tabs.is_empty() {
                 self.new_tab(Some("about:blank"), false).await?.target_id
-            } else if tabs.len() == 1 && is_blank_placeholder_url(&tabs[0].url) {
+            } else if !tabs.is_empty() && tabs.iter().all(|t| is_blank_placeholder_url(&t.url)) {
                 let tid = tabs[0].target_id.clone();
                 self.st.active_target_id = Some(tid.clone());
                 tid
@@ -3241,5 +3241,17 @@ mod tests {
         assert!(matches!(s_multi.evaluate("1+1").await, Err(CdpSessionError::TabNotFound(_))));
         assert!(!cdp_multi.methods().contains(&"Runtime.evaluate".into()));
         s_multi.disconnect().await;
+
+        // 4. Multiple tabs where ALL tabs are blank placeholders (e.g. about:blank + chrome://newtab):
+        //    auto-selection of the first blank tab is allowed on owned profile.
+        let cdp_all_blank = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp_all_blank.set_target_url("T1", "about:blank");
+        cdp_all_blank.add_target("T2", "New Tab", "chrome://newtab/");
+        cdp_all_blank.add_target("T3", "", "");
+        let mut s_all_blank = CdpBrowserSession::connect(&cdp_all_blank.ws_url, None).await.unwrap();
+        s_all_blank.set_isolate_user_tabs(false);
+        assert!(s_all_blank.evaluate("1+1").await.is_ok(), "all-blank placeholder tabs must auto-select first tab");
+        assert_eq!(s_all_blank.active_target_id(), Some("T1"));
+        s_all_blank.disconnect().await;
     }
 }

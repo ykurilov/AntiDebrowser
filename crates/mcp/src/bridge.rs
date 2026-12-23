@@ -33,8 +33,8 @@ pub enum BridgeError {
     NotRunning(String),
     #[error("AntiDebrowser.app not found for background autostart; start AntiDebrowser manually or set ANTIDEBROWSER_APP_PATH")]
     AppBundleNotFound,
-    #[error("AntiDebrowser did not become ready within {0:?} after background launch")]
-    AutostartTimeout(Duration),
+    #[error("{}", format_autostart_timeout(*waited, *process_running))]
+    AutostartTimeout { waited: Duration, process_running: bool },
     #[error("failed to launch AntiDebrowser.app: {0}")]
     LaunchFailed(String),
     #[error("HTTP transport error: {0}")]
@@ -55,6 +55,17 @@ impl BridgeError {
     }
     pub fn is_origin_mismatch(&self) -> bool {
         matches!(self, Self::Api { code, .. } if code == "origin_mismatch")
+    }
+    pub fn is_ambiguous_after_send(&self) -> bool {
+        matches!(self, Self::TransportAfterSend(_) | Self::Http(_) | Self::InvalidJson(_))
+    }
+}
+
+fn format_autostart_timeout(waited: Duration, process_running: bool) -> String {
+    if process_running {
+        format!("Процесс AntiDebrowser запущен, но локальный API не отвечает (ожидание {waited:?})")
+    } else {
+        format!("AntiDebrowser did not become ready within {waited:?} after background launch")
     }
 }
 
@@ -131,6 +142,7 @@ pub struct LocalApiBridge {
     client: reqwest::Client,
     cached_descriptor: Option<RuntimeDescriptor>,
     api_timeout: Duration,
+    open_timeout: Duration,
     health_timeout: Duration,
     autostart_wait_timeout: Duration,
     #[cfg(test)]
@@ -157,6 +169,7 @@ impl LocalApiBridge {
             client,
             cached_descriptor: None,
             api_timeout: DEFAULT_API_TIMEOUT,
+            open_timeout: OPEN_PROFILE_TIMEOUT,
             health_timeout: HEALTH_TIMEOUT,
             autostart_wait_timeout: AUTOSTART_WAIT_TIMEOUT,
             #[cfg(test)]
@@ -167,6 +180,11 @@ impl LocalApiBridge {
     }
 
     pub fn data_dir(&self) -> &Path { &self.data_dir }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_timeout_for_test(&mut self, timeout: Duration) {
+        self.open_timeout = timeout;
+    }
 
     pub fn clone_no_autostart(&self) -> Self {
         let mut copy = self.clone();
@@ -219,7 +237,11 @@ impl LocalApiBridge {
             }
             tokio::time::sleep(AUTOSTART_POLL_INTERVAL).await;
         }
-        Err(BridgeError::AutostartTimeout(self.autostart_wait_timeout))
+        let process_running = self.is_app_process_running().await;
+        Err(BridgeError::AutostartTimeout {
+            waited: self.autostart_wait_timeout,
+            process_running,
+        })
     }
 
     async fn probe_health(&self, desc: &RuntimeDescriptor) -> Result<HealthResponse, BridgeError> {
@@ -242,7 +264,7 @@ impl LocalApiBridge {
         }
         #[cfg(target_os = "macos")]
         {
-            if is_macos_antidebrowser_running_by_pgrep().await {
+            if is_default_data_dir(&self.data_dir) && is_macos_antidebrowser_running_by_pgrep().await {
                 return true;
             }
         }
@@ -396,7 +418,7 @@ impl LocalApiBridge {
         if let Some(req_id) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
             body["client_request_id"] = Value::String(req_id.to_owned());
         }
-        self.request_typed(Method::POST, &profile_path(id, "/open"), Some(body), OPEN_PROFILE_TIMEOUT).await
+        self.request_typed(Method::POST, &profile_path(id, "/open"), Some(body), self.open_timeout).await
     }
 
     pub async fn close_profile(&mut self, id: &str) -> Result<CloseProfileResponse, BridgeError> {
@@ -563,15 +585,76 @@ async fn is_pid_running_antidebrowser(pid: u32) -> bool {
     is_antidebrowser_app_comm(&comm)
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+async fn is_pid_running_antidebrowser(pid: u32) -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(output) = cmd.output().await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    is_windows_tasklist_antidebrowser_csv(&stdout)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 async fn is_pid_running_antidebrowser(_pid: u32) -> bool {
     false
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_tasklist_antidebrowser_csv(stdout: &str) -> bool {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('"') else { continue };
+        let Some((image_name, after_quote)) = rest.split_once('"') else { continue };
+        if !after_quote.is_empty() && !after_quote.starts_with(',') {
+            continue;
+        }
+        if is_antidebrowser_app_comm(image_name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_default_data_dir(data_dir: &Path) -> bool {
+    let default_dir = default_data_dir();
+    if data_dir == default_dir {
+        return true;
+    }
+    match (std::fs::canonicalize(data_dir), std::fs::canonicalize(&default_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() is a standard POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_pgrep_args(uid: u32) -> [String; 4] {
+    ["-u".to_owned(), uid.to_string(), "-ix".to_owned(), "antidebrowser".to_owned()]
+}
+
 #[cfg(target_os = "macos")]
 async fn is_macos_antidebrowser_running_by_pgrep() -> bool {
+    let args = macos_pgrep_args(current_euid());
     Command::new("pgrep")
-        .args(["-ix", "antidebrowser"])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -822,5 +905,59 @@ mod tests {
         assert_eq!(reqs[0].1["client_request_id"].as_str(), Some("req-abc-1"));
         assert_eq!(reqs[1].0, "POST /v1/profiles/p1/close");
         assert_eq!(reqs[1].1["expected_request_id"].as_str(), Some("req-abc-1"));
+    }
+
+    #[tokio::test]
+    async fn autostart_timeout_distinguishes_running_process_from_not_running() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+
+        let empty_dir = std::env::temp_dir().join(format!("antidebrowser-mcp-timeout-msg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        // 1. Process is already running, but local API never becomes ready -> clear Russian message.
+        let mut bridge_running = LocalApiBridge::new(empty_dir.clone(), false);
+        bridge_running.autostart_wait_timeout = Duration::from_millis(120);
+        bridge_running.test_process_running = Some(Arc::new(AtomicBool::new(true)));
+        bridge_running.test_launch_calls = Some(Arc::new(AtomicUsize::new(0)));
+        let err_running = bridge_running.ensure_ready().await.unwrap_err().to_string();
+        assert!(
+            err_running.contains("Процесс AntiDebrowser запущен, но локальный API не отвечает"),
+            "expected clear message when process is running, got: {err_running}"
+        );
+
+        // 2. Process is NOT running after launch -> standard background launch timeout message.
+        let mut bridge_down = LocalApiBridge::new(empty_dir.clone(), false);
+        bridge_down.autostart_wait_timeout = Duration::from_millis(120);
+        bridge_down.test_process_running = Some(Arc::new(AtomicBool::new(false)));
+        bridge_down.test_launch_calls = Some(Arc::new(AtomicUsize::new(0)));
+        let err_down = bridge_down.ensure_ready().await.unwrap_err().to_string();
+        assert!(
+            err_down.contains("did not become ready") && !err_down.contains("Процесс AntiDebrowser запущен"),
+            "expected background launch timeout message when process is not running, got: {err_down}"
+        );
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn pgrep_filters_by_uid_default_data_dir_only_and_windows_tasklist_csv_excludes_mcp() {
+        assert_eq!(macos_pgrep_args(501), ["-u", "501", "-ix", "antidebrowser"]);
+        assert!(is_default_data_dir(&default_data_dir()));
+        assert!(!is_default_data_dir(Path::new("/tmp/antidebrowser-custom-data-dir-test")));
+
+        assert!(is_windows_tasklist_antidebrowser_csv(
+            "\"AntiDebrowser.exe\",\"4242\",\"Console\",\"1\",\"120,000 K\"\r\n"
+        ));
+        assert!(is_windows_tasklist_antidebrowser_csv(
+            "\"antidebrowser.exe\",\"4242\",\"Console\",\"1\",\"120,000 K\"\n"
+        ));
+        assert!(!is_windows_tasklist_antidebrowser_csv(
+            "\"antidebrowser-mcp.exe\",\"4242\",\"Console\",\"1\",\"12,000 K\"\r\n"
+        ));
+        assert!(!is_windows_tasklist_antidebrowser_csv(
+            "INFO: No tasks are running which match the specified criteria.\r\n"
+        ));
+        assert!(!is_windows_tasklist_antidebrowser_csv(""));
     }
 }
