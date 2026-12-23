@@ -825,4 +825,143 @@ mod tests {
         assert!(!flag.load(Ordering::Acquire));
         let _reacquired = commands::UpdatingGuard::try_acquire(&flag).expect("acquire after drop succeeds");
     }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn unsigned_zip_same_path_reinstall_updates_same_name_and_separates_different_extension() {
+        let tmp = TempDataDir::new("unsigned-zip-same-path");
+        let state = tmp.open_state();
+        let zip_path = tmp.0.join("ext.zip");
+
+        // 1. Install Alpha Ext v1 from ext.zip
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[
+                ("manifest.json", br#"{"manifest_version":3,"name":"Alpha Ext","version":"1.0.0"}"#),
+                ("alpha.js", b"console.log('alpha v1');"),
+            ]),
+        )
+        .unwrap();
+        let alpha_v1 = commands::install_extension_impl(&state, &zip_path.to_string_lossy()).await.unwrap();
+        assert_eq!(alpha_v1.name, "Alpha Ext");
+        assert_eq!(state.store.list_extensions().unwrap().len(), 1);
+
+        // 2. Reinstall Alpha Ext v2 from the same ext.zip (case/trim-insensitive match) -> updates in place
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[
+                ("manifest.json", br#"{"manifest_version":3,"name":" alpha ext ","version":"2.0.0"}"#),
+                ("alpha_v2.js", b"console.log('alpha v2');"),
+            ]),
+        )
+        .unwrap();
+        let alpha_v2 = commands::install_extension_impl(&state, &zip_path.to_string_lossy()).await.unwrap();
+        assert_eq!(alpha_v2.id, alpha_v1.id, "same extension from same ZIP must update existing record");
+        assert_eq!(alpha_v2.load_dir, alpha_v1.load_dir);
+        assert_eq!(state.store.list_extensions().unwrap().len(), 1);
+        assert!(PathBuf::from(&alpha_v2.load_dir).join("alpha_v2.js").is_file());
+
+        // 3. Install a different unsigned extension Beta Ext overwritten onto the same ext.zip path -> new record
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[
+                ("manifest.json", br#"{"manifest_version":3,"name":"Beta Ext","version":"1.0.0"}"#),
+                ("beta.js", b"console.log('beta v1');"),
+            ]),
+        )
+        .unwrap();
+        let beta_v1 = commands::install_extension_impl(&state, &zip_path.to_string_lossy()).await.unwrap();
+        assert_ne!(beta_v1.id, alpha_v1.id, "different extension from same ZIP path must get a new id");
+        assert_ne!(beta_v1.load_dir, alpha_v1.load_dir, "different extension must not overwrite existing dir");
+        assert_ne!(beta_v1.extension_id, alpha_v1.extension_id);
+        assert_eq!(state.store.list_extensions().unwrap().len(), 2);
+        assert!(PathBuf::from(&alpha_v2.load_dir).join("alpha_v2.js").is_file());
+        assert!(PathBuf::from(&beta_v1.load_dir).join("beta.js").is_file());
+
+        // 4. Reinstalling Beta Ext v2 from the same ext.zip updates Beta Ext without touching Alpha Ext
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[
+                ("manifest.json", br#"{"manifest_version":3,"name":"Beta Ext","version":"2.0.0"}"#),
+                ("beta_v2.js", b"console.log('beta v2');"),
+            ]),
+        )
+        .unwrap();
+        let beta_v2 = commands::install_extension_impl(&state, &zip_path.to_string_lossy()).await.unwrap();
+        assert_eq!(beta_v2.id, beta_v1.id);
+        assert_eq!(state.store.list_extensions().unwrap().len(), 2);
+        assert!(PathBuf::from(&alpha_v2.load_dir).join("alpha_v2.js").is_file());
+        assert!(PathBuf::from(&beta_v2.load_dir).join("beta_v2.js").is_file());
+    }
 }
