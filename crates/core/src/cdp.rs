@@ -61,6 +61,36 @@ pub struct CdpVersionInfo {
     pub user_agent: Option<String>,
 }
 
+/// Strictly validates that `webSocketDebuggerUrl` uses `ws://`, a literal loopback IP (`127.0.0.1` or `::1`),
+/// no credentials, and the exact expected `debug_port`.
+pub fn validate_cdp_ws_url(raw_url: &str, expected_port: u16) -> Result<url::Url, CdpError> {
+    let parsed = url::Url::parse(raw_url.trim())
+        .map_err(|e| CdpError::InvalidResponse(format!("invalid webSocketDebuggerUrl '{raw_url}': {e}")))?;
+    if parsed.scheme() != "ws" {
+        return Err(CdpError::InvalidResponse(format!("disallowed webSocketDebuggerUrl scheme '{}'", parsed.scheme())));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CdpError::InvalidResponse("webSocketDebuggerUrl must not contain userinfo".into()));
+    }
+    let is_loopback_ip = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST
+    ) || matches!(
+        parsed.host(),
+        Some(url::Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST
+    );
+    if !is_loopback_ip {
+        return Err(CdpError::InvalidResponse(format!("non-loopback host in webSocketDebuggerUrl: {:?}", parsed.host_str())));
+    }
+    if parsed.port() != Some(expected_port) {
+        return Err(CdpError::InvalidResponse(format!(
+            "webSocketDebuggerUrl port {:?} does not match expected debug_port {expected_port}",
+            parsed.port()
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Fetches `http://127.0.0.1:<debug_port>/json/version` bypassing any system proxy.
 pub async fn fetch_cdp_version(debug_port: u16, timeout: Duration) -> Result<CdpVersionInfo, CdpError> {
     let client = reqwest::Client::builder()
@@ -81,9 +111,7 @@ pub async fn fetch_cdp_version(debug_port: u16, timeout: Duration) -> Result<Cdp
         .await
         .map_err(|_| CdpError::Timeout(format!("reading JSON from {url}")))?
         .map_err(|e| CdpError::InvalidResponse(e.to_string()))?;
-    if !info.web_socket_debugger_url.starts_with("ws://") && !info.web_socket_debugger_url.starts_with("wss://") {
-        return Err(CdpError::InvalidResponse(format!("unexpected webSocketDebuggerUrl: '{}'", info.web_socket_debugger_url)));
-    }
+    validate_cdp_ws_url(&info.web_socket_debugger_url, debug_port)?;
     Ok(info)
 }
 
@@ -682,7 +710,12 @@ async fn restore_session_via_cdp_inner(
 }
 
 /// Brings a profile's window to the foreground, recreating `chrome://newtab` when 0 pages exist.
+/// When `debug_port == 0` (protected profile with CDP disabled), activates the OS process directly by PID.
 pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(), CdpError> {
+    if debug_port == 0 {
+        activate_process_by_pid(pid).await;
+        return Ok(());
+    }
     let timeout = Duration::from_secs(5);
     let mut conn = CdpConnection::connect_port(debug_port, Duration::from_secs(2), Instant::now() + timeout).await?;
     let targets = conn.send_command("Target.getTargets", json!({}), None, timeout).await?;
@@ -713,7 +746,11 @@ pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(
     }
 
     conn.send_command("Target.activateTarget", json!({ "targetId": target_id }), None, timeout).await?;
+    activate_process_by_pid(pid).await;
+    Ok(())
+}
 
+async fn activate_process_by_pid(pid: Option<u32>) {
     #[cfg(target_os = "macos")]
     if let Some(p) = pid.filter(|&p| p > 0) {
         let script = format!("tell application \"System Events\" to set frontmost of first process whose unix id is {p} to true");
@@ -723,7 +760,6 @@ pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = pid;
-    Ok(())
 }
 
 fn window_fit_should_stop(err: &CdpError, consecutive_errors: u32) -> bool {
@@ -1369,10 +1405,11 @@ struct CdpConnection {
 impl CdpConnection {
     async fn connect_port(debug_port: u16, ver_to: Duration, deadline: Instant) -> Result<Self, CdpError> {
         let ver = fetch_cdp_version(debug_port, ver_to).await?;
+        let validated_ws_url = validate_cdp_ws_url(&ver.web_socket_debugger_url, debug_port)?;
         let rem = remaining_or_timeout(deadline, "WS connect")?;
-        let (ws, _) = tokio::time::timeout(rem, connect_async(&ver.web_socket_debugger_url))
+        let (ws, _) = tokio::time::timeout(rem, connect_async(validated_ws_url.as_str()))
             .await
-            .map_err(|_| CdpError::Timeout(format!("WS connect to {}", ver.web_socket_debugger_url)))?
+            .map_err(|_| CdpError::Timeout(format!("WS connect to {}", validated_ws_url)))?
             .map_err(|e| CdpError::WebSocket(e.to_string()))?;
         Ok(Self { ws, next_id: 1, buffered_events: VecDeque::new() })
     }
@@ -1596,6 +1633,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sec_validate_cdp_ws_url_enforces_ws_loopback_and_exact_port() {
+        assert!(validate_cdp_ws_url("ws://127.0.0.1:9333/devtools/browser/abc", 9333).is_ok());
+        assert!(validate_cdp_ws_url("ws://[::1]:9333/devtools/browser/abc", 9333).is_ok());
+
+        for bad in [
+            "wss://127.0.0.1:9333/devtools/browser/abc",
+            "http://127.0.0.1:9333/devtools/browser/abc",
+            "ws://evil.example.com:9333/devtools/browser/abc",
+            "ws://localhost:9333/devtools/browser/abc",
+            "ws://127.0.0.2:9333/devtools/browser/abc",
+            "ws://127.0.0.1:9444/devtools/browser/abc",
+            "ws://127.0.0.1/devtools/browser/abc",
+            "ws://user:pass@127.0.0.1:9333/devtools/browser/abc",
+            "not-a-url",
+        ] {
+            assert!(
+                matches!(validate_cdp_ws_url(bad, 9333), Err(CdpError::InvalidResponse(_))),
+                "must reject unsafe webSocketDebuggerUrl: {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_observed_fingerprint_targets_and_window_fit_stop() {
         let p = parse_observed_fingerprint(&json!({
             "ua": "Mozilla/5.0 Chrome/136.0.0.0", "chrome": "136.0.0.0", "platform": "MacIntel",
@@ -1624,58 +1684,77 @@ mod tests {
         spawn_mock_cdp_with_pw(target_url, live_href, true, fill_resp).await
     }
 
+    async fn accept_single_port_cdp_ws(listener: tokio::net::TcpListener, port: u16) -> Option<WebSocketStream<TcpStream>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { return None };
+            let mut peek = [0u8; 512];
+            let n = s.peek(&mut peek).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&peek[..n]);
+            if head.starts_with("GET /json/version") {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let body = json!({
+                    "Browser": "Chrome/155.0.0.0",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/mock")
+                })
+                .to_string();
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                continue;
+            }
+            return tokio_tungstenite::accept_async(s).await.ok();
+        }
+    }
+
     async fn spawn_mock_cdp_with_pw(
         target_url: &'static str,
         live_href: &'static str,
         has_visible_password: bool,
         fill_resp: Value,
     ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
-        let (http, ws_l) = (TcpListener::bind(("127.0.0.1", 0)).await.unwrap(), TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
-        let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            if let Ok((mut s, _)) = http.accept().await {
-                let _ = s.read(&mut [0u8; 1024]).await;
-                let body = json!({ "Browser": "Chrome/136.0.0.0", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock") }).to_string();
-                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-            }
-        });
-        tokio::spawn(async move {
             let mut recorded = Vec::new();
-            if let Ok((stream, _)) = ws_l.accept().await {
-                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while let Some(Ok(Message::Text(text))) = ws.next().await {
-                        recorded.push(text.to_string());
-                        let req: Value = serde_json::from_str(&text).unwrap();
-                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                        let result = match method {
-                            "Target.getTargets" => json!({ "targetInfos": [{ "targetId": "page-1", "type": "page", "url": target_url }] }),
-                            "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
-                            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-1" } } }),
-                            "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
-                            "Runtime.evaluate" => {
-                                let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
-                                let val = if expr == "String(window.location.href || '')" {
-                                    json!(live_href)
-                                } else if expr == CREDENTIAL_PREFLIGHT_JS {
-                                    json!({ "href": live_href, "hasVisiblePassword": has_visible_password })
-                                } else {
-                                    fill_resp.clone()
-                                };
-                                json!({ "result": { "value": val } })
-                            }
-                            _ => json!({}),
-                        };
-                        let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
-                        if method == "Target.detachFromTarget" { break; }
-                    }
+            if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    recorded.push(text.to_string());
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                    let result = match method {
+                        "Target.getTargets" => json!({ "targetInfos": [{ "targetId": "page-1", "type": "page", "url": target_url }] }),
+                        "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-1" } } }),
+                        "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
+                        "Runtime.evaluate" => {
+                            let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                            let val = if expr == "String(window.location.href || '')" {
+                                json!(live_href)
+                            } else if expr == CREDENTIAL_PREFLIGHT_JS {
+                                json!({ "href": live_href, "hasVisiblePassword": has_visible_password })
+                            } else {
+                                fill_resp.clone()
+                            };
+                            json!({ "result": { "value": val } })
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
+                    if method == "Target.detachFromTarget" { break; }
                 }
             }
             let _ = tx.send(recorded);
         });
-        (http_port, rx)
+        (port, rx)
     }
 
     #[tokio::test]
@@ -1896,62 +1975,52 @@ mod tests {
 
     #[tokio::test]
     async fn audit4_fill_credential_retries_frame_tree_and_refuses_target_id_fallback() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         async fn spawn_frame_tree_cdp(fail_count: usize) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
-            let (http, ws_l) = (TcpListener::bind(("127.0.0.1", 0)).await.unwrap(), TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({ "Browser": "Chrome/136.0.0.0", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock") }).to_string();
-                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-                }
-            });
             tokio::spawn(async move {
                 let mut recorded = Vec::new();
                 let mut ft_calls = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            recorded.push(text.to_string());
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": [{ "targetId": "target-99", "type": "page", "url": "https://suno.com/login" }] } }),
-                                "Target.attachToTarget" => json!({ "id": id, "result": { "sessionId": "sess-1" } }),
-                                "Page.getFrameTree" => {
-                                    ft_calls += 1;
-                                    if ft_calls <= fail_count {
-                                        json!({ "id": id, "error": { "code": -32000, "message": "Frame tree unavailable" } })
-                                    } else {
-                                        json!({ "id": id, "result": { "frameTree": { "frame": { "id": "real-frame-1" } } } })
-                                    }
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        recorded.push(text.to_string());
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": [{ "targetId": "target-99", "type": "page", "url": "https://suno.com/login" }] } }),
+                            "Target.attachToTarget" => json!({ "id": id, "result": { "sessionId": "sess-1" } }),
+                            "Page.getFrameTree" => {
+                                ft_calls += 1;
+                                if ft_calls <= fail_count {
+                                    json!({ "id": id, "error": { "code": -32000, "message": "Frame tree unavailable" } })
+                                } else {
+                                    json!({ "id": id, "result": { "frameTree": { "frame": { "id": "real-frame-1" } } } })
                                 }
-                                "Page.createIsolatedWorld" => json!({ "id": id, "result": { "executionContextId": 77 } }),
-                                "Runtime.evaluate" => {
-                                    let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
-                                    let val = if expr == "String(window.location.href || '')" {
-                                        json!("https://suno.com/login")
-                                    } else if expr == CREDENTIAL_PREFLIGHT_JS {
-                                        json!({ "href": "https://suno.com/login", "hasVisiblePassword": true })
-                                    } else {
-                                        json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "https://suno.com" })
-                                    };
-                                    json!({ "id": id, "result": { "result": { "value": val } } })
-                                }
-                                _ => json!({ "id": id, "result": {} }),
-                            };
-                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-                            if method == "Target.detachFromTarget" { break; }
-                        }
+                            }
+                            "Page.createIsolatedWorld" => json!({ "id": id, "result": { "executionContextId": 77 } }),
+                            "Runtime.evaluate" => {
+                                let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                                let val = if expr == "String(window.location.href || '')" {
+                                    json!("https://suno.com/login")
+                                } else if expr == CREDENTIAL_PREFLIGHT_JS {
+                                    json!({ "href": "https://suno.com/login", "hasVisiblePassword": true })
+                                } else {
+                                    json!({ "usernameFilled": true, "passwordFilled": true, "submitted": false, "needsEnterKey": false, "actualOrigin": "https://suno.com" })
+                                };
+                                json!({ "id": id, "result": { "result": { "value": val } } })
+                            }
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        if method == "Target.detachFromTarget" { break; }
                     }
                 }
                 let _ = tx.send(recorded);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         let cred = CredentialRecord {
@@ -1984,68 +2053,43 @@ mod tests {
     #[tokio::test]
     async fn ensure_background_window_restores_saved_session_or_falls_back_to_about_blank() {
         use crate::session_restore::SavedWindow;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         async fn spawn_bg_cdp(
             initial_targets: Value,
             fail_urls: Vec<&'static str>,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
-            let (http, ws_l) = (
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            );
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut calls = Vec::new();
                 let mut counter = 0u32;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            calls.push(req.clone());
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
-                                "Target.createTarget" => {
-                                    let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
-                                    if fail_urls.contains(&url) {
-                                        json!({ "id": id, "error": { "code": -32000, "message": "failed to create target" } })
-                                    } else {
-                                        counter += 1;
-                                        json!({ "id": id, "result": { "targetId": format!("t-{counter}") } })
-                                    }
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        calls.push(req.clone());
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
+                            "Target.createTarget" => {
+                                let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+                                if fail_urls.contains(&url) {
+                                    json!({ "id": id, "error": { "code": -32000, "message": "failed to create target" } })
+                                } else {
+                                    counter += 1;
+                                    json!({ "id": id, "result": { "targetId": format!("t-{counter}") } })
                                 }
-                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
-                                _ => json!({ "id": id, "result": {} }),
-                            };
-                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-                        }
+                            }
+                            "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
                     }
                 }
                 let _ = tx.send(calls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         // 1. Empty saved session -> creates single about:blank background window
@@ -2125,66 +2169,42 @@ mod tests {
             disconnect_after_create: Option<usize>,
             stall_on_create: Option<usize>,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
-            let (http, ws_l) = (
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            );
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut calls = Vec::new();
                 let mut creates = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            calls.push(req.clone());
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
-                                "Target.createTarget" => {
-                                    creates += 1;
-                                    if disconnect_after_create == Some(creates) {
-                                        let _ = ws.close(None).await;
-                                        break;
-                                    }
-                                    if stall_on_create == Some(creates) {
-                                        tokio::time::sleep(Duration::from_secs(2)).await;
-                                        break;
-                                    }
-                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        calls.push(req.clone());
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => json!({ "id": id, "result": { "targetInfos": initial_targets } }),
+                            "Target.createTarget" => {
+                                creates += 1;
+                                if disconnect_after_create == Some(creates) {
+                                    let _ = ws.close(None).await;
+                                    break;
                                 }
-                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
-                                _ => json!({ "id": id, "result": {} }),
-                            };
-                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
-                                break;
+                                if stall_on_create == Some(creates) {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                                json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
                             }
+                            "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                            break;
                         }
                     }
                 }
                 let _ = tx.send(calls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         // (a) Extension changelog tab + stray about:blank -> both saved tabs open, blank closed, extension tab NEVER closed
@@ -2302,7 +2322,6 @@ mod tests {
 
     #[tokio::test]
     async fn audit6_manual_restore_placeholder_recheck_batch_overflow_cancel_and_log_redaction() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         // 1. Log URL redaction strips path, query, fragment, and credentials
@@ -2321,70 +2340,46 @@ mod tests {
             target_snapshots: Vec<Value>,
             delay_on_create: Duration,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
-            let (http, ws_l) = (
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            );
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut calls = Vec::new();
                 let mut get_idx = 0usize;
                 let mut creates = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            calls.push(req.clone());
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => {
-                                    let snap = target_snapshots
-                                        .get(get_idx)
-                                        .or_else(|| target_snapshots.last())
-                                        .cloned()
-                                        .unwrap_or_else(|| json!([]));
-                                    get_idx += 1;
-                                    json!({ "id": id, "result": { "targetInfos": snap } })
-                                }
-                                "Target.createTarget" => {
-                                    if !delay_on_create.is_zero() {
-                                        tokio::time::sleep(delay_on_create).await;
-                                    }
-                                    creates += 1;
-                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
-                                }
-                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
-                                _ => json!({ "id": id, "result": {} }),
-                            };
-                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
-                                break;
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        calls.push(req.clone());
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => {
+                                let snap = target_snapshots
+                                    .get(get_idx)
+                                    .or_else(|| target_snapshots.last())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                get_idx += 1;
+                                json!({ "id": id, "result": { "targetInfos": snap } })
                             }
+                            "Target.createTarget" => {
+                                if !delay_on_create.is_zero() {
+                                    tokio::time::sleep(delay_on_create).await;
+                                }
+                                creates += 1;
+                                json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                            }
+                            "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                            break;
                         }
                     }
                 }
                 let _ = tx.send(calls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         // 2. Manual restore: waits for --restore-last-session to populate tabs, opens missing WITHOUT newWindow:true, NEVER closes user's about:blank!
@@ -2502,74 +2497,50 @@ mod tests {
             fail_all_creates: bool,
             disconnect_on_create: Option<usize>,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
-            let (http, ws_l) = (
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            );
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut calls = Vec::new();
                 let mut get_idx = 0usize;
                 let mut creates = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            calls.push(req.clone());
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => {
-                                    let snap = target_snapshots
-                                        .get(get_idx)
-                                        .or_else(|| target_snapshots.last())
-                                        .cloned()
-                                        .unwrap_or_else(|| json!([]));
-                                    get_idx += 1;
-                                    json!({ "id": id, "result": { "targetInfos": snap } })
-                                }
-                                "Target.createTarget" => {
-                                    creates += 1;
-                                    if disconnect_on_create == Some(creates) {
-                                        let _ = ws.close(None).await;
-                                        break;
-                                    }
-                                    if fail_all_creates {
-                                        json!({ "id": id, "error": { "code": -32000, "message": "transient browser error" } })
-                                    } else {
-                                        json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
-                                    }
-                                }
-                                _ => json!({ "id": id, "result": { "success": true } }),
-                            };
-                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
-                                break;
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        calls.push(req.clone());
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => {
+                                let snap = target_snapshots
+                                    .get(get_idx)
+                                    .or_else(|| target_snapshots.last())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                get_idx += 1;
+                                json!({ "id": id, "result": { "targetInfos": snap } })
                             }
+                            "Target.createTarget" => {
+                                creates += 1;
+                                if disconnect_on_create == Some(creates) {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                if fail_all_creates {
+                                    json!({ "id": id, "error": { "code": -32000, "message": "transient browser error" } })
+                                } else {
+                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                }
+                            }
+                            _ => json!({ "id": id, "result": { "success": true } }),
+                        };
+                        if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                            break;
                         }
                     }
                 }
                 let _ = tx.send(calls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         // 1. Mass protocol error (0 successes, >= 2 consecutive errors) must NOT increment failed_attempts or drop tabs
@@ -2675,79 +2646,54 @@ mod tests {
 
     #[tokio::test]
     async fn audit8_c3_bad_urls_probe_manual_remainder_dedup_and_blank_stabilization() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         async fn spawn_c3_mock_cdp(
             target_snapshots: Vec<Value>,
             bad_urls: Vec<String>,
         ) -> (u16, tokio::sync::oneshot::Receiver<Vec<Value>>) {
-            let (http, ws_l) = (
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-                TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
-            );
-            let (http_port, ws_port) = (http.local_addr().unwrap().port(), ws_l.local_addr().unwrap().port());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((mut s, _)) = http.accept().await {
-                    let _ = s.read(&mut [0u8; 1024]).await;
-                    let body = json!({
-                        "Browser": "Chrome/155.0.0.0",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/mock")
-                    })
-                    .to_string();
-                    let _ = s
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-            });
             tokio::spawn(async move {
                 let mut calls = Vec::new();
                 let mut get_idx = 0usize;
                 let mut creates = 0usize;
-                if let Ok((stream, _)) = ws_l.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(Ok(Message::Text(text))) = ws.next().await {
-                            let req: Value = serde_json::from_str(&text).unwrap();
-                            calls.push(req.clone());
-                            let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
-                            let resp = match method {
-                                "Target.getTargets" => {
-                                    let snap = target_snapshots
-                                        .get(get_idx)
-                                        .or_else(|| target_snapshots.last())
-                                        .cloned()
-                                        .unwrap_or_else(|| json!([]));
-                                    get_idx += 1;
-                                    json!({ "id": id, "result": { "targetInfos": snap } })
-                                }
-                                "Target.createTarget" => {
-                                    let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
-                                    if bad_urls.iter().any(|b| b == url) {
-                                        json!({ "id": id, "error": { "code": -32000, "message": "bad url protocol error" } })
-                                    } else {
-                                        creates += 1;
-                                        json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
-                                    }
-                                }
-                                "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
-                                _ => json!({ "id": id, "result": {} }),
-                            };
-                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
-                                break;
+                if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        calls.push(req.clone());
+                        let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                        let resp = match method {
+                            "Target.getTargets" => {
+                                let snap = target_snapshots
+                                    .get(get_idx)
+                                    .or_else(|| target_snapshots.last())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                get_idx += 1;
+                                json!({ "id": id, "result": { "targetInfos": snap } })
                             }
+                            "Target.createTarget" => {
+                                let url = req.pointer("/params/url").and_then(Value::as_str).unwrap_or("");
+                                if bad_urls.iter().any(|b| b == url) {
+                                    json!({ "id": id, "error": { "code": -32000, "message": "bad url protocol error" } })
+                                } else {
+                                    creates += 1;
+                                    json!({ "id": id, "result": { "targetId": format!("t-{creates}") } })
+                                }
+                            }
+                            "Target.closeTarget" => json!({ "id": id, "result": { "success": true } }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                            break;
                         }
                     }
                 }
                 let _ = tx.send(calls);
             });
-            (http_port, rx)
+            (port, rx)
         }
 
         // 1. C3 #2/#16/#17: Two bad URLs at the start with alive CDP must NOT block 3rd good URL,

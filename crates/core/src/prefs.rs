@@ -64,10 +64,23 @@ const CLOSE_CLEANUP_SITE_STORAGE_PATHS: &[&str] = &[
     "Default/Storage", "Default/Platform Notifications", "Default/GCM Store",
 ];
 
+const CLOSE_CLEANUP_PRIVACY_SQLITE: &[&str] = &[
+    "Default/Login Data", "Default/Login Data For Account", "Default/Web Data",
+    "Default/SharedStorage", "Default/InterestGroups", "Default/PrivateAggregation",
+    "Default/Attribution", "Default/BrowsingTopicsSiteData",
+];
+const CLOSE_CLEANUP_PRIVACY_DEFAULT_PREFIXES: &[&str] = &[
+    "Login Data", "Web Data", "SharedStorage", "InterestGroups",
+    "PrivateAggregation", "Attribution", "BrowsingTopicsSiteData",
+];
+const CLOSE_CLEANUP_PRIVACY_PATHS: &[&str] = &["Crashpad"];
+
 const PREFS_HISTORY_EXCEPTION_KEYS: &[&str] = &[
     "site_engagement", "media_engagement", "app_banner", "client_hints",
     "important_site_info", "https_enforced", "installed_web_app_metadata",
     "permission_autoblocking_data", "ssl_cert_decisions",
+    "notifications", "geolocation", "media_stream_mic", "media_stream_camera",
+    "popups", "clipboard",
 ];
 const PREFS_HISTORY_ROOT_KEYS: &[&str] = &["zerosuggest", "https_upgrade_navigations", "domain_diversity"];
 const PREFS_COOKIES_EXCEPTION_KEYS: &[&str] = &["fedcm_idp_signin", "storage_access", "top_level_storage_access"];
@@ -126,7 +139,7 @@ pub fn repair_corrupt_prefs(user_data_dir: &Path) -> io::Result<()> {
                     if !raw.is_empty() {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Preferences");
                         let backup = path.with_file_name(format!("{name}.corrupt-{}", chrono::Utc::now().timestamp_millis()));
-                        fs::write(&backup, &raw)?;
+                        write_file_atomic(&backup, &raw)?;
                         tracing::warn!(backup = %backup.display(), "corrupt Chromium preferences backed up and repaired");
                     }
                     write_file_atomic(&path, b"{}")?;
@@ -166,6 +179,7 @@ pub fn prepare_profile_preferences(
     webrtc_policy: WebRtcPolicy,
     languages: &[String],
     disable_browser_signin: bool,
+    has_proxy: bool,
 ) -> io::Result<()> {
     repair_corrupt_prefs(user_data_dir)?;
     clear_stale_profile_state(user_data_dir)?;
@@ -186,6 +200,12 @@ pub fn prepare_profile_preferences(
     if disable_browser_signin {
         ensure_nested_object(&mut root, "signin")
             .insert("allowed_on_next_startup".to_owned(), Value::Bool(false));
+    }
+    if has_proxy {
+        ensure_nested_object(&mut root, "dns_prefetching")
+            .insert("enabled".to_owned(), Value::Bool(false));
+        ensure_nested_object(&mut root, "dns_over_https")
+            .insert("mode".to_owned(), Value::String("off".to_owned()));
     }
     write_file_atomic(&prefs_path, &serialize_prefs(&root)?)
 }
@@ -216,15 +236,17 @@ pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPol
     }
     if policy.clear_tabs {
         remove_paths(user_data_dir, RESTORABLE_SESSION_PATHS, false, "close cleanup tabs", &mut errors);
+    }
+    if policy.clear_tabs || policy.clear_history {
         let pending_path = user_data_dir.join(crate::session_restore::PENDING_RESTORE_FILENAME);
         if let Err(err) = remove_path_strict(&pending_path) {
             tracing::debug!(
                 path = %pending_path.display(),
-                context = "close cleanup tabs",
+                context = "close cleanup pending restore",
                 error = %err,
                 "post-stop cleanup failed"
             );
-            errors.push(format!("close cleanup tabs ({}): {err}", pending_path.display()));
+            errors.push(format!("close cleanup pending restore ({}): {err}", pending_path.display()));
         }
     }
     if policy.clear_cookies {
@@ -235,8 +257,36 @@ pub fn apply_close_cleanup_policy(user_data_dir: &Path, policy: &CloseCleanupPol
         remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_SQLITE, true, "close cleanup site storage", &mut errors);
         remove_paths(user_data_dir, CLOSE_CLEANUP_SITE_STORAGE_PATHS, false, "close cleanup site storage", &mut errors);
     }
+    if policy.clear_site_storage || policy.clear_cookies || policy.clear_history {
+        remove_paths(user_data_dir, CLOSE_CLEANUP_PRIVACY_SQLITE, true, "close cleanup privacy databases", &mut errors);
+        remove_default_entries_by_prefix(user_data_dir, CLOSE_CLEANUP_PRIVACY_DEFAULT_PREFIXES, "close cleanup privacy databases", &mut errors);
+        remove_paths(user_data_dir, CLOSE_CLEANUP_PRIVACY_PATHS, false, "close cleanup crashpad", &mut errors);
+    }
     prune_preferences_for_close_cleanup(user_data_dir, policy, &mut errors);
     errors
+}
+
+fn remove_default_entries_by_prefix(dir: &Path, prefixes: &[&str], context: &str, errors: &mut Vec<String>) {
+    let default_dir = dir.join("Default");
+    let entries = match fs::read_dir(&default_dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            errors.push(format!("{context} ({}): {err}", default_dir.display()));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if prefixes.iter().any(|prefix| name_str.starts_with(prefix)) {
+            let path = entry.path();
+            if let Err(err) = remove_path_strict(&path) {
+                tracing::debug!(path = %path.display(), context, error = %err, "post-stop cleanup failed");
+                errors.push(format!("{context} ({}): {err}", path.display()));
+            }
+        }
+    }
 }
 
 fn prune_preferences_for_close_cleanup(
@@ -457,6 +507,11 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("Preferences.corrupt-")).collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(backups[0].path()).unwrap(), b"{broken json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(backups[0].path()).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
         // Stale Singleton* (incl. dangling symlink) & prepare_profile_preferences keep Secure Preferences untouched
         #[cfg(unix)]
@@ -468,7 +523,7 @@ mod tests {
         fs::write(&secure, secure_raw).unwrap();
         fs::write(&target, br#"{"extensions":{"settings":{"abc":{}}},"intl":{"selected_languages":"fr"},"profile":{"name":"Work","exit_type":"Crashed","exited_cleanly":false}}"#).unwrap();
 
-        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true).unwrap();
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true).unwrap();
         for name in STALE_LOCK_FILES {
             assert!(fs::symlink_metadata(tmp.path().join(name)).is_err());
         }
@@ -478,6 +533,8 @@ mod tests {
         assert_eq!(parsed["intl"]["accept_languages"], "en-US,en");
         assert_eq!(parsed["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
         assert_eq!(parsed["signin"]["allowed_on_next_startup"], false);
+        assert_eq!(parsed["dns_prefetching"]["enabled"], false);
+        assert_eq!(parsed["dns_over_https"]["mode"], "off");
         assert_eq!((&parsed["profile"]["exit_type"], &parsed["profile"]["exited_cleanly"]), (&serde_json::json!("Normal"), &serde_json::json!(true)));
         assert_eq!(fs::read_to_string(&secure).unwrap(), secure_raw);
     }
@@ -571,7 +628,7 @@ mod tests {
         for k in PREFS_HISTORY_EXCEPTION_KEYS.iter().chain(PREFS_COOKIES_EXCEPTION_KEYS) {
             exceptions.insert((*k).to_owned(), serde_json::json!({"https://reddit.com,*": {"setting": 1}}));
         }
-        exceptions.insert("notifications".to_owned(), serde_json::json!({"https://keep.example.com,*": {"setting": 1}}));
+        exceptions.insert("images".to_owned(), serde_json::json!({"https://keep.example.com,*": {"setting": 1}}));
         let prefs_path = root.join("Default/Preferences");
         touch(root, "Default/Preferences", &serde_json::to_vec(&serde_json::json!({
             "profile": { "exit_type": "Normal", "exited_cleanly": true, "last_engagement_time": "1337", "content_settings": { "exceptions": exceptions } },
@@ -587,13 +644,13 @@ mod tests {
         assert!(PREFS_HISTORY_EXCEPTION_KEYS.iter().all(|k| !ex.contains_key(*k)));
         assert!(PREFS_HISTORY_ROOT_KEYS.iter().all(|k| after_hist.get(*k).is_none()));
         assert!(after_hist["profile"].get("last_engagement_time").is_none());
-        assert!(PREFS_COOKIES_EXCEPTION_KEYS.iter().all(|k| ex.contains_key(*k)) && ex.contains_key("notifications"));
+        assert!(PREFS_COOKIES_EXCEPTION_KEYS.iter().all(|k| ex.contains_key(*k)) && ex.contains_key("images"));
         assert!(after_hist.get("sessions").is_some() && after_hist["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp");
 
         apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_cookies: true, ..Default::default() });
         let after_cookies = read_json(&prefs_path);
         let ex = after_cookies["profile"]["content_settings"]["exceptions"].as_object().unwrap();
-        assert!(PREFS_COOKIES_EXCEPTION_KEYS.iter().all(|k| !ex.contains_key(*k)) && ex.contains_key("notifications"));
+        assert!(PREFS_COOKIES_EXCEPTION_KEYS.iter().all(|k| !ex.contains_key(*k)) && ex.contains_key("images"));
 
         apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_history: true, clear_tabs: true, clear_cookies: true, clear_site_storage: true });
         let after_all = read_json(&prefs_path);
@@ -627,15 +684,52 @@ mod tests {
         touch(root, pending_rel, br#"{"windows":[{"tabs":["https://example.com/"]}]}"#);
         touch(root, "Default/Sessions/Session_1", b"SNSS");
 
-        // Unrelated cleanup category must keep pending restore file intact
-        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_history: true, ..Default::default() });
+        // Unrelated cleanup category (cookies) keeps pending restore file intact
+        apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_cookies: true, ..Default::default() });
         assert!(root.join(pending_rel).is_file());
 
-        // clear_tabs must remove pending restore file along with Chromium sessions
+        // clear_history also removes pending restore file (prevents URL leakage)
+        let errs_hist = apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_history: true, ..Default::default() });
+        assert!(errs_hist.is_empty());
+        assert!(!root.join(pending_rel).exists());
+
+        // clear_tabs removes pending restore file along with Chromium sessions
+        touch(root, pending_rel, br#"{"windows":[{"tabs":["https://example.com/"]}]}"#);
         let errs = apply_close_cleanup_policy(root, &CloseCleanupPolicy { clear_tabs: true, ..Default::default() });
         assert!(errs.is_empty());
         assert!(!root.join(pending_rel).exists());
         assert!(!root.join("Default/Sessions").exists());
+    }
+
+    #[test]
+    fn sec_close_cleanup_removes_login_web_privacy_sandbox_and_crashpad() {
+        for (label, policy) in [
+            ("history", CloseCleanupPolicy { clear_history: true, ..Default::default() }),
+            ("cookies", CloseCleanupPolicy { clear_cookies: true, ..Default::default() }),
+            ("storage", CloseCleanupPolicy { clear_site_storage: true, ..Default::default() }),
+        ] {
+            let tmp = TempDirGuard::new(&format!("sec-privacy-{label}"));
+            let root = tmp.path();
+            let targets = [
+                "Default/Login Data", "Default/Login Data-journal",
+                "Default/Login Data For Account", "Default/Web Data", "Default/Web Data-wal",
+                "Default/SharedStorage", "Default/SharedStorage-shm",
+                "Default/InterestGroups", "Default/PrivateAggregation",
+                "Default/Attribution", "Default/Attribution Reporting",
+                "Default/BrowsingTopicsSiteData", "Crashpad/completed/dump.dmp",
+            ];
+            for rel in targets {
+                touch(root, rel, b"sensitive");
+            }
+            touch(root, "Default/Preferences", b"{}");
+            let errs = apply_close_cleanup_policy(root, &policy);
+            assert!(errs.is_empty(), "{label}: {errs:?}");
+            for rel in targets {
+                assert!(!root.join(rel).exists(), "{label}: expected {rel} to be removed");
+            }
+            assert!(!root.join("Crashpad").exists(), "{label}: Crashpad dir must be removed");
+            assert!(root.join("Default/Preferences").is_file());
+        }
     }
 
     #[cfg(unix)]

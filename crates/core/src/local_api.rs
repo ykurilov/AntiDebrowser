@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 
-use crate::cdp::{fill_credential_via_cdp, CdpError};
+use crate::cdp::{fill_credential_via_cdp, redact_url_for_log, CdpError};
 use crate::launcher::{LaunchOptions, Launcher, LauncherError};
 use crate::models::{
     CredentialFillMode, LaunchRecord, PacingMode, PlatformOs, Profile, ProfileCreateInput,
@@ -280,6 +280,7 @@ struct LocalApiState {
     app_version: String,
     generation: String,
     nonce: String,
+    port: u16,
     pid: u32,
     profiles_changed: broadcast::Sender<()>,
 }
@@ -343,7 +344,7 @@ impl LocalApiHandle {
         let (profiles_changed, _) = broadcast::channel(16);
         let state = Arc::new(LocalApiState {
             store, launcher, data_dir: data_dir.clone(), app_version,
-            generation: generation.clone(), nonce: nonce.clone(), pid,
+            generation: generation.clone(), nonce: nonce.clone(), port, pid,
             profiles_changed: profiles_changed.clone(),
         });
         let cancel = CancellationToken::new();
@@ -438,6 +439,12 @@ enum ParseError { Timeout, BadRequest(&'static str), PayloadTooLarge, Closed }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<LocalApiState>) {
     let response = match read_http_request(&mut stream).await {
+        Ok(req) if !is_allowed_host_header(req.headers.get("host").map(String::as_str), state.port) => {
+            json_err(403, "forbidden_host", "disallowed Host header")
+        }
+        Ok(req) if !is_allowed_origin_header(req.headers.get("origin").map(String::as_str)) => {
+            json_err(403, "forbidden_origin", "disallowed Origin header")
+        }
         Ok(req) if !is_authorized(&req.headers, &state.nonce) => {
             json_err(401, "unauthorized", "missing or invalid Bearer token")
         }
@@ -580,6 +587,34 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
     }
     diff == 0
+}
+
+fn is_allowed_host_header(host: Option<&str>, port: u16) -> bool {
+    let Some(raw) = host else { return false };
+    let h = raw.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{port}")
+        || h == format!("localhost:{port}")
+        || h == format!("[::1]:{port}")
+}
+
+fn is_allowed_origin_header(origin: Option<&str>) -> bool {
+    let Some(raw) = origin else { return true };
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else { return false };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return false;
+    }
+    match (parsed.scheme(), parsed.host_str(), parsed.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("127.0.0.1") | Some("localhost"), _) => true,
+        _ => false,
+    }
 }
 
 fn is_authorized(headers: &HashMap<String, String>, expected_nonce: &str) -> bool {
@@ -888,11 +923,13 @@ async fn handle_fill_credential(raw_id: &str, raw_cid: &str, body: &[u8], state:
         Some(c) if c.profile_id == profile.id => c,
         _ => return Err(json_err(404, "not_found", format!("credential '{cid}' not found for profile '{}'", profile.id))),
     };
-    let debug_port = state
-        .launcher.runtime_view(&profile.id).await
-        .filter(|v| v.state == ProfileLifecycleState::Running)
-        .and_then(|v| v.debug_port)
-        .ok_or_else(|| json_err(409, "profile_not_running", format!("profile '{}' is not running", profile.id)))?;
+    let debug_port = match state.launcher.verify_running_cdp_owner(&profile.id).await {
+        Ok(port) => port,
+        Err(LauncherError::NotRunning(_)) => {
+            return Err(json_err(409, "profile_not_running", format!("profile '{}' is not running", profile.id)));
+        }
+        Err(err) => return Err(map_launcher_error(err)),
+    };
 
     match fill_credential_via_cdp(
         debug_port, req.target_id.as_deref(), &credential,
@@ -902,9 +939,12 @@ async fn handle_fill_credential(raw_id: &str, raw_cid: &str, body: &[u8], state:
     .await
     {
         Ok(res) => Ok(json_ok(&serde_json::to_value(&res).unwrap_or_else(|_| json!({})))),
-        Err(CdpError::OriginMismatch { actual_url, origin_pattern }) => Err(json_err(
-            403, "origin_mismatch", format!("page URL '{actual_url}' does not match credential pattern '{origin_pattern}'"),
-        )),
+        Err(CdpError::OriginMismatch { actual_url, origin_pattern }) => {
+            let safe_url = redact_url_for_log(&actual_url);
+            Err(json_err(
+                403, "origin_mismatch", format!("page URL '{safe_url}' does not match credential pattern '{origin_pattern}'"),
+            ))
+        }
         Err(CdpError::TargetNotFound(msg)) => Err(json_err(404, "target_not_found", msg)),
         Err(CdpError::Timeout(msg)) => Err(json_err(408, "cdp_timeout", msg)),
         Err(err) => Err(json_err(500, "cdp_error", err.to_string())),
@@ -1378,6 +1418,91 @@ mod tests {
             let (st_ok, body_ok) = t.json(Method::POST, &path, Some(&json!({ "mode": mode, "submit": true }))).await;
             assert_eq!((st_ok, &body_ok["code"]), (409, &json!("profile_not_running")), "valid mode '{mode}' failed validation: {body_ok}");
         }
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sec_dns_rebinding_host_origin_checks_and_owner_verified_credential_fill() {
+        let t = TestApi::start("sec-rebinding").await;
+        let port = t.handle().port();
+
+        // 1. Disallowed Host header (DNS rebinding) rejected with 403 before auth/routing
+        for bad_host in ["evil.com", &format!("evil.com:{port}"), "127.0.0.1:9999", "127.0.0.2:80"] {
+            let r = t.client.get(format!("{}/v1/health", t.base))
+                .header("Host", bad_host)
+                .header("Authorization", &t.auth)
+                .send().await.unwrap();
+            assert_eq!(r.status(), 403, "Host '{bad_host}' must be rejected with 403");
+            assert_eq!(r.json::<Value>().await.unwrap()["code"], "forbidden_host");
+        }
+        // Allowed Host headers succeed
+        for ok_host in [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")] {
+            assert!(is_allowed_host_header(Some(&ok_host), port));
+        }
+
+        // 2. Disallowed Origin headers rejected with 403; allowed Origins pass
+        for bad_origin in [
+            "https://evil.com",
+            "http://evil.localhost",
+            "https://127.0.0.1",
+            "http://127.0.0.1.evil.com",
+            "null",
+        ] {
+            let r = t.client.get(format!("{}/v1/health", t.base))
+                .header("Origin", bad_origin)
+                .header("Authorization", &t.auth)
+                .send().await.unwrap();
+            assert_eq!(r.status(), 403, "Origin '{bad_origin}' must be rejected with 403");
+            assert_eq!(r.json::<Value>().await.unwrap()["code"], "forbidden_origin");
+        }
+        for ok_origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:1420",
+            "http://localhost",
+            "http://localhost:1420",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ] {
+            let r = t.client.get(format!("{}/v1/health", t.base))
+                .header("Origin", ok_origin)
+                .header("Authorization", &t.auth)
+                .send().await.unwrap();
+            assert_eq!(r.status(), 200, "Origin '{ok_origin}' must be allowed");
+        }
+
+        // 3. Unowned CDP port must be rejected BEFORE connecting to CDP during credential fill
+        let p = mk_profile(&t.store, "FakeRunningCred", false);
+        let cred = t.store.create_credential(&p.id, CredentialCreateInput {
+            label: "Vault".into(), origin_pattern: "example.com".into(),
+            username: "alice".into(), password: RedactedString::new("SUPER_SECRET"),
+            notes: String::new(),
+        }).unwrap();
+        let mock_cdp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_cdp.local_addr().unwrap().port();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_bg = hit.clone();
+        let mock_task = tokio::spawn(async move {
+            if mock_cdp.accept().await.is_ok() {
+                hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        t.launcher.insert_test_running_handle_on_port(&p, 12345, mock_port).await;
+        let (st, body) = t.json(
+            Method::POST,
+            &format!("/v1/profiles/{}/credentials/{}/fill", p.id, cred.id),
+            Some(&json!({})),
+        ).await;
+        assert_eq!((st, &body["code"]), (409, &json!("profile_not_running")));
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "must not connect to unverified CDP port");
+        mock_task.abort();
+
+        // 4. redact_url_for_log strips sensitive query/fragment from OriginMismatch URL
+        assert_eq!(
+            redact_url_for_log("https://evil.example.com/oauth?token=secret_123&code=abc#frag"),
+            "https://evil.example.com"
+        );
 
         t.shutdown().await;
     }

@@ -197,16 +197,31 @@ pub fn compute_persona_digest(
     extensions: &[String],
 ) -> String {
     #[derive(Serialize)]
+    struct ProxyDigestInput<'a> {
+        scheme: crate::models::ProxyScheme,
+        host: &'a str,
+        port: u16,
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(Serialize)]
     struct PersonaDigestInput<'a> {
         fingerprint: &'a FingerprintConfig,
-        proxy: Option<&'a ProxySpec>,
+        proxy: Option<ProxyDigestInput<'a>>,
         webrtc: WebRtcPolicy,
         extensions: Vec<&'a str>,
     }
     let mut norm_exts: Vec<&str> = extensions.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     norm_exts.sort_unstable();
     norm_exts.dedup();
-    let payload = serde_json::to_vec(&PersonaDigestInput { fingerprint: fp, proxy, webrtc, extensions: norm_exts }).unwrap_or_default();
+    let norm_proxy = proxy.map(|p| ProxyDigestInput {
+        scheme: p.scheme,
+        host: &p.host,
+        port: p.port,
+        username: &p.username,
+        password: p.password.expose(),
+    });
+    let payload = serde_json::to_vec(&PersonaDigestInput { fingerprint: fp, proxy: norm_proxy, webrtc, extensions: norm_exts }).unwrap_or_default();
     hex_encode_lower(&Sha256::digest(&payload))
 }
 
@@ -280,7 +295,9 @@ pub fn generate_stealth_extension(
     is_patched_runtime: bool,
 ) -> Result<PathBuf, std::io::Error> {
     std::fs::create_dir_all(ext_dir)?;
-    let include_inject = !is_patched_runtime && fp.stealth_extension_enabled;
+    let apply_fp_patches = !is_patched_runtime && fp.stealth_extension_enabled;
+    let block_webrtc = webrtc_policy == WebRtcPolicy::Disabled;
+    let include_inject = apply_fp_patches || block_webrtc;
 
     let mut manifest = serde_json::json!({
         "manifest_version": 3, "name": "AntiDebrowser Shield", "version": "1.0.0",
@@ -318,7 +335,7 @@ chrome?.runtime?.onStartup?.addListener(applyWebRtcPolicy);
 
     let inject_path = ext_dir.join("inject.js");
     if include_inject {
-        std::fs::write(&inject_path, build_inject_js(fp)?)?;
+        std::fs::write(&inject_path, build_inject_js(fp, apply_fp_patches, block_webrtc)?)?;
     } else if inject_path.exists() {
         let _ = std::fs::remove_file(&inject_path);
     }
@@ -329,6 +346,8 @@ chrome?.runtime?.onStartup?.addListener(applyWebRtcPolicy);
 #[serde(rename_all = "camelCase")]
 struct StealthInjectConfig<'a> {
     seed: u32,
+    apply_fp_patches: bool,
+    block_webrtc: bool,
     hardware_concurrency: u32,
     device_memory: u32,
     language: &'a str,
@@ -345,9 +364,9 @@ struct StealthInjectConfig<'a> {
     geolocation: Option<&'a GeolocationConfig>,
 }
 
-fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
+fn build_inject_js(fp: &FingerprintConfig, apply_fp_patches: bool, block_webrtc: bool) -> Result<String, std::io::Error> {
     let cfg_json = safe_js_json(&StealthInjectConfig {
-        seed: fp.seed, hardware_concurrency: fp.hardware_concurrency, device_memory: fp.device_memory,
+        seed: fp.seed, apply_fp_patches, block_webrtc, hardware_concurrency: fp.hardware_concurrency, device_memory: fp.device_memory,
         language: &fp.locale, languages: &fp.languages, screen_width: fp.screen_width,
         screen_height: fp.screen_height, avail_width: fp.avail_width, avail_height: fp.avail_height,
         color_depth: fp.color_depth, device_pixel_ratio: fp.device_pixel_ratio,
@@ -362,6 +381,17 @@ fn build_inject_js(fp: &FingerprintConfig) -> Result<String, std::io::Error> {
   if (globalThis[GUARD]) return;
   try {{ Object.defineProperty(globalThis, GUARD, {{ value: true }}); }} catch (_) {{ return; }}
   const CFG = {cfg_json};
+
+  if (CFG.blockWebrtc) {{
+    for (const rtcName of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection']) {{
+      try {{
+        Object.defineProperty(globalThis, rtcName, {{ value: undefined, writable: false, configurable: false }});
+      }} catch (_) {{
+        try {{ globalThis[rtcName] = undefined; }} catch (__) {{}}
+      }}
+    }}
+  }}
+  if (!CFG.applyFpPatches) return;
 
   function mulberry32(seed) {{
     let a = seed >>> 0;
@@ -587,7 +617,7 @@ mod tests {
     #[test]
     fn persona_digest_window_size_attestation_and_stealth_extension() {
         let fp = generate_fingerprint("p_001122334455", PlatformOs::MacOs, 136, 8, None, None);
-        let pa = ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.10".into(), port: 1080, username: "u1".into(), password: RedactedString::new("secret-a") };
+        let pa = ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.10".into(), port: 1080, username: "u1".into(), password: RedactedString::new("secret-a"), has_password: true };
         let pb = ProxySpec { password: RedactedString::new("secret-b"), ..pa.clone() };
         let d1 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[]);
         assert!(d1.len() == 64 && !d1.contains("secret-a") && d1 == compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[]));
@@ -637,6 +667,14 @@ mod tests {
         let pm: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(patched.join("manifest.json")).unwrap()).unwrap();
         assert!(pm.get("content_scripts").is_none() && !patched.join("inject.js").exists());
         assert!(std::fs::read_to_string(patched.join("background.js")).unwrap().contains("default_public_interface_only"));
+
+        // WebRtcPolicy::Disabled generates inject.js blocking RTCPeerConnection variants even on patched runtimes
+        let rtc_disabled = tmp.path().join("rtc_disabled");
+        generate_stealth_extension(&rtc_disabled, &fp, WebRtcPolicy::Disabled, true).unwrap();
+        let dm: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(rtc_disabled.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(dm["content_scripts"][0]["world"], serde_json::json!("MAIN"));
+        let rtc_inject = std::fs::read_to_string(rtc_disabled.join("inject.js")).unwrap();
+        assert!(["\"blockWebrtc\":true", "\"applyFpPatches\":false", "RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"].iter().all(|s| rtc_inject.contains(s)));
     }
 
     #[test]

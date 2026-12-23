@@ -25,6 +25,7 @@ use crate::profile_id::{
     ProfileIdError,
 };
 use crate::proxy::proxy_identity_key;
+use crate::vault::{Vault, VaultError};
 
 const SETTINGS_KEY_APP: &str = "app_settings";
 const SETTINGS_KEY_DEFAULT_AGENT_PROFILE_ID: &str = "default_agent_profile_id";
@@ -64,6 +65,8 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("cannot weaken pacing rule for domain '{domain}': existing mode is '{existing}', requested '{requested}'")]
     CannotWeakenPacingRule { domain: String, existing: PacingMode, requested: PacingMode },
+    #[error("vault error: {0}")]
+    Vault(#[from] VaultError),
     #[error("store mutex was poisoned")]
     LockPoisoned,
 }
@@ -81,6 +84,7 @@ pub struct ProfileListFilter {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    vault: Vault,
 }
 
 impl Store {
@@ -88,14 +92,18 @@ impl Store {
         let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(dir) = parent {
             std::fs::create_dir_all(dir)?;
-            enforce_dir_mode_0700(dir);
+            enforce_dir_mode_0700(dir)?;
+            enforce_windows_owner_dacl(dir, true);
         }
-        precreate_file_mode_0600(db_path);
+        precreate_file_mode_0600(db_path)?;
+        let vault = Vault::open(parent)?;
         let store = Self::init(
             Connection::open(db_path)?,
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            vault,
         )?;
-        enforce_sqlite_permissions(db_path);
+        enforce_sqlite_permissions(db_path)?;
+        enforce_windows_sqlite_dacls(db_path);
         if let Some(dir) = parent {
             store.cleanup_orphaned_deleting_dirs(&dir.join("profiles"));
         }
@@ -103,12 +111,16 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory()?, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        Self::init(
+            Connection::open_in_memory()?,
+            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            Vault::open(None)?,
+        )
     }
 
-    fn init(conn: Connection, pragmas: &str) -> Result<Self, StoreError> {
+    fn init(conn: Connection, pragmas: &str, vault: Vault) -> Result<Self, StoreError> {
         conn.execute_batch(pragmas)?;
-        let store = Self { conn: Mutex::new(conn) };
+        let store = Self { conn: Mutex::new(conn), vault };
         store.migrate()?;
         Ok(store)
     }
@@ -118,7 +130,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<(), StoreError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS groups (
                 name TEXT PRIMARY KEY, parent_name TEXT, label TEXT NOT NULL DEFAULT '',
@@ -172,6 +184,7 @@ impl Store {
         )?;
         ensure_column(&conn, "profiles", "close_cleanup_json", "TEXT NOT NULL DEFAULT '{}'")?;
         ensure_column(&conn, "profiles", "block_agent_access", "INTEGER NOT NULL DEFAULT 0")?;
+        migrate_plaintext_secrets(&mut conn, &self.vault)?;
         let collisions = find_case_insensitive_id_collisions_with_conn(&conn)?;
         if !collisions.is_empty() {
             tracing::error!(?collisions, "detected case-insensitive profile ID collisions in database; affected profiles will be blocked from launch and deletion");
@@ -212,8 +225,9 @@ impl Store {
         if !group_name.is_empty() {
             ensure_group_exists(&conn, &group_name, now)?;
         }
-        let last_check = input.proxy.as_ref().and(input.last_proxy_check.as_ref());
-        let proxy_error = last_check.and_then(proxy_error_from_check);
+        let last_check = input.proxy.as_ref().and(input.last_proxy_check.as_ref()).map(sanitize_proxy_check_for_storage);
+        let proxy_error = last_check.as_ref().and_then(proxy_error_from_check);
+        let proxy_json = serialize_proxy_encrypted(&self.vault, input.proxy.as_ref())?;
         conn.execute(
             "INSERT INTO profiles (
                 id, custom_no, name, group_name, tags_json, notes, proxy_json, proxy_error,
@@ -225,7 +239,7 @@ impl Store {
             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,NULL,NULL,?20,?21,?22,?23,?24,0,?25,?25,NULL)",
             params![
                 &id, &custom_no, &name, &group_name, serde_json::to_string(&tags)?, &input.notes,
-                to_json_opt(input.proxy.as_ref())?, &proxy_error, to_json_opt(last_check)?,
+                proxy_json, &proxy_error, to_json_opt(last_check.as_ref())?,
                 i64::from(fingerprint.seed), fingerprint.platform_os.as_str(),
                 i64::from(fingerprint.screen_width), i64::from(fingerprint.screen_height),
                 i64::from(fingerprint.hardware_concurrency), &fingerprint.locale, &fingerprint.timezone,
@@ -235,12 +249,12 @@ impl Store {
                 serde_json::to_string(&close_cleanup)?, serde_json::to_string(&extensions)?, now,
             ],
         )?;
-        require_profile(&conn, &id)
+        require_profile(&conn, &self.vault, &id)
     }
 
     pub fn get_profile(&self, id: &str) -> Result<Option<Profile>, StoreError> {
         let conn = self.lock()?;
-        fetch_profile_by_id(&conn, id)
+        fetch_profile_by_id(&conn, &self.vault, id)
     }
 
     pub fn list_profiles(&self, filter: &ProfileListFilter) -> Result<Vec<Profile>, StoreError> {
@@ -266,7 +280,7 @@ impl Store {
 
         let mut results = Vec::new();
         for row in rows {
-            let p = match row {
+            let mut p = match row {
                 Ok(p) => p,
                 Err(err @ rusqlite::Error::FromSqlConversionFailure(..)) => {
                     tracing::warn!(error = %err, "skipping profile row with unreadable data");
@@ -274,6 +288,7 @@ impl Store {
                 }
                 Err(err) => return Err(StoreError::Sqlite(err)),
             };
+            decrypt_profile_proxy(&self.vault, &mut p)?;
             if tag_lower.as_ref().is_some_and(|tag| !p.tags.iter().any(|t| t.to_lowercase() == *tag)) {
                 continue;
             }
@@ -294,7 +309,7 @@ impl Store {
     /// Updates an active profile in place without changing its `rowid` (`serial`).
     pub fn update_profile(&self, id: &str, patch: ProfileUpdateInput) -> Result<Profile, StoreError> {
         let mut conn = self.lock()?;
-        let mut p = require_profile(&conn, id)?;
+        let mut p = require_profile(&conn, &self.vault, id)?;
         if p.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(id.to_owned()));
         }
@@ -322,7 +337,8 @@ impl Store {
                     p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
                 }
             }
-        } else if let Some(proxy) = patch.proxy {
+        } else if let Some(mut proxy) = patch.proxy {
+            proxy.has_password = !proxy.password.is_empty() || proxy.has_password;
             let new_key = proxy_identity_key(&proxy);
             if p.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(new_key.as_str()) {
                 p.last_proxy_check = None;
@@ -332,7 +348,7 @@ impl Store {
         }
 
         if patch.clear_proxy_error { p.proxy_error = None; } else if let Some(e) = patch.proxy_error { p.proxy_error = Some(e); }
-        if let Some(check) = patch.last_proxy_check { if p.proxy.is_some() { p.last_proxy_check = Some(check); } }
+        if let Some(check) = patch.last_proxy_check { if p.proxy.is_some() { p.last_proxy_check = Some(sanitize_proxy_check_for_storage(&check)); } }
         if let Some(fp) = patch.fingerprint {
             if fp != p.fingerprint {
                 p.fp_expected = None;
@@ -349,6 +365,7 @@ impl Store {
         if let Some(e) = patch.extensions { p.extensions = clean_string_list(e); }
         p.updated_at = now;
 
+        let proxy_json = serialize_proxy_encrypted(&self.vault, p.proxy.as_ref())?;
         let tx = conn.transaction()?;
         if validate_extensions {
             ensure_extensions_exist(&tx, &p.extensions)?;
@@ -365,7 +382,7 @@ impl Store {
             WHERE id=?1",
             params![
                 &p.id, &p.custom_no, &p.name, &p.group_name, serde_json::to_string(&p.tags)?, &p.notes,
-                to_json_opt(p.proxy.as_ref())?, &p.proxy_error, to_json_opt(p.last_proxy_check.as_ref())?,
+                proxy_json, &p.proxy_error, to_json_opt(p.last_proxy_check.as_ref())?,
                 i64::from(p.fingerprint.seed), p.fingerprint.platform_os.as_str(),
                 i64::from(p.fingerprint.screen_width), i64::from(p.fingerprint.screen_height),
                 i64::from(p.fingerprint.hardware_concurrency), &p.fingerprint.locale, &p.fingerprint.timezone,
@@ -386,24 +403,24 @@ impl Store {
 
     pub fn trash_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let mut conn = self.lock()?;
-        require_profile(&conn, id)?;
+        require_profile(&conn, &self.vault, id)?;
         let now = now_ms();
         let tx = conn.transaction()?;
         tx.execute("UPDATE profiles SET trashed_at = ?2, keep_open = 0, updated_at = ?2 WHERE id = ?1", params![id, now])?;
         clear_default_agent_profile_if_matches(&tx, id)?;
         tx.commit()?;
-        require_profile(&conn, id)
+        require_profile(&conn, &self.vault, id)
     }
 
     pub fn restore_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let existing = require_profile(&conn, id)?;
+        let existing = require_profile(&conn, &self.vault, id)?;
         let now = now_ms();
         if !existing.group_name.is_empty() {
             ensure_group_exists(&conn, &existing.group_name, now)?;
         }
         conn.execute("UPDATE profiles SET trashed_at = 0, updated_at = ?2 WHERE id = ?1", params![id, now])?;
-        require_profile(&conn, id)
+        require_profile(&conn, &self.vault, id)
     }
 
     pub fn purge_trashed_profile(&self, id: &str, profiles_root: &Path, is_blocked: bool) -> Result<(), StoreError> {
@@ -436,7 +453,7 @@ impl Store {
         }
         let dir = resolve_existing_profile_dir(profiles_root, id)?;
         let mut conn = self.lock()?;
-        let profile = require_profile(&conn, id)?;
+        let profile = require_profile(&conn, &self.vault, id)?;
         if require_trashed && profile.trashed_at <= 0 {
             return Err(StoreError::NotTrashed(id.to_owned()));
         }
@@ -540,50 +557,18 @@ impl Store {
             }
         };
 
-        if mode == CloneMode::WithSessionData {
-            if let Err(err) = self.copy_profile_credentials(source_id, &new_id) {
-                if let Ok(conn) = self.lock() {
-                    let _ = conn.execute("DELETE FROM profiles WHERE id = ?1", params![&new_id]);
-                }
-                if let Some(dir) = copied_dir { let _ = std::fs::remove_dir_all(dir); }
-                return Err(err);
-            }
-        }
+        // Intentionally NEVER copy profile_credentials automatically on clone (including WithSessionData)
+        // to avoid creating hidden unmanaged duplicates of vault passwords across profiles.
         Ok(profile)
-    }
-
-    fn copy_profile_credentials(&self, source_id: &str, target_id: &str) -> Result<(), StoreError> {
-        let mut conn = self.lock()?;
-        let rows: Vec<(String, String, String, String, String)> = query_all(
-            &conn,
-            "SELECT label, origin_pattern, username, password, notes FROM profile_credentials WHERE profile_id = ?1 ORDER BY created_at ASC, id ASC",
-            params![source_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let now = now_ms();
-        let tx = conn.transaction()?;
-        for (idx, (label, origin_pattern, username, password, notes)) in rows.into_iter().enumerate() {
-            let cid = format!("c_{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let ts = now.saturating_add(idx as i64);
-            tx.execute(
-                "INSERT INTO profile_credentials (id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-                params![&cid, target_id, &label, &origin_pattern, &username, &password, &notes, ts],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn set_keep_open(&self, id: &str, keep_open: bool) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        if require_profile(&conn, id)?.trashed_at > 0 {
+        if require_profile(&conn, &self.vault, id)?.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(id.to_owned()));
         }
         conn.execute("UPDATE profiles SET keep_open = ?2, updated_at = ?3 WHERE id = ?1", params![id, i64::from(keep_open), now_ms()])?;
-        require_profile(&conn, id)
+        require_profile(&conn, &self.vault, id)
     }
 
     pub fn list_keep_open_profiles(&self) -> Result<Vec<Profile>, StoreError> {
@@ -592,13 +577,14 @@ impl Store {
 
     pub fn save_proxy_check(&self, id: &str, result: &ProxyCheckResult) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        require_profile(&conn, id)?;
-        let proxy_error = proxy_error_from_check(result);
+        require_profile(&conn, &self.vault, id)?;
+        let sanitized = sanitize_proxy_check_for_storage(result);
+        let proxy_error = proxy_error_from_check(&sanitized);
         conn.execute(
             "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, serde_json::to_string(result)?, &proxy_error, now_ms()],
+            params![id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
         )?;
-        require_profile(&conn, id)
+        require_profile(&conn, &self.vault, id)
     }
 
     /// Saves `result` (and updates/clears `proxy_error`) only if the profile's current proxy
@@ -611,7 +597,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let expected_key = proxy_identity_key(expected_proxy);
         let conn = self.lock()?;
-        let Some(profile) = fetch_profile_by_id(&conn, profile_id)? else {
+        let Some(profile) = fetch_profile_by_id(&conn, &self.vault, profile_id)? else {
             return Ok(false);
         };
         if profile.trashed_at > 0 {
@@ -620,10 +606,11 @@ impl Store {
         if profile.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(expected_key.as_str()) {
             return Ok(false);
         }
-        let proxy_error = proxy_error_from_check(result);
+        let sanitized = sanitize_proxy_check_for_storage(result);
+        let proxy_error = proxy_error_from_check(&sanitized);
         conn.execute(
             "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
-            params![profile_id, serde_json::to_string(result)?, &proxy_error, now_ms()],
+            params![profile_id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
         )?;
         Ok(true)
     }
@@ -636,12 +623,12 @@ impl Store {
         verdict: Option<&FingerprintVerdict>,
     ) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        require_profile(&conn, id)?;
+        require_profile(&conn, &self.vault, id)?;
         conn.execute(
             "UPDATE profiles SET fp_expected_json = ?2, fp_observed_json = ?3, fp_verdict_json = ?4, updated_at = ?5 WHERE id = ?1",
             params![id, to_json_opt(expected)?, to_json_opt(observed)?, to_json_opt(verdict)?, now_ms()],
         )?;
-        require_profile(&conn, id)
+        require_profile(&conn, &self.vault, id)
     }
 
     // ========================================================================
@@ -806,7 +793,7 @@ impl Store {
 
     pub fn get_credential_secret(&self, credential_id: &str) -> Result<Option<CredentialRecord>, StoreError> {
         let conn = self.lock()?;
-        fetch_credential_secret(&conn, credential_id)
+        fetch_credential_secret(&conn, &self.vault, credential_id)
     }
 
     pub fn create_credential(&self, profile_id: &str, input: CredentialCreateInput) -> Result<CredentialSummary, StoreError> {
@@ -817,21 +804,22 @@ impl Store {
         if input.password.is_empty() {
             return Err(StoreError::InvalidInput("credential password must not be empty".to_owned()));
         }
+        let enc_password = self.vault.encrypt(input.password.expose())?;
         let conn = self.lock()?;
-        if require_profile(&conn, profile_id)?.trashed_at > 0 {
+        if require_profile(&conn, &self.vault, profile_id)?.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(profile_id.to_owned()));
         }
         let (id, now) = (format!("c_{}", &Uuid::new_v4().simple().to_string()[..12]), now_ms());
         conn.execute(
             "INSERT INTO profile_credentials (id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![&id, profile_id, &label, &origin_pattern, &username, input.password.expose(), &input.notes, now],
+            params![&id, profile_id, &label, &origin_pattern, &username, &enc_password, &input.notes, now],
         )?;
         Ok(CredentialSummary { id, profile_id: profile_id.to_owned(), label, origin_pattern, username, notes: input.notes, created_at: now, updated_at: now })
     }
 
     pub fn update_credential(&self, credential_id: &str, input: CredentialUpdateInput) -> Result<CredentialSummary, StoreError> {
         let conn = self.lock()?;
-        let mut ex = fetch_credential_secret(&conn, credential_id)?
+        let mut ex = fetch_credential_secret(&conn, &self.vault, credential_id)?
             .ok_or_else(|| StoreError::NotFound(format!("credential '{credential_id}'")))?;
         if let Some(l) = input.label { ex.label = require_non_empty(&l, "credential label")?; }
         if let Some(o) = input.origin_pattern {
@@ -843,9 +831,10 @@ impl Store {
         if let Some(pw) = input.password.filter(|p| !p.is_empty()) { ex.password = pw; }
         if let Some(n) = input.notes { ex.notes = n; }
         ex.updated_at = now_ms();
+        let enc_password = self.vault.encrypt(ex.password.expose())?;
         conn.execute(
             "UPDATE profile_credentials SET label=?2, origin_pattern=?3, username=?4, password=?5, notes=?6, updated_at=?7 WHERE id=?1",
-            params![&ex.id, &ex.label, &ex.origin_pattern, &ex.username, ex.password.expose(), &ex.notes, ex.updated_at],
+            params![&ex.id, &ex.label, &ex.origin_pattern, &ex.username, &enc_password, &ex.notes, ex.updated_at],
         )?;
         Ok(ex.to_summary())
     }
@@ -875,7 +864,7 @@ impl Store {
         if let Some(ref dp) = patch.default_agent_profile_id {
             let normalized = clean_opt_string(dp.clone());
             if let Some(ref pid) = normalized {
-                validate_default_agent_profile(&conn, pid)?;
+                validate_default_agent_profile(&conn, &self.vault, pid)?;
             }
             settings.default_agent_profile_id = normalized;
         }
@@ -945,7 +934,7 @@ impl Store {
         let normalized_pacing = normalize_pacing_config(&settings.pacing)?;
         let mut conn = self.lock()?;
         if let Some(ref pid) = normalized_default {
-            validate_default_agent_profile(&conn, pid)?;
+            validate_default_agent_profile(&conn, &self.vault, pid)?;
         }
         let mut normalized = settings.clone();
         normalized.default_agent_profile_id = normalized_default.clone();
@@ -999,7 +988,7 @@ impl Store {
         let normalized = clean_opt_string(profile_id.map(str::to_owned));
         let mut conn = self.lock()?;
         if let Some(ref id) = normalized {
-            validate_default_agent_profile(&conn, id)?;
+            validate_default_agent_profile(&conn, &self.vault, id)?;
         }
         let tx = conn.transaction()?;
         write_default_agent_profile_key(&tx, normalized.as_deref())?;
@@ -1090,14 +1079,93 @@ fn to_json_opt<T: Serialize>(opt: Option<&T>) -> Result<Option<String>, StoreErr
     opt.map(serde_json::to_string).transpose().map_err(StoreError::Json)
 }
 
-fn fetch_profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>, StoreError> {
-    conn.query_row(&format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1"), params![id], row_to_profile)
-        .optional()
-        .map_err(StoreError::Sqlite)
+fn serialize_proxy_encrypted(vault: &Vault, proxy: Option<&ProxySpec>) -> Result<Option<String>, StoreError> {
+    let Some(px) = proxy else { return Ok(None) };
+    let mut stored = px.clone();
+    stored.has_password = !stored.password.is_empty() || stored.has_password;
+    if !stored.password.is_empty() {
+        stored.password = RedactedString::new(vault.encrypt(stored.password.expose())?);
+    }
+    Ok(Some(serde_json::to_string(&stored)?))
 }
 
-fn require_profile(conn: &Connection, id: &str) -> Result<Profile, StoreError> {
-    fetch_profile_by_id(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
+fn decrypt_profile_proxy(vault: &Vault, profile: &mut Profile) -> Result<(), StoreError> {
+    if let Some(ref mut px) = profile.proxy {
+        if Vault::is_encrypted(px.password.expose()) {
+            let plain = vault.decrypt(px.password.expose())?;
+            px.password = RedactedString::new(plain);
+        }
+        px.has_password = !px.password.is_empty() || px.has_password;
+    }
+    Ok(())
+}
+
+fn sanitize_proxy_check_for_storage(check: &ProxyCheckResult) -> ProxyCheckResult {
+    let mut sanitized = check.clone();
+    sanitized.direct_ip = None;
+    sanitized
+}
+
+fn migrate_plaintext_secrets(conn: &mut Connection, vault: &Vault) -> Result<(), StoreError> {
+    let cred_rows: Vec<(String, String)> = query_all(
+        conn,
+        "SELECT id, password FROM profile_credentials",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let proxy_rows: Vec<(String, String)> = query_all(
+        conn,
+        "SELECT id, proxy_json FROM profiles WHERE proxy_json IS NOT NULL",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let mut cred_updates: Vec<(String, String)> = Vec::new();
+    for (id, raw_pw) in cred_rows {
+        if !raw_pw.is_empty() && !Vault::is_encrypted(&raw_pw) {
+            cred_updates.push((id, vault.encrypt(&raw_pw)?));
+        }
+    }
+
+    let mut proxy_updates: Vec<(String, String)> = Vec::new();
+    for (id, raw_json) in proxy_rows {
+        let Ok(mut spec) = serde_json::from_str::<ProxySpec>(&raw_json) else { continue };
+        let pw = spec.password.expose();
+        if !pw.is_empty() && !Vault::is_encrypted(pw) {
+            spec.has_password = true;
+            spec.password = RedactedString::new(vault.encrypt(pw)?);
+            proxy_updates.push((id, serde_json::to_string(&spec)?));
+        }
+    }
+
+    if cred_updates.is_empty() && proxy_updates.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (id, enc_pw) in cred_updates {
+        tx.execute("UPDATE profile_credentials SET password = ?2 WHERE id = ?1", params![&id, &enc_pw])?;
+    }
+    for (id, enc_json) in proxy_updates {
+        tx.execute("UPDATE profiles SET proxy_json = ?2 WHERE id = ?1", params![&id, &enc_json])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn fetch_profile_by_id(conn: &Connection, vault: &Vault, id: &str) -> Result<Option<Profile>, StoreError> {
+    let mut opt = conn
+        .query_row(&format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1"), params![id], row_to_profile)
+        .optional()
+        .map_err(StoreError::Sqlite)?;
+    if let Some(ref mut p) = opt {
+        decrypt_profile_proxy(vault, p)?;
+    }
+    Ok(opt)
+}
+
+fn require_profile(conn: &Connection, vault: &Vault, id: &str) -> Result<Profile, StoreError> {
+    fetch_profile_by_id(conn, vault, id)?.ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
 }
 
 fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
@@ -1119,18 +1187,31 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     })
 }
 
-fn fetch_credential_secret(conn: &Connection, id: &str) -> Result<Option<CredentialRecord>, StoreError> {
-    conn.query_row(
+fn fetch_credential_secret(conn: &Connection, vault: &Vault, id: &str) -> Result<Option<CredentialRecord>, StoreError> {
+    let row = conn.query_row(
         "SELECT id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at FROM profile_credentials WHERE id = ?1",
         params![id],
-        |r| Ok(CredentialRecord {
-            id: r.get(0)?, profile_id: r.get(1)?, label: r.get(2)?, origin_pattern: r.get(3)?,
-            username: r.get(4)?, password: RedactedString::new(r.get::<_, String>(5)?),
-            notes: r.get(6)?, created_at: r.get(7)?, updated_at: r.get(8)?,
-        }),
+        |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+        )),
     )
     .optional()
-    .map_err(StoreError::Sqlite)
+    .map_err(StoreError::Sqlite)?;
+    let Some((id, profile_id, label, origin_pattern, username, raw_pw, notes, created_at, updated_at)) = row else {
+        return Ok(None);
+    };
+    let plain_pw = if raw_pw.is_empty() {
+        String::new()
+    } else {
+        vault.decrypt(&raw_pw)?
+    };
+    Ok(Some(CredentialRecord {
+        id, profile_id, label, origin_pattern, username,
+        password: RedactedString::new(plain_pw),
+        notes, created_at, updated_at,
+    }))
 }
 
 fn read_settings_with_conn(conn: &Connection, default_data_dir: &str) -> Result<AppSettings, StoreError> {
@@ -1162,8 +1243,8 @@ fn normalize_pacing_config(config: &PacingConfig) -> Result<PacingConfig, StoreE
     Ok(PacingConfig { default_mode: config.default_mode, domain_rules: rules })
 }
 
-fn validate_default_agent_profile(conn: &Connection, profile_id: &str) -> Result<(), StoreError> {
-    let p = fetch_profile_by_id(conn, profile_id)?
+fn validate_default_agent_profile(conn: &Connection, vault: &Vault, profile_id: &str) -> Result<(), StoreError> {
+    let p = fetch_profile_by_id(conn, vault, profile_id)?
         .ok_or_else(|| StoreError::InvalidInput(format!("default agent profile '{profile_id}' does not exist")))?;
     if p.trashed_at > 0 {
         return Err(StoreError::InvalidInput(format!("default agent profile '{profile_id}' is in trash")));
@@ -1406,50 +1487,103 @@ fn find_case_insensitive_id_collisions_with_conn(conn: &Connection) -> Result<Ve
     Ok(groups)
 }
 
-fn enforce_dir_mode_0700(dir: &Path) {
+fn enforce_dir_mode_0700(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let tmp = std::env::temp_dir();
         if dir == Path::new("/tmp") || dir == Path::new("/private/tmp") || dir == tmp.as_path() {
-            return;
+            return Ok(());
         }
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     let _ = dir;
+    Ok(())
 }
 
-fn precreate_file_mode_0600(path: &Path) {
+fn precreate_file_mode_0600(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if std::fs::symlink_metadata(path).is_err() {
-            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
         }
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
-fn enforce_sqlite_permissions(db_path: &Path) {
+fn enforce_sqlite_permissions(db_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(db_path, mode.clone());
+        std::fs::set_permissions(db_path, mode.clone())?;
         let raw = db_path.as_os_str();
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = raw.to_os_string();
             sidecar.push(suffix);
             let p = Path::new(&sidecar);
             if std::fs::symlink_metadata(p).is_ok() {
-                let _ = std::fs::set_permissions(p, mode.clone());
+                std::fs::set_permissions(p, mode.clone())?;
             }
         }
     }
     #[cfg(not(unix))]
     let _ = db_path;
+    Ok(())
+}
+
+fn enforce_windows_owner_dacl(path: &Path, is_dir: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let Ok(user) = std::env::var("USERNAME") else { return };
+        let user = user.trim();
+        if user.is_empty() {
+            return;
+        }
+        let principal = match std::env::var("USERDOMAIN") {
+            Ok(dom) if !dom.trim().is_empty() => format!("{}\\{user}", dom.trim()),
+            _ => user.to_owned(),
+        };
+        let grant = if is_dir {
+            format!("{principal}:(OI)(CI)F")
+        } else {
+            format!("{principal}:F")
+        };
+        let res = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &grant])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Err(err) = res {
+            tracing::debug!(path = %path.display(), error = %err, "best-effort icacls DACL tightening failed");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (path, is_dir);
+}
+
+fn enforce_windows_sqlite_dacls(db_path: &Path) {
+    enforce_windows_owner_dacl(db_path, false);
+    let raw = db_path.as_os_str();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = raw.to_os_string();
+        sidecar.push(suffix);
+        let p = Path::new(&sidecar);
+        if std::fs::symlink_metadata(p).is_ok() {
+            enforce_windows_owner_dacl(p, false);
+        }
+    }
 }
 
 fn serialize_webrtc_policy(policy: WebRtcPolicy) -> Result<String, StoreError> {
@@ -1511,7 +1645,7 @@ mod tests {
         store.create_profile(ProfileCreateInput { name: name.into(), ..Default::default() }, 136, 8).unwrap()
     }
     fn sample_proxy() -> ProxySpec {
-        ProxySpec { scheme: ProxyScheme::Socks5, host: "de-proxy.example.com".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass1") }
+        ProxySpec { scheme: ProxyScheme::Socks5, host: "de-proxy.example.com".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass1"), has_password: true }
     }
     fn sample_check(exit_ip: &str) -> ProxyCheckResult {
         ProxyCheckResult { status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(), exit_ip: Some(exit_ip.into()), direct_ip: None, rotating: false, latency_ms: Some(70), geo: None, attempts: vec![], checked_at: 1_700_000_000_000 }
@@ -2109,30 +2243,14 @@ mod tests {
             .unwrap();
         assert!(store.list_credentials(&cfg_clone.id).unwrap().is_empty());
 
-        // CloneMode::WithSessionData MUST copy all credentials with fresh IDs and identical secrets
+        // CloneMode::WithSessionData MUST NOT copy credentials automatically (prevents hidden password copies)
         let sess_clone = store
             .clone_profile(&src.id, Some("WithSess".into()), CloneMode::WithSessionData, &profiles_root, false, 136, 8)
             .unwrap();
-        let cloned_creds = store.list_credentials(&sess_clone.id).unwrap();
-        assert_eq!(cloned_creds.len(), 2);
-        let cloned_suno = cloned_creds.iter().find(|c| c.label == "Suno").expect("cloned Suno credential");
-        let cloned_gh = cloned_creds.iter().find(|c| c.label == "GitHub").expect("cloned GitHub credential");
-        assert_ne!(cloned_suno.id, c1.id);
-        assert_ne!(cloned_gh.id, c2.id);
-        assert_eq!(cloned_suno.profile_id, sess_clone.id);
-        assert_eq!(cloned_gh.profile_id, sess_clone.id);
-        assert_eq!(
-            (cloned_suno.origin_pattern.as_str(), cloned_suno.username.as_str(), cloned_suno.notes.as_str()),
-            ("suno.com", "user1@example.com", "Main account")
-        );
-        assert_eq!(
-            (cloned_gh.origin_pattern.as_str(), cloned_gh.username.as_str(), cloned_gh.notes.as_str()),
-            ("https://github.com", "octocat", "")
-        );
-        let secret_suno = store.get_credential_secret(&cloned_suno.id).unwrap().unwrap();
-        let secret_gh = store.get_credential_secret(&cloned_gh.id).unwrap().unwrap();
-        assert_eq!(secret_suno.password.expose(), "SUPER_SECRET_1");
-        assert_eq!(secret_gh.password.expose(), "SUPER_SECRET_2");
+        assert!(store.list_credentials(&sess_clone.id).unwrap().is_empty());
+        assert_eq!(store.list_credentials(&src.id).unwrap().len(), 2);
+        assert_eq!(store.get_credential_secret(&c1.id).unwrap().unwrap().password.expose(), "SUPER_SECRET_1");
+        assert_eq!(store.get_credential_secret(&c2.id).unwrap().unwrap().password.expose(), "SUPER_SECRET_2");
 
         // Purge retry helper: succeeds on sync retry 2
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2179,5 +2297,95 @@ mod tests {
         assert_eq!(bg_calls.load(Ordering::SeqCst), 4, "background thread must retry until removal succeeds");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sec_vault_encrypts_secrets_migrates_legacy_plaintext_and_strips_direct_ip() {
+        let tmp = TempDirGuard::new("sec-vault-store");
+        let db_path = tmp.path().join("vault_data/antidebrowser.sqlite");
+
+        // 1. Fresh writes encrypt both proxy password and credential password at rest
+        {
+            let store = Store::open(&db_path).unwrap();
+            let mut check_with_direct = sample_check("198.51.100.11");
+            check_with_direct.direct_ip = Some("203.0.113.99".into());
+            let prof = store
+                .create_profile(
+                    ProfileCreateInput {
+                        id: Some("p_enc_01".into()),
+                        name: "Encrypted".into(),
+                        proxy: Some(ProxySpec {
+                            scheme: ProxyScheme::Socks5,
+                            host: "proxy.example.net".into(),
+                            port: 1080,
+                            username: "px_user".into(),
+                            password: RedactedString::new("SUPER_SECRET_PROXY_PW"),
+                            has_password: false,
+                        }),
+                        last_proxy_check: Some(check_with_direct.clone()),
+                        ..Default::default()
+                    },
+                    136,
+                    8,
+                )
+                .unwrap();
+            assert_eq!(prof.proxy.as_ref().unwrap().password.expose(), "SUPER_SECRET_PROXY_PW");
+            assert!(prof.proxy.as_ref().unwrap().has_password);
+            assert_eq!(prof.last_proxy_check.as_ref().unwrap().direct_ip, None);
+
+            // save_proxy_check & save_proxy_check_if_matching also strip direct_ip
+            let saved = store.save_proxy_check(&prof.id, &check_with_direct).unwrap();
+            assert_eq!(saved.last_proxy_check.as_ref().unwrap().direct_ip, None);
+            assert!(store.save_proxy_check_if_matching(&prof.id, prof.proxy.as_ref().unwrap(), &check_with_direct).unwrap());
+            assert_eq!(store.get_profile(&prof.id).unwrap().unwrap().last_proxy_check.unwrap().direct_ip, None);
+
+            let cred = store
+                .create_credential(
+                    &prof.id,
+                    CredentialCreateInput {
+                        label: "VaultItem".into(),
+                        origin_pattern: "example.com".into(),
+                        username: "alice".into(),
+                        password: RedactedString::new("SUPER_SECRET_CRED_PW"),
+                        notes: String::new(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(store.get_credential_secret(&cred.id).unwrap().unwrap().password.expose(), "SUPER_SECRET_CRED_PW");
+
+            // Raw SQLite inspection: zero plaintext secrets, both carry enc:v1:, direct_ip is null
+            let conn = store.lock().unwrap();
+            let raw_proxy: String = conn.query_row("SELECT proxy_json FROM profiles WHERE id = 'p_enc_01'", [], |r| r.get(0)).unwrap();
+            assert!(!raw_proxy.contains("SUPER_SECRET_PROXY_PW") && raw_proxy.contains("enc:v1:") && raw_proxy.contains("\"has_password\":true"));
+            let raw_cred_pw: String = conn.query_row("SELECT password FROM profile_credentials WHERE id = ?1", params![&cred.id], |r| r.get(0)).unwrap();
+            assert!(Vault::is_encrypted(&raw_cred_pw) && !raw_cred_pw.contains("SUPER_SECRET_CRED_PW"));
+            let raw_check: String = conn.query_row("SELECT last_proxy_check_json FROM profiles WHERE id = 'p_enc_01'", [], |r| r.get(0)).unwrap();
+            assert!(!raw_check.contains("203.0.113.99"));
+        }
+
+        // 2. Inject legacy plaintext rows directly into SQLite, reopen Store -> automatic migration in place
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            let legacy_proxy_json = r#"{"scheme":"http","host":"legacy.proxy.test","port":8080,"username":"old_u","password":"LEGACY_PLAIN_PROXY_PW"}"#;
+            raw_conn.execute("UPDATE profiles SET proxy_json = ?1 WHERE id = 'p_enc_01'", params![legacy_proxy_json]).unwrap();
+            raw_conn.execute(
+                "INSERT INTO profile_credentials (id, profile_id, label, origin_pattern, username, password, notes, created_at, updated_at) VALUES ('c_legacy000001', 'p_enc_01', 'Legacy', 'legacy.test', 'bob', 'LEGACY_PLAIN_CRED_PW', '', 1, 1)",
+                [],
+            ).unwrap();
+        }
+
+        let reopened = Store::open(&db_path).unwrap();
+        let prof = reopened.get_profile("p_enc_01").unwrap().unwrap();
+        assert_eq!(prof.proxy.as_ref().unwrap().password.expose(), "LEGACY_PLAIN_PROXY_PW");
+        assert!(prof.proxy.as_ref().unwrap().has_password);
+        let cred = reopened.get_credential_secret("c_legacy000001").unwrap().unwrap();
+        assert_eq!(cred.password.expose(), "LEGACY_PLAIN_CRED_PW");
+
+        // Verify rows on disk are now encrypted
+        let conn = reopened.lock().unwrap();
+        let migrated_proxy: String = conn.query_row("SELECT proxy_json FROM profiles WHERE id = 'p_enc_01'", [], |r| r.get(0)).unwrap();
+        assert!(!migrated_proxy.contains("LEGACY_PLAIN_PROXY_PW") && migrated_proxy.contains("enc:v1:"));
+        let migrated_cred: String = conn.query_row("SELECT password FROM profile_credentials WHERE id = 'c_legacy000001'", [], |r| r.get(0)).unwrap();
+        assert!(Vault::is_encrypted(&migrated_cred) && !migrated_cred.contains("LEGACY_PLAIN_CRED_PW"));
     }
 }

@@ -114,7 +114,6 @@ async fn run_check_with_relay(
     options: &ProxyCheckOptions,
     geo_cache: Option<&GeoIpCache>,
 ) -> ProxyCheckResult {
-    let direct_client = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).timeout(options.timeout).build();
     let proxied_client = match reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(relay.local_proxy_url()).expect("loopback relay URL valid"))
         .pool_max_idle_per_host(0)
@@ -128,45 +127,25 @@ async fn run_check_with_relay(
         }
     };
 
-    let direct_fut = async {
-        match &options.direct_override {
-            Some(ov) => ov.as_deref().and_then(canonical_ip),
-            None => match direct_client {
-                Ok(ref client) => fetch_direct_ip(client, &options.egress_urls, options.timeout).await,
-                Err(_) => None,
-            },
-        }
-    };
-    let attempts_fut = async {
-        let mut attempts = Vec::with_capacity(options.attempt_count.max(1));
-        for _ in 0..options.attempt_count.max(1) {
-            attempts.push(run_proxied_attempt(&proxied_client, relay, &options.egress_urls, options.timeout).await);
-        }
-        attempts
-    };
+    // Never issue a simultaneous direct (non-proxied) request to the egress analytics server:
+    // correlating real IP and proxy IP on the same endpoint defeats proxy privacy.
+    let direct_ip = options
+        .direct_override
+        .as_ref()
+        .and_then(|ov| ov.as_deref())
+        .and_then(canonical_ip);
 
-    let (direct_ip, attempts) = tokio::join!(direct_fut, attempts_fut);
+    let mut attempts = Vec::with_capacity(options.attempt_count.max(1));
+    for _ in 0..options.attempt_count.max(1) {
+        attempts.push(run_proxied_attempt(&proxied_client, relay, &options.egress_urls, options.timeout).await);
+    }
+
     let mut result = classify_attempts(direct_ip, attempts);
     if matches!(result.status, ProxyStatus::Working | ProxyStatus::Unstable) && !options.skip_geoip {
         let key = proxy_identity_key(proxy);
         result.geo = lookup_exit_geoip(Some(&relay.local_proxy_url()), Some(&key), geo_cache, &options.geoip_endpoints).await;
     }
     result
-}
-
-async fn fetch_direct_ip(client: &reqwest::Client, egress_urls: &[String], timeout: Duration) -> Option<String> {
-    for url in egress_urls {
-        let Ok(Ok(resp)) = tokio::time::timeout(timeout, client.get(url).send()).await else { continue };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Ok(Ok(body)) = tokio::time::timeout(timeout, resp.text()).await {
-            if let Some(info) = parse_egress_body(&body) {
-                return Some(info.ip);
-            }
-        }
-    }
-    None
 }
 
 async fn run_proxied_attempt(
@@ -335,9 +314,10 @@ fn classify_attempts(direct_ip: Option<String>, attempts: Vec<ProxyCheckAttempt>
 
     if !failed_reasons.is_empty() && failed_reasons.iter().all(|r| *r == ProxyFailureReason::CheckUnavailable) {
         simple_error_result(ProxyStatus::Unavailable, ProxyFailureReason::CheckUnavailable, direct_ip, attempts)
-    } else if direct_ip.is_some() {
-        let r = if failed_reasons.contains(&ProxyFailureReason::Timeout) { ProxyFailureReason::Timeout } else { ProxyFailureReason::ConnectionFailed };
-        simple_error_result(ProxyStatus::Failed, r, direct_ip, attempts)
+    } else if failed_reasons.contains(&ProxyFailureReason::Timeout) {
+        simple_error_result(ProxyStatus::Failed, ProxyFailureReason::Timeout, direct_ip, attempts)
+    } else if !failed_reasons.is_empty() {
+        simple_error_result(ProxyStatus::Failed, ProxyFailureReason::ConnectionFailed, direct_ip, attempts)
     } else {
         simple_error_result(ProxyStatus::Unavailable, ProxyFailureReason::CheckUnavailable, direct_ip, attempts)
     }
@@ -376,7 +356,7 @@ mod tests {
     }
 
     fn http_spec(port: u16) -> ProxySpec {
-        ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port, username: "user1".into(), password: RedactedString::new("pass1") }
+        ProxySpec { scheme: ProxyScheme::Http, host: "127.0.0.1".into(), port, username: "user1".into(), password: RedactedString::new("pass1"), has_password: true }
     }
 
     fn base_opts(direct: Option<&str>) -> ProxyCheckOptions {
@@ -449,8 +429,8 @@ mod tests {
         let mut opts_to = base_opts(Some("203.0.113.5"));
         (opts_to.attempt_count, opts_to.timeout) = (2, Duration::from_millis(120));
         assert_eq!(check_proxy(&http_spec(hang_p), &opts_to, None).await.failure_reason, Some(ProxyFailureReason::Timeout));
-        opts_to.direct_override = Some(None);
-        assert_eq!(check_proxy(&http_spec(hang_p), &opts_to, None).await.status, ProxyStatus::Unavailable);
+        opts_to.direct_override = None;
+        assert_eq!(check_proxy(&http_spec(hang_p), &opts_to, None).await.failure_reason, Some(ProxyFailureReason::Timeout));
 
         let p503 = spawn_mock_http_proxy(|_, _| (http_json("503 Service Unavailable", "x"), Duration::ZERO)).await;
         assert_eq!(check_proxy(&http_spec(p503), &base_opts(Some("203.0.113.5")), None).await.status, ProxyStatus::Unavailable);
@@ -468,13 +448,20 @@ mod tests {
                 });
             }
         });
-        let sspec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: socks_port, username: String::new(), password: RedactedString::default() };
+        let sspec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: socks_port, username: String::new(), password: RedactedString::default(), has_password: false };
         assert_eq!(check_proxy(&sspec, &base_opts(Some("203.0.113.5")), None).await.failure_reason, Some(ProxyFailureReason::ForbiddenByProxy));
 
-        let dp = spawn_mock_http_proxy(|_, _| (http_json("200 OK", r#"{"ip":"203.0.113.99"}"#), Duration::ZERO)).await;
+        // Direct egress probe MUST NOT run when direct_override is None (never correlate real IP with proxy IP)
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let dh = direct_hits.clone();
+        let dp = spawn_mock_http_proxy(move |_, _| {
+            dh.fetch_add(1, Ordering::SeqCst);
+            (http_json("200 OK", r#"{"ip":"203.0.113.99"}"#), Duration::ZERO)
+        }).await;
         let pp = spawn_mock_http_proxy(|_, _| (http_json("200 OK", r#"{"ip":"198.51.100.77"}"#), Duration::ZERO)).await;
         let opts = ProxyCheckOptions { attempt_count: 3, timeout: Duration::from_secs(2), egress_urls: vec![format!("http://127.0.0.1:{dp}/ip")], geoip_endpoints: GeoIpEndpoints::default(), skip_geoip: true, direct_override: None };
         let real = check_proxy(&http_spec(pp), &opts, None).await;
-        assert_eq!((real.status, real.direct_ip.as_deref(), real.exit_ip.as_deref(), real.rotating), (ProxyStatus::Working, Some("203.0.113.99"), Some("198.51.100.77"), false));
+        assert_eq!((real.status, real.direct_ip.as_deref(), real.exit_ip.as_deref(), real.rotating), (ProxyStatus::Working, None, Some("198.51.100.77"), false));
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "check_proxy must never issue a direct non-proxied request");
     }
 }

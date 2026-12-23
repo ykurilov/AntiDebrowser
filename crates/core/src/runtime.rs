@@ -712,6 +712,7 @@ pub async fn download_chrome_for_testing(
         .and_then(|arr| arr.iter().find(|d| d.get("platform").and_then(Value::as_str) == Some(platform)))
         .and_then(|d| d.get("url")?.as_str())
         .ok_or_else(|| RuntimeError::DownloadFailed(format!("platform '{platform}' not found in CfT stable downloads")))?;
+    validate_cft_download_url(url)?;
 
     let dir_name = format!("cft-{version}");
     install_runtime_archive(
@@ -1118,9 +1119,120 @@ fn check_dir_size_within_limit(root: &Path, limit: u64) -> Result<u64, RuntimeEr
     Ok(total)
 }
 
+fn validate_cft_download_url(url: &str) -> Result<(), RuntimeError> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://storage.googleapis.com/") {
+        return Err(RuntimeError::DownloadFailed(format!(
+            "disallowed CfT download URL (must start with https://storage.googleapis.com/): {trimmed}"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| RuntimeError::DownloadFailed(format!("invalid CfT download URL: {e}")))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("storage.googleapis.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(RuntimeError::DownloadFailed(format!(
+            "disallowed CfT download URL host/scheme: {trimmed}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates every entry in a runtime ZIP archive against Zip-Slip (`..`, absolute paths, drive prefixes)
+/// and unsafe symlinks (absolute symlink targets or relative targets escaping the extraction root).
+fn validate_runtime_zip_safety(zip_path: &Path) -> Result<(), RuntimeError> {
+    use std::io::Read as _;
+    use std::path::Component;
+
+    let reader = io::BufReader::with_capacity(256 * 1024, File::open(zip_path)?);
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| RuntimeError::UnpackFailed(format!("invalid runtime zip archive: {e}")))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| RuntimeError::UnpackFailed(format!("failed to read zip entry {i}: {e}")))?;
+        let raw_name = entry.name().to_owned();
+        let norm_name = raw_name.replace('\\', "/");
+        let raw_bytes = raw_name.as_bytes();
+        let has_drive = raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':';
+        if raw_name.is_empty()
+            || raw_name.starts_with(['/', '\\'])
+            || has_drive
+            || norm_name.split('/').any(|s| s == "..")
+        {
+            return Err(RuntimeError::UnpackFailed(format!(
+                "rejected unsafe archive path (Zip Slip): {raw_name}"
+            )));
+        }
+        let rel_path = entry.enclosed_name().ok_or_else(|| {
+            RuntimeError::UnpackFailed(format!("rejected unsafe archive path (Zip Slip): {raw_name}"))
+        })?;
+
+        let is_symlink = entry.is_symlink()
+            || entry.unix_mode().is_some_and(|m| (m & 0o170_000) == 0o120_000);
+        if is_symlink {
+            let mut target_bytes = Vec::new();
+            (&mut entry)
+                .take(4097)
+                .read_to_end(&mut target_bytes)
+                .map_err(|e| RuntimeError::UnpackFailed(format!("failed to read symlink target for '{raw_name}': {e}")))?;
+            if target_bytes.is_empty() || target_bytes.len() > 4096 {
+                return Err(RuntimeError::UnpackFailed(format!(
+                    "rejected invalid symlink entry '{raw_name}'"
+                )));
+            }
+            let target_str = std::str::from_utf8(&target_bytes).map_err(|_| {
+                RuntimeError::UnpackFailed(format!("rejected non-UTF-8 symlink target in '{raw_name}'"))
+            })?;
+            let tb = target_str.as_bytes();
+            let target_has_drive = tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':';
+            if target_str.starts_with(['/', '\\']) || target_has_drive {
+                return Err(RuntimeError::UnpackFailed(format!(
+                    "rejected absolute symlink target '{target_str}' in '{raw_name}'"
+                )));
+            }
+            let mut stack: Vec<std::ffi::OsString> = rel_path
+                .parent()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| match c {
+                            Component::Normal(seg) => Some(seg.to_os_string()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target_norm = target_str.replace('\\', "/");
+            for comp in Path::new(&target_norm).components() {
+                match comp {
+                    Component::Normal(seg) => stack.push(seg.to_os_string()),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if stack.pop().is_none() {
+                            return Err(RuntimeError::UnpackFailed(format!(
+                                "rejected escaping symlink '{raw_name}' -> '{target_str}'"
+                            )));
+                        }
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(RuntimeError::UnpackFailed(format!(
+                            "rejected unsafe symlink '{raw_name}' -> '{target_str}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unpack_runtime_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), RuntimeError> {
     #[cfg(target_os = "macos")]
     {
+        validate_runtime_zip_safety(zip_path)?;
         let st = Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip_path).arg(dest_dir).status()
             .map_err(|e| RuntimeError::UnpackFailed(format!("failed to invoke ditto: {e}")))?;
         if !st.success() { return Err(RuntimeError::UnpackFailed(format!("ditto exited with status {st}"))); }
@@ -1993,5 +2105,62 @@ mod tests {
         assert!(!broken1.exists(), "discover_runtimes must remove orphaned .broken-* dirs");
         assert!(!broken2.exists(), "discover_runtimes must remove all orphaned .broken-* dirs");
         assert!(kept.exists(), "non-broken runtime dirs must not be removed");
+    }
+
+    #[test]
+    fn sec_cft_download_url_allowlist_and_pre_ditto_zip_safety() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        assert!(validate_cft_download_url("https://storage.googleapis.com/chrome-for-testing-public/136.0.0.0/mac-arm64/chrome.zip").is_ok());
+        for bad in [
+            "http://storage.googleapis.com/chrome-for-testing-public/136.0.0.0/mac-arm64/chrome.zip",
+            "https://evil.example.com/chrome.zip",
+            "https://storage.googleapis.com.evil.com/chrome.zip",
+            "https://storage.googleapis.com@evil.com/chrome.zip",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_cft_download_url(bad).is_err(), "must reject CfT URL: {bad}");
+        }
+
+        let tmp = TempDirGuard::new("zip-safety");
+        let make_zip = |name: &str, entries: &[(&str, &[u8], bool)]| -> PathBuf {
+            let p = tmp.path().join(name);
+            let f = File::create(&p).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            for (ename, data, is_sym) in entries {
+                if *is_sym {
+                    let target = std::str::from_utf8(data).unwrap();
+                    w.add_symlink(*ename, target, SimpleFileOptions::default()).unwrap();
+                } else {
+                    w.start_file(*ename, SimpleFileOptions::default().unix_permissions(0o755)).unwrap();
+                    w.write_all(data).unwrap();
+                }
+            }
+            w.finish().unwrap();
+            p
+        };
+
+        // 1. Safe internal .app relative symlink passes
+        let safe_zip = make_zip(
+            "safe.zip",
+            &[
+                ("App.app/Contents/Versions/136/bin", b"bin", false),
+                ("App.app/Contents/Versions/Current", b"136", true),
+            ],
+        );
+        assert!(validate_runtime_zip_safety(&safe_zip).is_ok());
+
+        // 2. Zip-Slip entry rejected
+        let slip_zip = make_zip("slip.zip", &[("../../evil.txt", b"x", false)]);
+        assert!(matches!(validate_runtime_zip_safety(&slip_zip), Err(RuntimeError::UnpackFailed(_))));
+
+        // 3. Absolute symlink rejected
+        let abs_sym = make_zip("abs_sym.zip", &[("App.app/link", b"/etc/passwd", true)]);
+        assert!(matches!(validate_runtime_zip_safety(&abs_sym), Err(RuntimeError::UnpackFailed(_))));
+
+        // 4. Escaping relative symlink rejected
+        let esc_sym = make_zip("esc_sym.zip", &[("App.app/sub/link", b"../../../outside", true)]);
+        assert!(matches!(validate_runtime_zip_safety(&esc_sym), Err(RuntimeError::UnpackFailed(_))));
     }
 }

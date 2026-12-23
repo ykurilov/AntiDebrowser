@@ -57,7 +57,8 @@ fn build_spec(scheme: ProxyScheme, host: String, port: u16, user_raw: &str, pass
     if username.is_empty() && !password.is_empty() {
         return Err(ProxyParseError::PasswordWithoutUsername);
     }
-    Ok(ProxySpec { scheme, host, port, username, password: RedactedString::new(password) })
+    let has_password = !password.is_empty();
+    Ok(ProxySpec { scheme, host, port, username, password: RedactedString::new(password), has_password })
 }
 
 fn parse_bracketed_ipv6(s: &str) -> Result<(String, &str), ProxyParseError> {

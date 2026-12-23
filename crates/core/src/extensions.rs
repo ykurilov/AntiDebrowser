@@ -275,6 +275,36 @@ fn is_valid_extension_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
 }
 
+fn is_loopback_http_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1") | Some("::1") | Some("[::1]") | Some("localhost"))
+}
+
+fn build_webstore_download_url(base: &str, expected_id: &str) -> String {
+    if base.contains("{id}") {
+        base.replace("{id}", expected_id)
+    } else {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{sep}response=redirect&prodversion={WEBSTORE_PROD_VERSION}&acceptformat=crx3&x=id%3D{expected_id}%26uc")
+    }
+}
+
+fn build_webstore_redirect_policy(allow_loopback_http: bool) -> RedirectPolicy {
+    RedirectPolicy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let allowed = attempt.url().scheme() == "https"
+            || (allow_loopback_http && is_loopback_http_url(attempt.url()));
+        if allowed {
+            attempt.follow()
+        } else {
+            let scheme = attempt.url().scheme().to_owned();
+            attempt.error(format!("disallowed non-HTTPS redirect to scheme '{scheme}'"))
+        }
+    })
+}
+
 /// Downloads, cryptographically verifies, enforces exact ID match, and installs an extension from CWS.
 pub async fn install_extension_from_webstore(
     input: &str,
@@ -283,15 +313,12 @@ pub async fn install_extension_from_webstore(
 ) -> Result<ExtensionRecord, ExtensionError> {
     let expected_id = parse_webstore_extension_id(input)?;
     let base = endpoint_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(WEBSTORE_CRX_BASE_URL);
-    let download_url = if base.contains("{id}") {
-        base.replace("{id}", &expected_id)
-    } else {
-        let sep = if base.contains('?') { '&' } else { '?' };
-        format!("{base}{sep}response=redirect&prodversion={WEBSTORE_PROD_VERSION}&acceptformat=crx2,crx3&x=id%3D{expected_id}%26uc")
-    };
+    let download_url = build_webstore_download_url(base, &expected_id);
+    let allow_loopback_http = endpoint_override.is_some()
+        && Url::parse(&download_url).ok().is_some_and(|u| is_loopback_http_url(&u));
 
     let mut builder = reqwest::Client::builder()
-        .redirect(RedirectPolicy::limited(10))
+        .redirect(build_webstore_redirect_policy(allow_loopback_http))
         .user_agent(WEBSTORE_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60));
@@ -301,6 +328,12 @@ pub async fn install_extension_from_webstore(
     let client = builder.build().map_err(|e| ExtensionError::WebStoreDownloadFailed(format!("ошибка инициализации HTTP-клиента: {e}")))?;
 
     let mut resp = client.get(&download_url).send().await.map_err(|e| ExtensionError::WebStoreDownloadFailed(e.to_string()))?;
+    if !allow_loopback_http && resp.url().scheme() != "https" {
+        return Err(ExtensionError::WebStoreDownloadFailed(format!(
+            "небезопасная схема ответа '{}', требуется HTTPS",
+            resp.url().scheme()
+        )));
+    }
     match resp.status() {
         StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => return Err(ExtensionError::WebStoreNotFound),
         StatusCode::OK => {}
@@ -331,8 +364,9 @@ pub async fn install_extension_from_webstore(
         if verified.extension_id != expected_id {
             return Err(ExtensionError::ExtensionIdMismatch { expected: expected_id, actual: verified.extension_id });
         }
-        let temp_crx = FileCleanupGuard(std::env::temp_dir().join(format!("antidebrowser-webstore-{expected_id}-{}.crx", Uuid::new_v4().simple())));
-        fs::write(&temp_crx.0, &bytes)?;
+        fs::create_dir_all(&ext_root)?;
+        let temp_crx = FileCleanupGuard(ext_root.join(format!(".webstore-{expected_id}-{}.crx", Uuid::new_v4().simple())));
+        write_file_atomic(&temp_crx.0, &bytes)?;
 
         let mut rec = install_extension_from_archive(&temp_crx.0, &ext_root)?;
         if rec.extension_id != expected_id {
@@ -852,5 +886,20 @@ mod tests {
         let rec_v3 = install_extension_from_archive_with_id(&zip_path_moved, &root, Some(&rec_v1.id)).unwrap();
         assert_eq!(rec_v3.id, rec_v1.id);
         assert_eq!(rec_v3.name, "Unsigned v3");
+    }
+
+    #[tokio::test]
+    async fn sec_webstore_uses_crx3_only_rejects_http_redirect_downgrade_and_cleans_private_temp() {
+        let id = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+        let url = build_webstore_download_url(WEBSTORE_CRX_BASE_URL, id);
+        assert!(url.contains("acceptformat=crx3") && !url.contains("crx2"));
+
+        // Redirect to a non-loopback http:// URL must be rejected by the redirect policy
+        let tmp = temp_dir("sec-ws-redir");
+        let ep = spawn_mock_webstore(vec![
+            (302, vec![("Location", "http://evil.example.invalid/ext.crx")], Vec::new()),
+        ]).await;
+        let err = install_extension_from_webstore(id, &tmp.0.join("ext"), Some(&ep)).await.unwrap_err();
+        assert!(matches!(err, ExtensionError::WebStoreDownloadFailed(_)), "expected redirect error, got {err:?}");
     }
 }

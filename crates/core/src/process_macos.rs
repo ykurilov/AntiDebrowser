@@ -121,14 +121,20 @@ pub fn find_profile_dir_holders(user_data_dir: &Path) -> io::Result<Vec<ProcessI
 
 /// Verifies ownership of a Chromium launch by matching `(exe_path, debug_port, user_data_dir)`,
 /// preferring the main browser process (no `--type=` switch).
+/// When `debug_port == 0` (CDP disabled for protected profiles), verifies `--remote-debugging-port` is absent.
 pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &Path) -> io::Result<Option<ProcessInfo>> {
     let expected_bin = canonicalize_or_abs(binary_path);
     let expected_dir = canonicalize_or_abs(user_data_dir);
     let port_str = debug_port.to_string();
     let mut fallback = None;
     for p in list_processes()? {
+        let port_matches = if debug_port == 0 {
+            extract_arg_value(&p.argv, "--remote-debugging-port").is_none()
+        } else {
+            extract_arg_value(&p.argv, "--remote-debugging-port") == Some(port_str.as_str())
+        };
         let matched = paths_match(&canonicalize_or_abs(&p.exe_path), &expected_bin)
-            && extract_arg_value(&p.argv, "--remote-debugging-port") == Some(port_str.as_str())
+            && port_matches
             && extract_arg_value(&p.argv, "--user-data-dir")
                 .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), &expected_dir));
         if !matched {
@@ -140,6 +146,44 @@ pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &
         fallback.get_or_insert(p);
     }
     Ok(fallback)
+}
+
+/// Sends `SIGTERM` (Unix) or graceful close request (Windows) to `pid`; refuses PID 0 or current process.
+#[cfg(unix)]
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    if pid == 0 || pid == std::process::id() || pid > i32::MAX as u32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("refusing to send SIGTERM to unsafe pid {pid}")));
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
+}
+
+#[cfg(target_os = "windows")]
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if pid == 0 || pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to terminate unsafe pid {pid}"),
+        ));
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    Ok(())
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+pub fn send_sigterm(_pid: u32) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "process termination is only supported on Unix and Windows"))
 }
 
 /// Sends `SIGKILL` to `pid`; treats `ESRCH` as `Ok(())` and refuses PID 0 or current process.
@@ -373,7 +417,7 @@ mod tests {
 
     #[test]
     fn parse_kern_procargs2_and_extract_arg_value() {
-        let exec = "/Volumes/YurySSD/Мои приложения/Chromium.app/Contents/MacOS/Chromium";
+        let exec = "/Volumes/Work/Apps/Chromium.app/Contents/MacOS/Chromium";
         let mut buf = 4i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(exec.as_bytes());
         buf.extend_from_slice(&[0, 0, 0, 0]);
