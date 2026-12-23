@@ -62,8 +62,25 @@ fn spawn_exit_confirmation_dialog(app: AppHandle, running_count: usize) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.hide();
         }
+        if let Err(err) = state.launcher.stop_all_graceful_checked().await {
+            tracing::error!(
+                error = %err,
+                "Failed to stop all Chromium profiles during confirmed exit; aborting exit"
+            );
+            state.closing.store(false, Ordering::Release);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            app.dialog()
+                .message(err)
+                .title("Не удалось закрыть все профили")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
+            return;
+        }
         state.cancel_bg.cancel();
-        state.launcher.stop_all_graceful().await;
         state.shutdown_local_api().await;
         state.confirmed_exit.store(true, Ordering::Release);
         app.exit(0);

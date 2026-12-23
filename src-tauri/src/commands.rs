@@ -892,8 +892,13 @@ pub fn uninstall_mcp_for_client(client_id: String) -> Result<McpClientInstallSta
     mcp_installer::uninstall_for_client(&client_id, &user_home_dir()?, &current_mcp_bin())
 }
 
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
 #[tauri::command]
-pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, CommandError> {
+pub async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, CommandError> {
     let current_version = app.package_info().version.to_string();
     let updater = app
         .updater()
@@ -911,21 +916,26 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, Comma
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .or_else(|| u.date.map(|d| d.to_string()));
-            Ok(UpdateCheckResult {
+            let result = UpdateCheckResult {
                 available: true,
                 current_version: u.current_version.clone(),
                 version: Some(u.version.clone()),
                 notes: u.body.clone(),
                 pub_date,
+            };
+            *state.cached_update.lock().await = Some((Instant::now(), u));
+            Ok(result)
+        }
+        None => {
+            *state.cached_update.lock().await = None;
+            Ok(UpdateCheckResult {
+                available: false,
+                current_version,
+                version: None,
+                notes: None,
+                pub_date: None,
             })
         }
-        None => Ok(UpdateCheckResult {
-            available: false,
-            current_version,
-            version: None,
-            notes: None,
-            pub_date: None,
-        }),
     }
 }
 
@@ -936,15 +946,27 @@ pub async fn install_available_update(
 ) -> Result<(), CommandError> {
     let _updating_guard = UpdatingGuard::try_acquire(&state.updating)?;
 
-    let updater = app
-        .updater()
-        .map_err(|err| CommandError::msg(format!("Не удалось инициализировать обновление: {err}")))?;
-    let Some(update) = updater
-        .check()
-        .await
-        .map_err(|err| CommandError::msg(format!("Не удалось проверить доступность обновления: {err}")))?
-    else {
-        return Err(CommandError::msg("Обновление уже не требуется"));
+    let cached = {
+        let mut guard = state.cached_update.lock().await;
+        guard
+            .take()
+            .and_then(|(cached_at, update)| (cached_at.elapsed() < UPDATE_CACHE_TTL).then_some(update))
+    };
+    let update = match cached {
+        Some(update) => update,
+        None => {
+            let updater = app
+                .updater()
+                .map_err(|err| CommandError::msg(format!("Не удалось инициализировать обновление: {err}")))?;
+            let Some(update) = updater
+                .check()
+                .await
+                .map_err(|err| CommandError::msg(format!("Не удалось проверить доступность обновления: {err}")))?
+            else {
+                return Err(CommandError::msg("Обновление уже не требуется"));
+            };
+            update
+        }
     };
 
     let _ = app.emit(
@@ -1024,7 +1046,32 @@ pub async fn install_available_update(
             total_bytes: final_total,
         },
     );
+    #[cfg(target_os = "windows")]
+    let saved_runtime_descriptor = {
+        let path = runtime_descriptor_path(&state.data_dir);
+        let backup = std::fs::read(&path).ok();
+        if let Err(err) = std::fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to remove agent-runtime.json before Windows update install"
+                );
+            }
+        }
+        (path, backup)
+    };
     if let Err(err) = update.install(&bytes) {
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = saved_runtime_descriptor.1 {
+            if let Err(restore_err) = std::fs::write(&saved_runtime_descriptor.0, raw) {
+                tracing::warn!(
+                    path = %saved_runtime_descriptor.0.display(),
+                    error = %restore_err,
+                    "Failed to restore agent-runtime.json after failed Windows update install"
+                );
+            }
+        }
         state.launcher.resume_after_failed_update();
         return Err(CommandError::msg(format!(
             "Не удалось установить обновление: {err}"

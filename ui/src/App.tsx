@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS: T.AppSettings = {
 
 const FOCUS_SYNC_THROTTLE_MS = 2000;
 const AUTO_UPDATE_CHECK_DELAY_MS = 4000;
+const UPDATE_POLL_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const UPDATER_STAGE_LABELS: Record<T.UpdaterStage, string> = {
   downloading: "Скачивание…",
   closing_profiles: "Закрываем профили…",
@@ -67,7 +68,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
   const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
   const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("");
   const [availableUpdate, setAvailableUpdate] = useState<T.UpdateCheckResult | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<T.UpdaterProgressEvent | null>(null);
@@ -84,6 +85,7 @@ export function App() {
   const bootstrappedRef = useRef(false);
   const [bootstrapped, setBootstrapped] = useState(false);
   const updateCheckedOnBootRef = useRef(false);
+  const updatePollSkipRef = useRef(false);
   const lastSyncRef = useRef(0);
   const syncEpochRef = useRef(0);
   const pendingSettingsSavesRef = useRef(0);
@@ -196,6 +198,15 @@ export function App() {
       void handleCheckForUpdate({ silent: true });
     }, AUTO_UPDATE_CHECK_DELAY_MS);
     return () => window.clearTimeout(timer);
+  }, [bootstrapped, handleCheckForUpdate]);
+
+  useEffect(() => {
+    if (!bootstrapped) return;
+    const interval = window.setInterval(() => {
+      if (updatePollSkipRef.current) return;
+      void handleCheckForUpdate({ silent: true });
+    }, UPDATE_POLL_INTERVAL_MS);
+    return () => window.clearInterval(interval);
   }, [bootstrapped, handleCheckForUpdate]);
 
   const syncFromBackend = useCallback(async () => {
@@ -551,6 +562,7 @@ export function App() {
     [runtimeById],
   );
   const showUpdateBanner = Boolean(availableUpdate?.available && availableUpdate.version && (!updateDismissed || installingUpdate));
+  updatePollSkipRef.current = showUpdateBanner || installingUpdate || checkingUpdate;
   const updateProgressPct = updateProgress?.total_bytes
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
     : null;
