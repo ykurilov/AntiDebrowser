@@ -377,12 +377,12 @@ impl McpServer {
                 let res = self.bridge.list_profiles(opt_str(&args, "query"), group, opt_bool(&args, "keep_open")).await.map_err(|e| e.to_string())?;
                 for p in &res.profiles { self.record_alias(&p.name, &p.id); }
                 if let Some(ref def) = res.default_agent_profile_id { self.record_alias("default", def); }
-                Ok(tool_json_result(&json!({ "profiles": res.profiles, "default_agent_profile_id": res.default_agent_profile_id })))
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "profiles": res.profiles, "default_agent_profile_id": res.default_agent_profile_id }))))
             }
             "antidebrowser_profile_create" => {
                 let mut payload = json!({ "name": req_str(&args, "name")? });
                 copy_opt_fields(&args, &mut payload, &["platform_os", "proxy_raw", "group_name", "tags", "notes", "keep_open", "webrtc_policy", "id", "custom_no"]);
-                Ok(tool_json_result(&json!({ "profile": self.bridge.create_profile(payload).await.map_err(|e| e.to_string())? })))
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "profile": self.bridge.create_profile(payload).await.map_err(|e| e.to_string())? }))))
             }
             "antidebrowser_profile_update" => {
                 let id = req_str(&args, "profile_id")?;
@@ -401,7 +401,7 @@ impl McpServer {
                         s.set_isolate_user_tabs(true);
                     }
                 }
-                Ok(tool_json_result(&json!({ "profile": profile })))
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "profile": profile }))))
             }
             "antidebrowser_profile_delete" => {
                 let id = req_str(&args, "profile_id")?;
@@ -473,7 +473,7 @@ impl McpServer {
                 if opened.started_at.is_some() {
                     self.revoked_owned_started_at.remove(&opened.profile_id);
                 }
-                Ok(tool_json_result(&json!(opened)))
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!(opened))))
             }
             "antidebrowser_browser_select" => {
                 let target = profile_target(&args, None);
@@ -496,7 +496,7 @@ impl McpServer {
                 if status.started_at.is_some() {
                     self.revoked_owned_started_at.remove(&status.profile_id);
                 }
-                Ok(tool_json_result(&json!({ "selected_profile_id": status.profile_id, "status": status })))
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "selected_profile_id": status.profile_id, "status": status }))))
             }
             "antidebrowser_browser_status" => {
                 let default_id = self.bridge.health().await.ok().and_then(|h| h.default_agent_profile_id);
@@ -512,10 +512,10 @@ impl McpServer {
                         if status.started_at.is_some() { meta.started_at = status.started_at; }
                     }
                     let (tab, owned_tabs, dialog) = self.session_status_snapshot(&status.profile_id);
-                    return Ok(tool_json_result(&json!({
+                    return Ok(tool_json_result(&strip_cdp_transport_fields(json!({
                         "selected_profile_id": self.selected_profile_id, "default_agent_profile_id": default_id,
                         "status": status, "active_tab_id": tab, "owned_tabs": owned_tabs, "pending_dialog": dialog,
-                    })));
+                    }))));
                 }
                 let active_status = if let Some(pid) = self.selected_profile_id.clone() {
                     let res = self.bridge.profile_status(&pid).await;
@@ -534,11 +534,11 @@ impl McpServer {
                 owned.sort();
                 let (tab, owned_tabs, dialog) = self.selected_profile_id.as_deref()
                     .map(|p| self.session_status_snapshot(p)).unwrap_or_else(|| (None, Vec::new(), None));
-                Ok(tool_json_result(&json!({
+                Ok(tool_json_result(&strip_cdp_transport_fields(json!({
                     "selected_profile_id": self.selected_profile_id, "default_agent_profile_id": default_id,
                     "owned_profiles": owned, "active_status": active_status,
                     "active_tab_id": tab, "owned_tabs": owned_tabs, "pending_dialog": dialog,
-                })))
+                }))))
             }
             "antidebrowser_browser_close" => {
                 let target = profile_target(&args, self.selected_profile_id.as_deref());
@@ -1518,6 +1518,30 @@ fn tool_text_result(text: String) -> Value { json!({ "content": [{ "type": "text
 fn tool_json_result(val: &Value) -> Value { tool_text_result(serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())) }
 fn tool_error_result(msg: String) -> Value { json!({ "content": [{ "type": "text", "text": msg }], "isError": true }) }
 
+/// Removes raw CDP transport fields (`ws_url`, `debug_port`) from MCP tool JSON responses
+/// so callers cannot bypass MCP guardrails (tab isolation, pacing, upload/network guards).
+fn strip_cdp_transport_fields(mut value: Value) -> Value {
+    fn strip_in_place(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.remove("ws_url");
+                map.remove("debug_port");
+                for child in map.values_mut() {
+                    strip_in_place(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_in_place(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_in_place(&mut value);
+    value
+}
+
 fn is_safe_to_repeat(name: &str, args: &Value) -> bool {
     match name {
         "browser_snapshot" | "browser_take_screenshot" | "browser_wait_for" | "browser_console_messages" => true,
@@ -1554,8 +1578,21 @@ fn write_screenshot_file(path: &Path, png: &[u8], overwrite: bool) -> Result<(),
         Ok(_) => fs::remove_file(path).map_err(|e| format!("failed to replace screenshot {}: {e}", path.display()))?,
         Err(_) => {}
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)
         .map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set screenshot permissions on {}: {e}", path.display()))?;
+    }
     file.write_all(png).map_err(|e| format!("failed to write screenshot to {}: {e}", path.display()))
 }
 
@@ -1863,8 +1900,20 @@ mod tests {
 
         assert_eq!(call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png" })).await["isError"], false);
         assert_eq!(fs::read(shots.join("shot.png")).unwrap(), b"PNGDATA");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(shots.join("shot.png")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "screenshot must be created with 0600 permissions");
+        }
         assert_eq!(call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png" })).await["isError"], true);
         assert_eq!(call_tool(&mut srv, "browser_take_screenshot", json!({ "path": "shot.png", "overwrite": true })).await["isError"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(shots.join("shot.png")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "overwritten screenshot must keep 0600 permissions");
+        }
 
         let outside = std::env::temp_dir().join(format!("adb-outside-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&outside).unwrap();
@@ -3660,6 +3709,121 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["mode"], json!("username_only"));
         assert_eq!(bodies[1]["mode"], json!("password_only"));
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_and_browser_tools_never_expose_ws_url_or_debug_port() {
+        use crate::test_support::fake_profile_json;
+
+        fn assert_no_cdp_transport_keys(val: &Value, context: &str) {
+            match val {
+                Value::Object(map) => {
+                    assert!(
+                        !map.contains_key("ws_url"),
+                        "{context} must not expose 'ws_url': {val}"
+                    );
+                    assert!(
+                        !map.contains_key("debug_port"),
+                        "{context} must not expose 'debug_port': {val}"
+                    );
+                    for (k, v) in map {
+                        assert_no_cdp_transport_keys(v, &format!("{context}.{k}"));
+                    }
+                }
+                Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        assert_no_cdp_transport_keys(item, &format!("{context}[{idx}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let ws = cdp.ws_url.clone();
+        let port = url::Url::parse(&ws).unwrap().port().unwrap();
+        let ws_open = ws.clone();
+        let ws_list = ws.clone();
+        let ws_status = ws.clone();
+        let ws_create = ws.clone();
+        let ws_update = ws.clone();
+
+        let fake = FakeLocalApi::start_with_default(Some(P1.into()), move |route, _| match route {
+            "GET /v1/profiles" => {
+                let mut profile = fake_profile_json(P1)["profile"].clone();
+                profile["runtime"] = json!({
+                    "state": "running", "pid": 4321, "debug_port": port, "ws_url": ws_list,
+                    "headless": true, "needs_restart": false, "started_at": 123
+                });
+                FakeReply::Json(200, json!({ "profiles": [profile], "default_agent_profile_id": P1 }))
+            }
+            "POST /v1/profiles" => {
+                let mut resp = fake_profile_json("p_new");
+                resp["profile"]["runtime"]["debug_port"] = json!(port);
+                resp["profile"]["runtime"]["ws_url"] = json!(ws_create);
+                FakeReply::Json(200, resp)
+            }
+            "PATCH /v1/profiles/p1" => {
+                let mut resp = fake_profile_json(P1);
+                resp["profile"]["runtime"]["state"] = json!("running");
+                resp["profile"]["runtime"]["debug_port"] = json!(port);
+                resp["profile"]["runtime"]["ws_url"] = json!(ws_update);
+                FakeReply::Json(200, resp)
+            }
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, json!({
+                "profile_id": P1, "name": "Fake", "debug_port": port, "ws_url": ws_open,
+                "already_open": false, "owned_by_connection": true, "keep_open": false,
+                "headless": true, "started_at": 123
+            })),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, json!({
+                "profile_id": P1, "name": "Fake", "state": "running",
+                "debug_port": port, "ws_url": ws_status, "keep_open": false,
+                "pid": 4321, "headless": true, "started_at": 123
+            })),
+            "POST /v1/profiles/p1/close" => FakeReply::Json(200, close_response(P1, true, false)),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+
+        let list_raw = call_tool(&mut srv, "antidebrowser_profiles_list", json!({})).await;
+        let list_json = result_json(&list_raw);
+        assert_no_cdp_transport_keys(&list_json, "antidebrowser_profiles_list");
+        assert_eq!(list_json["profiles"][0]["runtime"]["state"], "running");
+        assert!(!list_raw["content"][0]["text"].as_str().unwrap().contains(&ws));
+
+        let create_json = result_json(&call_tool(&mut srv, "antidebrowser_profile_create", json!({ "name": "New" })).await);
+        assert_no_cdp_transport_keys(&create_json, "antidebrowser_profile_create");
+
+        let update_json = result_json(&call_tool(&mut srv, "antidebrowser_profile_update", json!({ "profile_id": P1, "notes": "n" })).await);
+        assert_no_cdp_transport_keys(&update_json, "antidebrowser_profile_update");
+
+        let open_raw = call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await;
+        let open_json = result_json(&open_raw);
+        assert_no_cdp_transport_keys(&open_json, "antidebrowser_browser_open");
+        assert_eq!(open_json["profile_id"], P1);
+        assert!(!open_raw["content"][0]["text"].as_str().unwrap().contains(&ws));
+
+        let select_raw = call_tool(&mut srv, "antidebrowser_browser_select", json!({ "profile_id": P1 })).await;
+        let select_json = result_json(&select_raw);
+        assert_no_cdp_transport_keys(&select_json, "antidebrowser_browser_select");
+        assert_eq!(select_json["selected_profile_id"], P1);
+        assert_eq!(select_json["status"]["state"], "running");
+        assert!(!select_raw["content"][0]["text"].as_str().unwrap().contains(&ws));
+
+        let status_explicit = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({ "profile_id": P1 })).await);
+        assert_no_cdp_transport_keys(&status_explicit, "antidebrowser_browser_status(explicit)");
+        assert_eq!(status_explicit["status"]["state"], "running");
+
+        let status_implicit = result_json(&call_tool(&mut srv, "antidebrowser_browser_status", json!({})).await);
+        assert_no_cdp_transport_keys(&status_implicit, "antidebrowser_browser_status(implicit)");
+        assert_eq!(status_implicit["active_status"]["state"], "running");
+
+        // Internal MCP connection still works seamlessly via bridge ws_url/debug_port.
+        let tabs = result_json(&call_tool(&mut srv, "browser_tabs", json!({ "action": "list" })).await);
+        assert_eq!(tabs["tabs"][0]["target_id"], "T1");
+
         srv.shutdown().await;
     }
 }
