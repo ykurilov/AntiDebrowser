@@ -164,8 +164,12 @@ pub fn open_response(profile_id: &str, ws_url: &str, owned: bool, already_open: 
 }
 
 pub fn status_response(profile_id: &str, ws_url: Option<&str>) -> Value {
+    status_response_with_started_at(profile_id, ws_url, ws_url.map(|_| 1))
+}
+
+pub fn status_response_with_started_at(profile_id: &str, ws_url: Option<&str>, started_at: Option<i64>) -> Value {
     json!({ "profile_id": profile_id, "name": "Fake", "state": if ws_url.is_some() { "running" } else { "stopped" },
-            "debug_port": null, "ws_url": ws_url, "keep_open": false, "pid": null, "headless": true })
+            "debug_port": null, "ws_url": ws_url, "keep_open": false, "pid": null, "headless": true, "started_at": started_at })
 }
 
 pub fn close_response(profile_id: &str, closed: bool, instance_changed: bool) -> Value {
