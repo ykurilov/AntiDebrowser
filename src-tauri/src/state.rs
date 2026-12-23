@@ -22,6 +22,7 @@ pub struct AppState {
     pub confirmed_exit: AtomicBool,
     pub updating: AtomicBool,
     pub local_api: Mutex<Option<LocalApiHandle>>,
+    pub cached_update: tokio::sync::Mutex<Option<(std::time::Instant, tauri_plugin_updater::Update)>>,
 }
 
 impl AppState {
@@ -39,6 +40,7 @@ impl AppState {
             confirmed_exit: AtomicBool::new(false),
             updating: AtomicBool::new(false),
             local_api: Mutex::new(None),
+            cached_update: tokio::sync::Mutex::new(None),
         })
     }
 

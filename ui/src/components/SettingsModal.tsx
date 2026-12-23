@@ -203,7 +203,7 @@ export function SettingsModal({
   const progressPct = downloadProgress?.total_bytes
     ? Math.min(100, Math.round((downloadProgress.downloaded_bytes / downloadProgress.total_bytes) * 100))
     : null;
-  const currentAppVersion = availableUpdate?.current_version || appVersion || "0.1.0";
+  const currentAppVersion = availableUpdate?.current_version || appVersion;
   const updateProgressPct = updateProgress?.total_bytes
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
     : null;
@@ -545,9 +545,11 @@ export function SettingsModal({
                     <ArrowDownCircle className="w-3.5 h-3.5 text-[var(--accent)]" />
                     Обновления приложения
                   </span>
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular font-medium bg-[var(--bg-segmented)] text-[var(--text-secondary)]">
-                    AntiDebrowser v{currentAppVersion}
-                  </span>
+                  {currentAppVersion && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular font-medium bg-[var(--bg-segmented)] text-[var(--text-secondary)]">
+                      AntiDebrowser v{currentAppVersion}
+                    </span>
+                  )}
                 </div>
                 <div className="text-[11.5px] text-[var(--text-secondary)]">
                   {installingUpdate ? (

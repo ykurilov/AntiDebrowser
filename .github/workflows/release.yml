@@ -452,11 +452,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release & Deploy Site
+  publish-release:
+    name: Publish GitHub Release
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      tag: ${{ steps.prepare.outputs.tag }}
 
     steps:
       - name: Checkout repository (full history for release notes)
@@ -477,6 +480,7 @@ jobs:
           path: dist-release
 
       - name: Verify artifacts, generate latest.json & SHA256SUMS.txt
+        id: prepare
         shell: bash
         env:
           MAC_VERSION: ${{ needs.build-macos.outputs.version }}
@@ -493,6 +497,8 @@ jobs:
 
           VERSION="$MAC_VERSION"
           TAG="$MAC_TAG"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
 
@@ -680,7 +686,7 @@ jobs:
           GH_LATEST_URL="https://github.com/ykurilov/AntiDebrowser/releases/download/${TAG}/latest.json"
           GH_LIVE_VERSION=""
           for attempt in 1 2 3; do
-            GH_LIVE_VERSION=$(curl -fsSL "$GH_LATEST_URL" \
+            if GH_LIVE_VERSION=$(curl -fsSL "$GH_LATEST_URL" \
               | python3 -c '
           import json, os, sys
           tag = os.environ["RELEASE_TAG"]
@@ -691,12 +697,16 @@ jobs:
               if not url.startswith(expected_prefix):
                   raise SystemExit(f"Unexpected GitHub Release URL for {plat}: {url}")
           print(data["version"])
-          ')
-            if [[ "$GH_LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
-              echo "GitHub Release latest.json verified: version=${GH_LIVE_VERSION}"
-              break
+          '); then
+              if [[ "$GH_LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+                echo "GitHub Release latest.json verified: version=${GH_LIVE_VERSION}"
+                break
+              fi
+              echo "Attempt ${attempt}: got version '${GH_LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+            else
+              echo "Attempt ${attempt}: failed to fetch or validate GitHub Release latest.json, retrying..."
+              GH_LIVE_VERSION=""
             fi
-            echo "Attempt ${attempt}: got version '${GH_LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
             sleep 2
           done
           if [[ "$GH_LIVE_VERSION" != "$RELEASE_VERSION" ]]; then
@@ -704,9 +714,18 @@ jobs:
             exit 1
           fi
 
+  deploy-kurilov-cloud:
+    name: Deploy to antidebrowser.kurilov.cloud
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
       - name: Deploy release to antidebrowser.kurilov.cloud
         shell: bash
         env:
+          RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.publish-release.outputs.version }}
           ANTIDEBROWSER_SITE_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_SITE_DEPLOY_KEY }}
         run: |
           set -euo pipefail
@@ -732,12 +751,20 @@ jobs:
             -o ConnectionAttempts=3 \
             yury@187.77.126.60 "${RELEASE_TAG}"
 
-          echo "Verifying live https://antidebrowser.kurilov.cloud/downloads/latest.json ..."
+          echo "Verifying live https://antidebrowser.kurilov.cloud/downloads/latest.json and release files ..."
+          BASE_URL="https://antidebrowser.kurilov.cloud/downloads"
+          FILES=(
+            "AntiDebrowser_${RELEASE_VERSION}_aarch64.dmg"
+            "AntiDebrowser_${RELEASE_VERSION}_aarch64.app.tar.gz"
+            "AntiDebrowser_${RELEASE_VERSION}_x64-setup.exe"
+            "SHA256SUMS.txt"
+          )
           LIVE_VERSION=""
+          VERIFIED=0
           for attempt in 1 2 3; do
-            curl -fsSI https://antidebrowser.kurilov.cloud/downloads/latest.json
-            LIVE_VERSION=$(curl -fsSL https://antidebrowser.kurilov.cloud/downloads/latest.json \
-              | python3 -c '
+            if curl -fsSI "${BASE_URL}/latest.json" >/dev/null \
+              && LIVE_VERSION=$(curl -fsSL "${BASE_URL}/latest.json" \
+                | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
           for plat in ("darwin-aarch64", "windows-x86_64"):
@@ -745,21 +772,48 @@ jobs:
               if not url.startswith("https://antidebrowser.kurilov.cloud/downloads/"):
                   raise SystemExit(f"Unexpected kurilov.cloud URL for {plat}: {url}")
           print(data["version"])
-          ')
-            if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
-              echo "Live deployment verified: latest.json version=${LIVE_VERSION}"
-              exit 0
+          '); then
+              if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+                FILES_OK=1
+                for f in "${FILES[@]}"; do
+                  if ! curl -fsSI "${BASE_URL}/${f}" >/dev/null; then
+                    echo "Attempt ${attempt}: missing or unreachable ${BASE_URL}/${f}, retrying..."
+                    FILES_OK=0
+                    break
+                  fi
+                done
+                if [[ "$FILES_OK" -eq 1 ]]; then
+                  echo "Live deployment verified: latest.json version=${LIVE_VERSION} and all 4 files reachable"
+                  VERIFIED=1
+                  break
+                fi
+              else
+                echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+              fi
+            else
+              echo "Attempt ${attempt}: failed to fetch or validate ${BASE_URL}/latest.json, retrying..."
+              LIVE_VERSION=""
             fi
-            echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
             sleep 2
           done
 
-          echo "::error::Live latest.json version mismatch: expected ${RELEASE_VERSION}, got ${LIVE_VERSION}"
-          exit 1
+          if [[ "$VERIFIED" -ne 1 ]]; then
+            echo "::error::Live latest.json or release files verification failed: expected ${RELEASE_VERSION}, got '${LIVE_VERSION}'"
+            exit 1
+          fi
 
+  deploy-gildiya7-ru:
+    name: Deploy to antidebrowser.gildiya7.ru (Moscow mirror)
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
       - name: Deploy website & installers to antidebrowser.gildiya7.ru (Moscow mirror)
         shell: bash
         env:
+          RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.publish-release.outputs.version }}
           ANTIDEBROWSER_MOSCOW_DEPLOY_KEY: ${{ secrets.ANTIDEBROWSER_MOSCOW_DEPLOY_KEY }}
         run: |
           set -euo pipefail
@@ -787,12 +841,20 @@ jobs:
             -o ConnectionAttempts=3 \
             root@201.34.136.58 "${RELEASE_TAG}"
 
-          echo "Verifying live https://antidebrowser.gildiya7.ru/downloads/latest.json ..."
+          echo "Verifying live https://antidebrowser.gildiya7.ru/downloads/latest.json and release files ..."
+          BASE_URL="https://antidebrowser.gildiya7.ru/downloads"
+          FILES=(
+            "AntiDebrowser_${RELEASE_VERSION}_aarch64.dmg"
+            "AntiDebrowser_${RELEASE_VERSION}_aarch64.app.tar.gz"
+            "AntiDebrowser_${RELEASE_VERSION}_x64-setup.exe"
+            "SHA256SUMS.txt"
+          )
           LIVE_VERSION=""
+          VERIFIED=0
           for attempt in 1 2 3; do
-            curl -fsSI https://antidebrowser.gildiya7.ru/downloads/latest.json
-            LIVE_VERSION=$(curl -fsS https://antidebrowser.gildiya7.ru/downloads/latest.json \
-              | python3 -c '
+            if curl -fsSI "${BASE_URL}/latest.json" >/dev/null \
+              && LIVE_VERSION=$(curl -fsSL "${BASE_URL}/latest.json" \
+                | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
           for plat in ("darwin-aarch64", "windows-x86_64"):
@@ -800,14 +862,32 @@ jobs:
               if not url.startswith("https://antidebrowser.gildiya7.ru/downloads/"):
                   raise SystemExit(f"Unexpected Moscow mirror URL for {plat}: {url}")
           print(data["version"])
-          ')
-            if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
-              echo "Moscow mirror deployment verified: latest.json version=${LIVE_VERSION}"
-              exit 0
+          '); then
+              if [[ "$LIVE_VERSION" == "$RELEASE_VERSION" ]]; then
+                FILES_OK=1
+                for f in "${FILES[@]}"; do
+                  if ! curl -fsSI "${BASE_URL}/${f}" >/dev/null; then
+                    echo "Attempt ${attempt}: missing or unreachable ${BASE_URL}/${f}, retrying..."
+                    FILES_OK=0
+                    break
+                  fi
+                done
+                if [[ "$FILES_OK" -eq 1 ]]; then
+                  echo "Moscow mirror deployment verified: latest.json version=${LIVE_VERSION} and all 4 files reachable"
+                  VERIFIED=1
+                  break
+                fi
+              else
+                echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
+              fi
+            else
+              echo "Attempt ${attempt}: failed to fetch or validate ${BASE_URL}/latest.json, retrying..."
+              LIVE_VERSION=""
             fi
-            echo "Attempt ${attempt}: got version '${LIVE_VERSION}', expected '${RELEASE_VERSION}', retrying..."
             sleep 2
           done
 
-          echo "::error::Moscow mirror latest.json version mismatch: expected ${RELEASE_VERSION}, got ${LIVE_VERSION}"
-          exit 1
+          if [[ "$VERIFIED" -ne 1 ]]; then
+            echo "::error::Moscow mirror latest.json or release files verification failed: expected ${RELEASE_VERSION}, got '${LIVE_VERSION}'"
+            exit 1
+          fi
