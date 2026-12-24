@@ -661,11 +661,35 @@ impl CdpBrowserSession {
         let sel = build_element_selector(ref_id, selector)?;
         let (target_id, sid) = self.ensure_active_session().await?;
         let mode = self.pace_before_action(None).await;
-        with_scoped_focus!(self, &sid, {
+        self.acquire_scoped_focus(&sid).await?;
+        let click_outcome = async {
             let (x, y, tag) = self.locate_and_scroll_element(&sid, &sel).await?;
+            if let Some(url) = self.detect_target_blank_link(&sid, &sel, x, y).await {
+                return Ok::<_, CdpSessionError>((x, y, tag, Some(url)));
+            }
             self.dispatch_mouse_click(&sid, x, y, mode).await?;
-            Ok(json!({ "clicked": true, "target_id": target_id, "selector": sel, "tag": tag, "x": x, "y": y }))
-        })
+            Ok((x, y, tag, None))
+        }
+        .await;
+        self.release_scoped_focus(&sid).await;
+        let (x, y, tag, blank_url) = click_outcome?;
+        if let Some(url) = blank_url {
+            let tab = self.new_tab(Some(&url), false).await?;
+            return Ok(json!({
+                "clicked": true,
+                "opened_background_tab": true,
+                "tab_id": tab.target_id,
+                "target_id": tab.target_id,
+                "source_target_id": target_id,
+                "url": url,
+                "selector": sel,
+                "tag": tag,
+                "x": x,
+                "y": y
+            }));
+        }
+        self.mark_action_completed();
+        Ok(json!({ "clicked": true, "target_id": target_id, "selector": sel, "tag": tag, "x": x, "y": y }))
     }
 
     pub async fn type_text(
@@ -1176,7 +1200,7 @@ impl CdpBrowserSession {
                 owned.target_id.clone()
             } else if self.st.isolate_user_tabs {
                 return Err(CdpSessionError::TabNotFound(
-                    "no agent tab is active in this shared/keep_open profile; call browser_navigate, browser_tabs(action='new'), or browser_tabs(action='select') explicitly".into(),
+                    "no agent tab is active in this shared/keep_open profile; call browser_tabs(action='select') to work in an already-open tab, or browser_tabs(action='new') / browser_navigate to open a new background tab".into(),
                 ));
             } else if tabs.is_empty() {
                 self.new_tab(Some("about:blank"), false).await?.target_id
@@ -1186,7 +1210,7 @@ impl CdpBrowserSession {
                 tid
             } else {
                 return Err(CdpSessionError::TabNotFound(
-                    "no agent tab is active and this profile contains existing non-blank tabs; select a tab explicitly with browser_tabs(action='select') or open a new tab with browser_tabs(action='new') / browser_navigate".into(),
+                    "no agent tab is active and this profile contains existing non-blank tabs; call browser_tabs(action='select') to work in an already-open tab, or browser_tabs(action='new') / browser_navigate to open a new background tab".into(),
                 ));
             }
         };
@@ -1273,6 +1297,80 @@ impl CdpBrowserSession {
         );
         let _ = self.eval_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
         Ok(())
+    }
+
+    async fn detect_target_blank_link(&mut self, sid: &str, selector: &str, x: f64, y: f64) -> Option<String> {
+        let frame_tree = self
+            .send_command("Page.getFrameTree", json!({}), Some(sid), Duration::from_secs(3))
+            .await
+            .ok()?;
+        let frame_id = ptr_str(&frame_tree, "/frameTree/frame/id")?;
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "antidebrowser_internal" }),
+                Some(sid),
+                Duration::from_secs(3),
+            )
+            .await
+            .ok()?;
+        let ctx_id = world.get("executionContextId").and_then(Value::as_i64)?;
+        let sel_json = serde_json::to_string(selector).ok()?;
+        let expr = format!(
+            r#"(() => {{
+                {QUERY_SELECTOR_DEEP_JS}
+                const findAnchor = (node) => {{
+                    let cur = node;
+                    while (cur) {{
+                        if (cur.nodeType === 1 && cur.tagName && cur.tagName.toLowerCase() === 'a' && cur.hasAttribute('href')) {{
+                            return cur;
+                        }}
+                        if (cur.parentElement) {{
+                            cur = cur.parentElement;
+                        }} else {{
+                            const root = cur.getRootNode ? cur.getRootNode() : null;
+                            cur = (root && root.host) ? root.host : null;
+                        }}
+                    }}
+                    return null;
+                }};
+                const el = querySelectorDeep({sel_json}) || (typeof document.elementFromPoint === 'function' ? document.elementFromPoint({x}, {y}) : null);
+                if (!el) return {{ intercept: false }};
+                const a = (el.closest ? el.closest('a[href]') : null) || findAnchor(el);
+                if (!a) return {{ intercept: false }};
+                const target = (a.getAttribute('target') || a.target || '').trim().toLowerCase();
+                if (target !== '_blank') return {{ intercept: false }};
+                if (a.hasAttribute('download') || a.hasAttribute('onclick')) return {{ intercept: false }};
+                const rawHref = (a.getAttribute('href') || '').trim();
+                if (!rawHref || rawHref.startsWith('#')) return {{ intercept: false }};
+                const resolved = String(a.href || '').trim();
+                if (!/^https?:\/\//i.test(resolved)) return {{ intercept: false }};
+                return {{ intercept: true, url: resolved }};
+            }})()"#
+        );
+        let eval_res = self
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "awaitPromise": false,
+                    "returnByValue": true
+                }),
+                Some(sid),
+                Duration::from_secs(3),
+            )
+            .await
+            .ok()?;
+        if eval_res.get("exceptionDetails").is_some() {
+            return None;
+        }
+        let val = eval_res.pointer("/result/value")?;
+        if !bool_field(val, "intercept") {
+            return None;
+        }
+        let raw_url = val.get("url").and_then(Value::as_str)?;
+        validate_blank_link_url(raw_url)
     }
 
     async fn dispatch_mouse_click(&mut self, sid: &str, x: f64, y: f64, mode: PacingMode) -> Result<(), CdpSessionError> {
@@ -1830,6 +1928,18 @@ fn classify_nav_event(
             };
             frame_matches.then_some(NavSettleOutcome::Settled)
         }
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_blank_link_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Some(trimmed.to_owned()),
         _ => None,
     }
 }
@@ -3548,5 +3658,72 @@ mod tests {
         assert!(is_forbidden_upload_path(Path::new("/Volumes/Work/file.png"), Some(&fake_home), std::slice::from_ref(&fake_data)).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_active_session_error_puts_select_first_alongside_new() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_isolate_user_tabs(true);
+        let err = session.evaluate("1").await.unwrap_err();
+        let msg = err.to_string();
+        let select_pos = msg.find("browser_tabs(action='select')").expect("must mention browser_tabs(action='select')");
+        let new_pos = msg.find("browser_tabs(action='new')").expect("must mention browser_tabs(action='new')");
+        let nav_pos = msg.find("browser_navigate").expect("must mention browser_navigate");
+        assert!(select_pos < new_pos, "select must come before new in: {msg}");
+        assert!(select_pos < nav_pos, "select must come before browser_navigate in: {msg}");
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn click_intercepts_target_blank_in_isolated_world_and_opens_background_tab() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp.set_blank_link_probe_result(Some(json!({
+            "intercept": true,
+            "url": "https://docs.example/new-page"
+        })));
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session.select_tab(None, Some("T1")).await.unwrap();
+
+        let res = session.click(Some("e1"), None).await.unwrap();
+        assert_eq!(res["clicked"], json!(true));
+        assert_eq!(res["opened_background_tab"], json!(true));
+        assert_eq!(res["tab_id"], json!("T2"));
+        assert_eq!(res["url"], json!("https://docs.example/new-page"));
+        assert_eq!(session.active_target_id(), Some("T2"));
+        assert!(session.owned_tab_ids().contains("T2"));
+
+        let methods = cdp.methods();
+        assert!(methods.contains(&"Page.createIsolatedWorld".into()), "must inspect link in isolated world");
+        assert!(!methods.contains(&"Input.dispatchMouseEvent".into()), "must NOT dispatch native mouse click for _blank link");
+        let create_cmd = cdp.commands().into_iter().find(|c| c["method"] == "Target.createTarget").expect("Target.createTarget");
+        assert_eq!(create_cmd["params"]["url"], json!("https://docs.example/new-page"));
+        assert_eq!(create_cmd["params"]["background"], json!(true));
+        assert!(create_cmd["params"].get("newWindow").is_none());
+
+        // Non-intercepted link / button falls back to normal native mouse click without creating a tab.
+        cdp.set_blank_link_probe_result(Some(json!({ "intercept": false })));
+        session.select_tab(None, Some("T1")).await.unwrap();
+        let before_creates = cdp.commands().into_iter().filter(|c| c["method"] == "Target.createTarget").count();
+        let res_normal = session.click(None, Some("#normal-btn")).await.unwrap();
+        assert_eq!(res_normal["clicked"], json!(true));
+        assert!(res_normal.get("opened_background_tab").is_none());
+        assert!(cdp.methods().contains(&"Input.dispatchMouseEvent".into()), "normal element must dispatch mouse click");
+        let after_creates = cdp.commands().into_iter().filter(|c| c["method"] == "Target.createTarget").count();
+        assert_eq!(after_creates, before_creates);
+
+        // Invalid schemes returned from probe are never intercepted as new_tab.
+        for bad_url in ["javascript:alert(1)", "mailto:a@b.com", "blob:https://example.com/1", "data:text/html,hi", "#section", ""] {
+            assert!(validate_blank_link_url(bad_url).is_none(), "must reject blank link URL '{bad_url}'");
+        }
+        assert_eq!(validate_blank_link_url("https://example.com/path?a=1#frag").as_deref(), Some("https://example.com/path?a=1#frag"));
+        assert_eq!(validate_blank_link_url("http://127.0.0.1:8080/page").as_deref(), Some("http://127.0.0.1:8080/page"));
+
+        session.disconnect().await;
     }
 }

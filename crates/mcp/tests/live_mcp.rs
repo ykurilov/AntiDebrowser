@@ -55,6 +55,8 @@ const MODAL_SHADOW_PAGE_HTML: &str = r#"<!doctype html>
   </div>
   <div id="shadow-host"></div>
   <h2><a id="heading-link" href="/heading-target">Heading Link</a></h2>
+  <a id="blank-link" href="/blank-target" target="_blank">Open Blank Tab</a>
+  <a id="blank-onclick" href="/blank-target" target="_blank" onclick="window.__clicks.push('blank-onclick'); return false;">Blank Onclick</a>
   <div id="role-container">
     <div id="tab-item" role="tab">Role Tab Item</div>
     <div id="ce-box" contenteditable="true">Editable Note</div>
@@ -75,6 +77,11 @@ const MODAL_SHADOW_PAGE_HTML: &str = r#"<!doctype html>
     sr.innerHTML = '<button id="shadow-btn" type="button">Shadow DOM Button</button><input id="shadow-input" type="text" placeholder="Shadow Field" />';
     sr.getElementById('shadow-btn').addEventListener('click', () => rec('shadow'));
   </script>
+</body></html>"#;
+
+const BLANK_TARGET_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Blank Target Page</title></head><body>
+  <h1>Blank Target Reached</h1>
 </body></html>"#;
 
 struct McpStdioClient {
@@ -168,8 +175,11 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await.ok().and_then(Result::ok).unwrap_or(0);
-                        let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /modal-shadow") {
+                        let req_head = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req_head.starts_with("GET /modal-shadow") {
                             MODAL_SHADOW_PAGE_HTML
+                        } else if req_head.starts_with("GET /blank-target") {
+                            BLANK_TARGET_PAGE_HTML
                         } else {
                             TEST_PAGE_HTML
                         };
@@ -268,6 +278,11 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     let selected = mcp.call_json("antidebrowser_browser_select", json!({ "profile_id": normal_id })).await;
     assert_no_cdp_transport_keys(&selected, "antidebrowser_browser_select");
+    assert!(selected["open_tabs"].as_array().is_some_and(|t| !t.is_empty()), "browser_select must include open_tabs: {selected}");
+    let reopened_already = mcp.call_json("antidebrowser_browser_open", json!({ "profile_id": normal_id, "headless": true })).await;
+    assert_no_cdp_transport_keys(&reopened_already, "antidebrowser_browser_open(already_open)");
+    assert_eq!(reopened_already["already_open"], true);
+    assert!(reopened_already["open_tabs"].as_array().is_some_and(|t| !t.is_empty()), "already_open browser_open must include open_tabs: {reopened_already}");
     let status = mcp.call_json("antidebrowser_browser_status", json!({ "profile_id": normal_id })).await;
     assert_no_cdp_transport_keys(&status, "antidebrowser_browser_status");
 
@@ -311,6 +326,23 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     })).await;
     assert_eq!(meval["value"]["clicks"], json!(["google", "contents", "vis-visible", "shadow"]));
     assert_eq!(meval["value"]["shadowVal"], "ShadowValue");
+
+    // 4b. <a target="_blank"> click opens a background tab silently without native mouse dispatch;
+    //     <a target="_blank" onclick="..."> still clicks natively.
+    let onclick_res = mcp.call_json("browser_click", json!({ "ref": extract_ref(mtext, "Blank Onclick") })).await;
+    assert_eq!(onclick_res["clicked"], true);
+    assert!(onclick_res.get("opened_background_tab").is_none());
+    let clicks_after_onclick = mcp.call_json("browser_evaluate", json!({ "expression": "window.__clicks" })).await;
+    assert_eq!(clicks_after_onclick["value"], json!(["google", "contents", "vis-visible", "shadow", "blank-onclick"]));
+
+    let blank_res = mcp.call_json("browser_click", json!({ "ref": extract_ref(mtext, "Open Blank Tab") })).await;
+    assert_eq!(blank_res["clicked"], true);
+    assert_eq!(blank_res["opened_background_tab"], true);
+    let blank_tid = blank_res["tab_id"].as_str().expect("blank tab_id").to_owned();
+    assert_eq!(blank_res["url"].as_str().unwrap(), format!("http://127.0.0.1:{site_port}/blank-target"));
+    let blank_snap = mcp.call("browser_snapshot", json!({})).await;
+    assert!(tool_text(&blank_snap).contains("Blank Target Reached"));
+    mcp.call("browser_tabs", json!({ "action": "close", "target_id": blank_tid })).await;
 
     // 5. Background tab open/list/close
     let new_tid = mcp.call_json("browser_tabs", json!({ "action": "new", "url": "about:blank" })).await["tab"]["target_id"].as_str().unwrap().to_owned();

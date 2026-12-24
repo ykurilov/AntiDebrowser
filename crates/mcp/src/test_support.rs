@@ -217,6 +217,7 @@ struct FakePageState {
     console_discarded: bool,
     console_replayed_once: bool,
     console_replay_count: usize,
+    blank_link_probe_result: Option<Value>,
 }
 
 pub struct FakeCdp {
@@ -251,6 +252,7 @@ impl FakeCdp {
             console_discarded: false,
             console_replayed_once: false,
             console_replay_count: options.console_replay_count,
+            blank_link_probe_result: None,
         }));
 
         let (m, cmds, c, d, p, ev_tx) = (methods.clone(), commands.clone(), connections.clone(), drop_all.clone(), page.clone(), event_tx.clone());
@@ -305,6 +307,9 @@ impl FakeCdp {
     }
     pub fn set_dialog_open(&self, open: bool) {
         self.page.lock().unwrap().dialog_open = open;
+    }
+    pub fn set_blank_link_probe_result(&self, result: Option<Value>) {
+        self.page.lock().unwrap().blank_link_probe_result = result;
     }
 }
 
@@ -403,6 +408,7 @@ fn fake_cdp_replies(
         }
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
         "Page.getFrameTree" => vec![ok(json!({ "frameTree": { "frame": { "id": "F1" } } }))],
+        "Page.createIsolatedWorld" => vec![ok(json!({ "executionContextId": 77 }))],
         "Page.getNavigationHistory" => {
             let st = page.lock().unwrap();
             let entries: Vec<Value> = st.history.iter().map(|(id, url)| json!({ "id": id, "url": url })).collect();
@@ -618,6 +624,10 @@ fn fake_cdp_replies(
                 return vec![ok(json!({ "result": { "type": "number", "value": 1 } }))];
             }
             let st = page.lock().unwrap();
+            if cmd.pointer("/params/contextId").and_then(Value::as_i64) == Some(77) {
+                let value = st.blank_link_probe_result.clone().unwrap_or_else(|| json!({ "intercept": false }));
+                return vec![ok(json!({ "result": { "type": "object", "value": value } }))];
+            }
             let cur_url = st.targets.iter().find(|(t, _, _)| t == sid_to_tid(sid)).map_or("https://fake.test/", |(_, _, u)| u.as_str());
             let value = if expr == "document.readyState" { json!(if st.loaded { "complete" } else { "loading" }) }
                 else if expr.contains("window.location.href") { json!({ "url": cur_url, "title": st.title }) }

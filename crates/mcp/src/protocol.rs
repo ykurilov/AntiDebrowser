@@ -473,7 +473,13 @@ impl McpServer {
                 if opened.started_at.is_some() {
                     self.revoked_owned_started_at.remove(&opened.profile_id);
                 }
-                Ok(tool_json_result(&strip_cdp_transport_fields(json!(opened))))
+                let mut out = json!(opened);
+                if opened.already_open {
+                    if let Some(open_tabs) = self.fetch_open_tabs_best_effort(&opened.profile_id).await {
+                        out["open_tabs"] = json!(open_tabs);
+                    }
+                }
+                Ok(tool_json_result(&strip_cdp_transport_fields(out)))
             }
             "antidebrowser_browser_select" => {
                 let target = profile_target(&args, None);
@@ -496,7 +502,11 @@ impl McpServer {
                 if status.started_at.is_some() {
                     self.revoked_owned_started_at.remove(&status.profile_id);
                 }
-                Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "selected_profile_id": status.profile_id, "status": status }))))
+                let mut out = json!({ "selected_profile_id": status.profile_id, "status": status });
+                if let Some(open_tabs) = self.fetch_open_tabs_best_effort(&status.profile_id).await {
+                    out["open_tabs"] = json!(open_tabs);
+                }
+                Ok(tool_json_result(&strip_cdp_transport_fields(out)))
             }
             "antidebrowser_browser_status" => {
                 let default_id = self.bridge.health().await.ok().and_then(|h| h.default_agent_profile_id);
@@ -1108,6 +1118,83 @@ impl McpServer {
         }
     }
 
+    async fn fetch_open_tabs_best_effort(&mut self, profile_id: &str) -> Option<Vec<Value>> {
+        let format_tabs = |tabs: Vec<crate::cdp_session::TabInfo>| -> Vec<Value> {
+            tabs.into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.target_id,
+                        "title": t.title,
+                        "url": t.url,
+                        "active": t.active,
+                        "owned": t.owned,
+                    })
+                })
+                .collect()
+        };
+
+        if let Some(session) = self.sessions.get_mut(profile_id) {
+            return tokio::time::timeout(Duration::from_secs(2), session.list_tabs())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(format_tabs);
+        }
+
+        let meta = self.profile_meta.get(profile_id)?.clone();
+        if meta.ws_url.trim().is_empty() && meta.debug_port.is_none() {
+            return None;
+        }
+        let mut session = tokio::time::timeout(
+            Duration::from_secs(2),
+            CdpBrowserSession::connect(&meta.ws_url, meta.debug_port),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        let isolate_user_tabs = meta.keep_open || !self.owned_profiles.contains_key(profile_id);
+        session.set_pacing_config(self.pacing_config.clone());
+        session.set_session_pacing_override(self.session_pacing_override);
+        session.set_session_domain_overrides(self.session_domain_overrides.clone());
+        session.set_last_action_at(self.profile_last_action_at.get(profile_id).copied());
+        session.set_blocked_data_dir(self.bridge.data_dir().to_path_buf());
+        session.set_isolate_user_tabs(isolate_user_tabs);
+
+        if let Some(saved) = self.saved_tab_states.get(profile_id).cloned() {
+            session.set_owned_tab_ids_raw(saved.owned_tab_ids.clone());
+            session.set_active_target_id_raw(saved.active_target_id.clone());
+            let tabs = match tokio::time::timeout(Duration::from_secs(2), session.list_tabs()).await {
+                Ok(Ok(tabs)) => tabs,
+                _ => {
+                    session.disconnect().await;
+                    return None;
+                }
+            };
+            let prev_active_still_exists = saved
+                .active_target_id
+                .as_deref()
+                .is_none_or(|tid| tabs.iter().any(|t| t.target_id == tid));
+            if prev_active_still_exists {
+                self.saved_tab_states.remove(profile_id);
+                self.sessions.insert(profile_id.to_owned(), session);
+            } else {
+                session.disconnect().await;
+            }
+            return Some(format_tabs(tabs));
+        }
+
+        let tabs = match tokio::time::timeout(Duration::from_secs(2), session.list_tabs()).await {
+            Ok(Ok(tabs)) => tabs,
+            _ => {
+                session.disconnect().await;
+                return None;
+            }
+        };
+        self.sessions.insert(profile_id.to_owned(), session);
+        Some(format_tabs(tabs))
+    }
+
     async fn active_cdp_session(&mut self) -> Result<&mut CdpBrowserSession, String> {
         let pid = self.selected_profile_id.clone().ok_or_else(|| {
             "no browser profile selected; call antidebrowser_browser_open or antidebrowser_browser_select first".to_owned()
@@ -1662,9 +1749,9 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def("antidebrowser_set_pacing", "Set human-like action pacing ('fast', 'normal', or 'careful'); effective_mode is floored by configured default_mode and stricter domain rules.",
             &[("mode", enum_prop(&["fast", "normal", "careful"], "Desired pacing mode.")), ("domain", str_prop("Optional domain scope (for persist=true or session-only domain override; defaults to active tab host when persist=true).")),
               ("persist", bool_prop("Persist domain rule in settings (cannot weaken stricter rule; default false)."))], &["mode"]),
-        tool_def("browser_tabs", "List, open (strictly background, owned), select (MCP-internal only), or close tabs in the active profile.",
+        tool_def("browser_tabs", "List, select (MCP-internal only), open (strictly background, owned), or close tabs in the active profile. To work with a page the user already has open, inspect open_tabs (from browser_open/browser_select) or call action='list', then pick it via action='select' instead of opening a duplicate tab.",
             &[("action", enum_prop(&["list", "new", "select", "close"], "")), ("url", str_prop("Initial URL for action='new'.")),
-              ("new_window", bool_prop("For action='new', open a separate background window behind the user's active window (default false). Use when a site requires a visible tab (document.visibilityState === 'visible'), e.g. VK/YouTube video uploads, without raw CDP.")),
+              ("new_window", bool_prop("For action='new', open a separate background window behind the user's active window (default false). Use ONLY as a rare fallback when a regular background tab is actually blocked by a document.visibilityState === 'hidden' check (do not use upfront for ordinary sites).")),
               ("index", int_prop(Some(0), None, "0-based tab index for select/close.")), ("tab_id", str_prop("CDP targetId for select/close.")), ("target_id", str_prop("Alias for tab_id."))], &["action"]),
         tool_def("browser_navigate", "Navigate the active tab (or create an isolated background tab) to a URL without stealing OS focus.", &[("url", str_prop("Destination URL.")), tab()], &["url"]),
         tool_def("browser_navigate_back", "Navigate back one entry in the active tab's history.", &[tab()], &[]),
@@ -3825,5 +3912,78 @@ mod tests {
         assert_eq!(tabs["tabs"][0]["target_id"], "T1");
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn browser_open_already_open_and_select_return_open_tabs_and_tolerate_cdp_errors() {
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        cdp.set_target_url("T1", "https://user-page.example/dashboard");
+        cdp.add_target("T2", "Docs", "https://docs.example/guide");
+        let ws = cdp.ws_url.clone();
+        let port = url::Url::parse(&ws).unwrap().port().unwrap();
+        let ws_open = ws.clone();
+        let ws_status = ws.clone();
+        let fake = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, json!({
+                "profile_id": P1, "name": "Keep", "debug_port": port, "ws_url": ws_open,
+                "already_open": true, "owned_by_connection": false, "keep_open": true,
+                "headless": false, "started_at": 42
+            })),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, json!({
+                "profile_id": P1, "name": "Keep", "state": "running",
+                "debug_port": port, "ws_url": ws_status, "keep_open": true,
+                "pid": 1234, "headless": false, "started_at": 42
+            })),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+
+        let mut srv = server_for(&fake);
+        let opened = result_json(&call_tool(&mut srv, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        assert!(opened.get("ws_url").is_none() && opened.get("debug_port").is_none());
+        let open_tabs = opened["open_tabs"].as_array().expect("already_open browser_open must include open_tabs");
+        assert_eq!(open_tabs.len(), 2);
+        assert_eq!(open_tabs[0]["id"], "T1");
+        assert_eq!(open_tabs[0]["url"], "https://user-page.example/dashboard");
+        assert_eq!(open_tabs[0]["active"], false);
+        assert_eq!(open_tabs[0]["owned"], false);
+        assert_eq!(open_tabs[1]["id"], "T2");
+        assert_eq!(open_tabs[1]["title"], "Docs");
+
+        let selected = result_json(&call_tool(&mut srv, "antidebrowser_browser_select", json!({ "profile_id": P1 })).await);
+        assert!(selected.get("ws_url").is_none() && selected.get("debug_port").is_none());
+        assert!(selected["status"].get("ws_url").is_none() && selected["status"].get("debug_port").is_none());
+        let sel_tabs = selected["open_tabs"].as_array().expect("browser_select must include open_tabs");
+        assert_eq!(sel_tabs.len(), 2);
+        assert_eq!(sel_tabs[0]["id"], "T1");
+        assert_eq!(sel_tabs[1]["id"], "T2");
+        srv.shutdown().await;
+
+        // When CDP endpoint is unreachable, open(already_open=true) and select still succeed without failing.
+        let fake_dead = FakeLocalApi::start(move |route, _| match route {
+            "POST /v1/profiles/p1/open" => FakeReply::Json(200, open_response(P1, "ws://127.0.0.1:1/dead", false, true, 42)),
+            "GET /v1/profiles/p1/status" => FakeReply::Json(200, status_response_with_started_at(P1, Some("ws://127.0.0.1:1/dead"), Some(42))),
+            _ => FakeReply::Json(404, json!({ "error": route, "code": "not_found" })),
+        }).await;
+        let mut srv_dead = server_for(&fake_dead);
+        let opened_dead = result_json(&call_tool(&mut srv_dead, "antidebrowser_browser_open", json!({ "profile_id": P1 })).await);
+        assert_eq!(opened_dead["profile_id"], P1);
+        let selected_dead = result_json(&call_tool(&mut srv_dead, "antidebrowser_browser_select", json!({ "profile_id": P1 })).await);
+        assert_eq!(selected_dead["selected_profile_id"], P1);
+        srv_dead.shutdown().await;
+    }
+
+    #[test]
+    fn browser_tabs_schema_guides_select_first_and_new_window_as_rare_fallback() {
+        let defs = tool_definitions();
+        let tabs_def = defs.iter().find(|d| d["name"] == "browser_tabs").expect("browser_tabs tool");
+        let desc = tabs_def["description"].as_str().unwrap();
+        assert!(desc.contains("open_tabs"), "browser_tabs description must mention open_tabs: {desc}");
+        assert!(desc.contains("list"), "browser_tabs description must mention action='list': {desc}");
+        assert!(desc.contains("select"), "browser_tabs description must mention action='select': {desc}");
+
+        let new_window_desc = tabs_def["inputSchema"]["properties"]["new_window"]["description"].as_str().unwrap();
+        assert!(new_window_desc.contains("default false"), "new_window must state default false: {new_window_desc}");
+        assert!(new_window_desc.to_lowercase().contains("fallback"), "new_window must state rare fallback: {new_window_desc}");
+        assert!(new_window_desc.contains("hidden"), "new_window must mention visibilityState === 'hidden': {new_window_desc}");
     }
 }
