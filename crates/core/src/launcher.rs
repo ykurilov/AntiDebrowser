@@ -339,6 +339,9 @@ pub fn build_chromium_command_spec(
     if headless && !runtime.capabilities.supports_native_fingerprint_flags {
         args.push("--disable-blink-features=AutomationControlled".into());
     }
+    #[cfg(target_os = "macos")]
+    args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage,MacAppCodeSignClone".into());
+    #[cfg(not(target_os = "macos"))]
     args.push("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage".into());
     if should_use_mock_keychain_with(
         cfg!(test),
@@ -3205,7 +3208,14 @@ mod tests {
         assert!(spec.env_set.iter().any(|(k, v)| k == "GOOGLE_API_KEY" && v == "no"));
         assert!(spec.env_set.iter().any(|(k, v)| k == "TZ" && v == &profile.fingerprint.timezone));
         assert!(spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_ID".into()) && spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_SECRET".into()));
-        assert_eq!(spec.args.iter().filter(|a| a.starts_with("--disable-features=")).collect::<Vec<_>>(), vec!["--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage"]);
+        let expected_disable_features = if cfg!(target_os = "macos") {
+            "--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage,MacAppCodeSignClone"
+        } else {
+            "--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,EncryptSessionStorage"
+        };
+        let disable_features_args: Vec<&String> = spec.args.iter().filter(|a| a.starts_with("--disable-features=")).collect();
+        assert_eq!(disable_features_args, vec![expected_disable_features]);
+        assert_eq!(disable_features_args[0].contains("MacAppCodeSignClone"), cfg!(target_os = "macos"));
         if cfg!(target_os = "macos") { assert!(spec.args.contains(&"--use-mock-keychain".into())); }
         assert!(!should_use_mock_keychain_with(false, None), "--use-mock-keychain must be disabled in production without explicit opt-in");
         assert_eq!(should_use_mock_keychain_with(false, Some("1")), cfg!(target_os = "macos"));
