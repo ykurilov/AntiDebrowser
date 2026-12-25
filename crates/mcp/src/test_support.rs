@@ -623,7 +623,7 @@ fn fake_cdp_replies(
                 let val = if options.radio_fill_returns_unchecked {
                     json!({ "ok": false, "checked": false, "value": "0", "error": "radio input is not checked" })
                 } else if options.text_fill_mismatch {
-                    json!({ "ok": false, "expected": "12,5", "actual": "", "error": "field value mismatch: expected \"12,5\", got \"\"" })
+                    json!({ "ok": false, "mismatch": true, "expected_len": 4, "actual_len": 0, "error": "field value mismatch (expected_len=4, actual_len=0)" })
                 } else {
                     json!({ "ok": true, "checked": true, "value": "ok" })
                 };
@@ -653,9 +653,9 @@ fn fake_cdp_replies(
                     json!({ "url": cur_url, "title": st.title, "refsCount": 1, "snapshot": format!("Page: {}\nURL: {}\n---\n- button \"OK\" [ref=e1]", st.title, cur_url) })
                 }
                 else if expr.contains("window.location.href") { json!({ "url": cur_url, "title": st.title }) }
-                else if expr.contains("getBoundingClientRect") { json!({ "found": true, "visible": true, "left": 60.0, "top": 80.0, "width": 80.0, "height": 40.0, "x": 100.0, "y": 100.0, "tag": "button" }) }
-                else if expr.contains("findOpt") { json!({ "found": true, "isSelect": true, "matchedValues": ["A"], "matchedLabels": ["A"] }) }
+                else if expr.contains("isSelect: true") { json!({ "found": true, "isSelect": true, "matchedValues": ["A"], "matchedLabels": ["A"] }) }
                 else if expr.contains("mode: 'into_view'") { json!({ "found": true, "mode": "window", "scroll_x": 0, "scroll_y": 600 }) }
+                else if expr.contains("const rect = getViewportRect(el)") { json!({ "found": true, "visible": true, "left": 60.0, "top": 80.0, "width": 80.0, "height": 40.0, "x": 100.0, "y": 100.0, "tag": "button" }) }
                 else { json!(true) };
             vec![ok(json!({ "result": { "type": "object", "value": value } }))]
         }
