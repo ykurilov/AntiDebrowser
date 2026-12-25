@@ -1562,7 +1562,10 @@ mod tests {
         .await
         .unwrap_err()
         .into_string();
-        assert!(keep_err.contains("cannot keep unreadable proxy password"), "unexpected err: {keep_err}");
+        assert!(
+            keep_err.contains("Не удалось расшифровать прежний пароль прокси"),
+            "unexpected err: {keep_err}"
+        );
 
         commands::update_profile_impl(
             &state,
