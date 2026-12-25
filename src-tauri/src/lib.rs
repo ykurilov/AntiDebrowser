@@ -232,7 +232,7 @@ mod tests {
         AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialUpdateInput,
         DomainPacingRule, FingerprintVerdict, LaunchRecord, ObservedFingerprint, PacingConfig,
         PacingMode, PlatformOs, Profile, ProfileCreateInput, ProfileLifecycleState,
-        ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme,
+        ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
         ProxyStatus, RedactedString, ThemePreference, WebRtcPolicy,
     };
     use antidebrowser_core::store::ProfileListFilter;
@@ -1442,5 +1442,153 @@ mod tests {
         let del = delete_fut.await.unwrap();
         assert!(del.deleted);
         assert_eq!(del.affected_profiles, 2);
+    }
+
+    #[tokio::test]
+    async fn corrupted_vault_secrets_allow_reveal_backup_restore_update_and_purge() {
+        let tmp = TempDataDir::new("corrupt-vault-seams");
+        let state = tmp.open_state();
+
+        let bad_sp = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Bad Saved Proxy".into(),
+                proxy_input: Some("http://user:secret@198.51.100.77:8080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+
+        let p_backup = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Corrupt Backup Profile".into(),
+                proxy: Some(ProxySpec {
+                    scheme: ProxyScheme::Http,
+                    host: "198.51.100.78".into(),
+                    port: 8080,
+                    username: "u".into(),
+                    password: "secret".into(),
+                    has_password: true,
+                }),
+                ..Default::default()
+            },
+        );
+        let p_purge = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Corrupt Purge Profile".into(),
+                proxy: Some(ProxySpec {
+                    scheme: ProxyScheme::Http,
+                    host: "198.51.100.79".into(),
+                    port: 8080,
+                    username: "u".into(),
+                    password: "secret".into(),
+                    has_password: true,
+                }),
+                ..Default::default()
+            },
+        );
+
+        let def_dir = state.profiles_root().join(&p_backup.id).join("Default");
+        std::fs::create_dir_all(def_dir.join("Sessions")).unwrap();
+        std::fs::write(def_dir.join("Preferences"), br#"{"stage":1}"#).unwrap();
+        std::fs::write(def_dir.join("Sessions/Session_1"), b"tab-data").unwrap();
+
+        let db_path = state.data_dir.join("antidebrowser.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE saved_proxies SET password = 'enc:v1:corrupted-ciphertext' WHERE id = ?1",
+                rusqlite::params![&bad_sp.id],
+            )
+            .unwrap();
+            let bad_proxy_json = serde_json::json!({
+                "scheme": "http",
+                "host": "198.51.100.78",
+                "port": 8080,
+                "username": "u",
+                "password": "enc:v1:corrupted-ciphertext",
+                "has_password": true
+            })
+            .to_string();
+            conn.execute(
+                "UPDATE profiles SET proxy_json = ?1 WHERE id IN (?2, ?3)",
+                rusqlite::params![&bad_proxy_json, &p_backup.id, &p_purge.id],
+            )
+            .unwrap();
+        }
+
+        // 1. reveal_saved_proxy_impl opens corrupted saved proxy for password replacement.
+        let revealed = commands::reveal_saved_proxy_impl(&state, &bad_sp.id).unwrap();
+        assert_eq!(revealed.host, "198.51.100.77");
+        assert_eq!(revealed.username, "user");
+        assert!(revealed.has_password);
+
+        // 2. create_profile_backup_impl and restore_profile_backup_impl work on corrupted profile.
+        let backup = commands::create_profile_backup_impl(&state, &p_backup.id, Some("before fix".into()))
+            .await
+            .unwrap();
+        std::fs::write(def_dir.join("Preferences"), br#"{"stage":2}"#).unwrap();
+        commands::restore_profile_backup_impl(&state, &p_backup.id, &backup.id)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(def_dir.join("Preferences")).unwrap(), r#"{"stage":1}"#);
+
+        // 3. update_profile_impl rejects keeping unreadable password with descriptive error,
+        //    and succeeds when replacing with a new password.
+        let keep_err = commands::update_profile_impl(
+            &state,
+            &p_backup.id,
+            ProfileUpdateInput {
+                proxy: Some(ProxySpec {
+                    scheme: ProxyScheme::Http,
+                    host: "198.51.100.78".into(),
+                    port: 8080,
+                    username: "u".into(),
+                    password: "".into(),
+                    has_password: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .into_string();
+        assert!(keep_err.contains("cannot keep unreadable proxy password"), "unexpected err: {keep_err}");
+
+        commands::update_profile_impl(
+            &state,
+            &p_backup.id,
+            ProfileUpdateInput {
+                proxy: Some(ProxySpec {
+                    scheme: ProxyScheme::Http,
+                    host: "198.51.100.78".into(),
+                    port: 8080,
+                    username: "u".into(),
+                    password: "new-secret".into(),
+                    has_password: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.store.get_profile(&p_backup.id).unwrap().unwrap().proxy.unwrap().password.expose(),
+            "new-secret"
+        );
+
+        // 4. Trashed profile with corrupted password can be permanently purged.
+        commands::trash_profile_impl(&state, &p_purge.id).await.unwrap();
+        commands::purge_profile_impl(&state, &p_purge.id).await.unwrap();
+        assert!(state.store.get_profile_lenient(&p_purge.id).unwrap().is_none());
     }
 }

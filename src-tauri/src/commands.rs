@@ -339,15 +339,21 @@ pub(crate) async fn update_profile_impl(
     };
     if let Some(ref mut incoming) = patch.proxy {
         if incoming.password.is_empty() && incoming.has_password {
-            if let Some(existing) = state.store.get_profile(profile_id)?.and_then(|p| p.proxy) {
-                if existing.host == incoming.host
-                    && existing.port == incoming.port
-                    && existing.username == incoming.username
-                    && !existing.password.is_empty()
-                {
-                    incoming.password = existing.password;
-                    incoming.has_password = true;
+            match state.store.get_profile(profile_id) {
+                Ok(Some(existing_prof)) => {
+                    if let Some(existing) = existing_prof.proxy {
+                        if existing.host == incoming.host
+                            && existing.port == incoming.port
+                            && existing.username == incoming.username
+                            && !existing.password.is_empty()
+                        {
+                            incoming.password = existing.password;
+                            incoming.has_password = true;
+                        }
+                    }
                 }
+                Ok(None) | Err(StoreError::Vault(_)) => {}
+                Err(err) => return Err(CommandError::from(err)),
             }
         }
     }
@@ -377,7 +383,7 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     if busy {
         return Err(CommandError::from(StoreError::ProfileBusy(profile_id.to_owned())));
     }
-    let Some(profile) = state.store.get_profile(profile_id)? else {
+    let Some(profile) = state.store.get_profile_lenient(profile_id)? else {
         return Err(CommandError::from(StoreError::NotFound(profile_id.to_owned())));
     };
     if profile.trashed_at <= 0 {
@@ -446,7 +452,7 @@ pub(crate) async fn create_profile_backup_impl(
     let lock = state.launcher.get_profile_lock(profile_id);
     let _guard = lock.lock().await;
     state.launcher.wait_for_cache_clear(profile_id).await;
-    if state.store.get_profile(profile_id)?.is_none() {
+    if state.store.get_profile_lenient(profile_id)?.is_none() {
         return Err(CommandError::msg(format!("Профиль '{profile_id}' не найден")));
     }
     if state.launcher.is_profile_busy(profile_id).await {
@@ -469,7 +475,7 @@ pub(crate) async fn restore_profile_backup_impl(
     profile_id: &str,
     backup_id: &str,
 ) -> Result<RestoreBackupResult, CommandError> {
-    if state.store.get_profile(profile_id)?.is_none() {
+    if state.store.get_profile_lenient(profile_id)?.is_none() {
         return Err(CommandError::msg(format!("Профиль '{profile_id}' не найден")));
     }
     backup::validate_backup_id(backup_id)?;
@@ -895,11 +901,10 @@ pub(crate) fn list_saved_proxies_impl(state: &AppState) -> Result<Vec<SavedProxy
 }
 
 pub(crate) fn reveal_saved_proxy_impl(state: &AppState, id: &str) -> Result<SavedProxyReveal, CommandError> {
-    let saved = state
+    state
         .store
-        .get_saved_proxy(id)?
-        .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))?;
-    Ok(saved.to_reveal())
+        .get_saved_proxy_reveal(id)?
+        .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))
 }
 
 pub(crate) fn create_saved_proxy_impl(
@@ -1279,7 +1284,7 @@ pub async fn capture_profile_fingerprint(state: State<'_, AppState>, profile_id:
     let (observed, verdict) = state.launcher.capture_and_attest_fingerprint(&profile_id).await?;
     let profile = state
         .store
-        .get_profile(&profile_id)?
+        .get_profile_lenient(&profile_id)?
         .ok_or_else(|| CommandError::msg(format!("Профиль '{profile_id}' не найден")))?
         .redacted_for_ui();
     Ok(FingerprintAttestationPayload { observed, verdict, profile })

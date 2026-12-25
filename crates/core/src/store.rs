@@ -320,6 +320,13 @@ impl Store {
         fetch_profile_by_id(&conn, &self.vault, id)
     }
 
+    /// Loads a profile without failing on an unreadable encrypted proxy password.
+    /// When decryption fails, returns the degraded profile (cleared password, `proxy_error` set).
+    pub fn get_profile_lenient(&self, id: &str) -> Result<Option<Profile>, StoreError> {
+        let conn = self.lock()?;
+        Ok(fetch_profile_by_id_lenient(&conn, &self.vault, id)?.map(|(p, _, _)| p))
+    }
+
     pub fn list_profiles(&self, filter: &ProfileListFilter) -> Result<Vec<Profile>, StoreError> {
         let conn = self.lock()?;
         let mut sql = format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE 1=1");
