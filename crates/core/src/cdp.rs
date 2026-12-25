@@ -3,7 +3,7 @@
 //! over the browser-level WebSocket, and captures fingerprints in an isolated background tab
 //! fulfilled locally via `Fetch.fulfillRequest` (0 bytes of external traffic).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -184,6 +184,241 @@ pub(crate) fn redact_url_for_log(raw: &str) -> String {
 enum RestoreMode {
     BackgroundWindow,
     ManualExistingWindow { stabilize_max: Duration },
+}
+
+/// Spawns a long-lived background watcher that connects to the browser-level CDP WebSocket,
+/// enables `Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true })`
+/// (without `Runtime.enable`), applies `Emulation.setGeolocationOverride` to all current and newly
+/// created non-DevTools page targets, and keeps the flattened sessions alive so Chromium does not
+/// reset the override on detach. Stops cleanly when `cancel_token` is cancelled.
+pub fn spawn_geolocation_watcher(
+    debug_port: u16,
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    cancel_token: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let safe_accuracy = if accuracy.is_finite() && accuracy > 0.0 {
+        accuracy
+    } else {
+        35.0
+    };
+    tokio::spawn(async move {
+        let mut consecutive_connect_failures = 0u32;
+        while !cancel_token.is_cancelled() {
+            let connect_deadline = Instant::now() + Duration::from_secs(5);
+            let conn_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = CdpConnection::connect_port(debug_port, Duration::from_secs(2), connect_deadline) => res,
+            };
+            let mut conn = match conn_res {
+                Ok(c) => {
+                    consecutive_connect_failures = 0;
+                    c
+                }
+                Err(err) => {
+                    consecutive_connect_failures += 1;
+                    tracing::debug!(
+                        debug_port,
+                        attempt = consecutive_connect_failures,
+                        error = %err,
+                        "geolocation watcher failed to connect to CDP"
+                    );
+                    if consecutive_connect_failures >= 5 {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
+            };
+
+            let init_deadline = Instant::now() + Duration::from_secs(5);
+            let auto_attach_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = conn.call(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true,
+                    }),
+                    None,
+                    init_deadline,
+                ) => res,
+            };
+            if let Err(err) = auto_attach_res {
+                tracing::debug!(
+                    debug_port,
+                    error = %err,
+                    "geolocation watcher Target.setAutoAttach failed"
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                }
+            }
+
+            let mut applied_sessions: HashSet<String> = HashSet::new();
+            let mut attached_targets: HashSet<String> = HashSet::new();
+
+            // Drain any Target.attachedToTarget events buffered during Target.setAutoAttach.
+            let mut buffered = std::mem::take(&mut conn.buffered_events);
+            while let Some(ev) = buffered.pop_front() {
+                if handle_geo_watcher_event(
+                    &mut conn,
+                    &ev,
+                    latitude,
+                    longitude,
+                    safe_accuracy,
+                    &mut applied_sessions,
+                    &mut attached_targets,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+
+            // Also attach any already-open non-DevTools page targets not yet reported by setAutoAttach.
+            let targets_deadline = Instant::now() + Duration::from_secs(5);
+            let targets_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = conn.call("Target.getTargets", json!({}), None, targets_deadline) => res,
+            };
+            if let Ok(targets) = targets_res {
+                for (target_id, _) in list_non_devtools_pages(&targets) {
+                    if attached_targets.contains(&target_id) {
+                        continue;
+                    }
+                    let attach_deadline = Instant::now() + Duration::from_secs(5);
+                    let attached = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        res = conn.call(
+                            "Target.attachToTarget",
+                            json!({ "targetId": target_id, "flatten": true }),
+                            None,
+                            attach_deadline,
+                        ) => res,
+                    };
+                    if let Ok(val) = attached {
+                        if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
+                            attached_targets.insert(target_id);
+                            if applied_sessions.insert(sid.to_owned()) {
+                                let _ = conn
+                                    .send_raw_command(
+                                        "Emulation.setGeolocationOverride",
+                                        json!({
+                                            "latitude": latitude,
+                                            "longitude": longitude,
+                                            "accuracy": safe_accuracy,
+                                        }),
+                                        Some(sid),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stay attached and listen for newly created page targets until cancelled or socket closes.
+            while !cancel_token.is_cancelled() {
+                let msg = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    res = conn.next_message(Duration::from_secs(60)) => res,
+                };
+                match msg {
+                    Ok(ev) => {
+                        if handle_geo_watcher_event(
+                            &mut conn,
+                            &ev,
+                            latitude,
+                            longitude,
+                            safe_accuracy,
+                            &mut applied_sessions,
+                            &mut attached_targets,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(CdpError::Timeout(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+
+            if !cancel_token.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+        }
+    })
+}
+
+async fn handle_geo_watcher_event(
+    conn: &mut CdpConnection,
+    ev: &Value,
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    applied_sessions: &mut HashSet<String>,
+    attached_targets: &mut HashSet<String>,
+) -> Result<(), CdpError> {
+    let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "Target.attachedToTarget" => {
+            let params = ev.get("params");
+            let session_id = params.and_then(|p| p.get("sessionId")).and_then(Value::as_str);
+            let target_info = params.and_then(|p| p.get("targetInfo"));
+            let target_type = target_info.and_then(|t| t.get("type")).and_then(Value::as_str);
+            let target_url = target_info.and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("");
+            let target_id = target_info.and_then(|t| t.get("targetId")).and_then(Value::as_str);
+            if target_type == Some("page") && !target_url.starts_with("devtools://") {
+                if let Some(tid) = target_id {
+                    attached_targets.insert(tid.to_owned());
+                }
+                if let Some(sid) = session_id {
+                    if applied_sessions.insert(sid.to_owned()) {
+                        conn.send_raw_command(
+                            "Emulation.setGeolocationOverride",
+                            json!({
+                                "latitude": latitude,
+                                "longitude": longitude,
+                                "accuracy": accuracy,
+                            }),
+                            Some(sid),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(sid) = ev.pointer("/params/sessionId").and_then(Value::as_str) {
+                applied_sessions.remove(sid);
+            }
+            if let Some(tid) = ev.pointer("/params/targetId").and_then(Value::as_str) {
+                attached_targets.remove(tid);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Applies `Emulation.setGeolocationOverride` across all open non-DevTools page targets
@@ -1130,16 +1365,45 @@ async fn fill_credential_in_session(
         .unwrap_or(origin);
 
     let flag = |k: &str| val.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let (username_filled, password_filled, mut submitted) = (flag("usernameFilled"), flag("passwordFilled"), flag("submitted"));
+    let coords = |k: &str| -> Option<(f64, f64)> {
+        let o = val.get(k)?.as_object()?;
+        let x = o.get("x")?.as_f64()?;
+        let y = o.get("y")?.as_f64()?;
+        if x.is_finite() && y.is_finite() { Some((x, y)) } else { None }
+    };
+
+    let mut username_filled = flag("usernameFilled");
+    let mut password_filled = flag("passwordFilled");
+    let mut submitted = flag("submitted");
+
+    // Native CDP input (isTrusted === true) when isolated-world probing returned viewport coordinates.
+    if !username_filled && effective_mode != CredentialFillMode::PasswordOnly && !credential.username.is_empty() {
+        if let Some((x, y)) = coords("userTarget") {
+            cdp_native_focus_clear_and_insert(conn, sid, x, y, &credential.username, deadline).await?;
+            username_filled = true;
+        }
+    }
+    if !password_filled && effective_mode != CredentialFillMode::UsernameOnly {
+        if let Some((x, y)) = coords("pwTarget") {
+            cdp_native_focus_clear_and_insert(conn, sid, x, y, credential.password.expose(), deadline).await?;
+            password_filled = true;
+        }
+    }
+
     let filled = username_filled || password_filled;
 
-    if submit && filled && !submitted && flag("needsEnterKey") {
-        for (kind, text) in [("keyDown", Some("\r")), ("keyUp", None)] {
-            let mut p = json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13 });
-            if let Some(t) = text { p["text"] = Value::String(t.into()); }
-            conn.call("Input.dispatchKeyEvent", p, Some(sid), deadline).await?;
+    if submit && filled && !submitted {
+        if let Some((x, y)) = coords("submitTarget") {
+            cdp_native_click(conn, sid, x, y, deadline).await?;
+            submitted = true;
+        } else if flag("needsEnterKey") {
+            for (kind, text) in [("keyDown", Some("\r")), ("keyUp", None)] {
+                let mut p = json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13 });
+                if let Some(t) = text { p["text"] = Value::String(t.into()); }
+                conn.call("Input.dispatchKeyEvent", p, Some(sid), deadline).await?;
+            }
+            submitted = true;
         }
-        submitted = true;
     }
 
     let step = val
@@ -1177,6 +1441,112 @@ async fn fill_credential_in_session(
         step,
         next_step,
     })
+}
+
+async fn cdp_native_click(
+    conn: &mut CdpConnection,
+    sid: &str,
+    x: f64,
+    y: f64,
+    deadline: Instant,
+) -> Result<(), CdpError> {
+    conn.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    conn.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    conn.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cdp_native_focus_clear_and_insert(
+    conn: &mut CdpConnection,
+    sid: &str,
+    x: f64,
+    y: f64,
+    text: &str,
+    deadline: Instant,
+) -> Result<(), CdpError> {
+    cdp_native_click(conn, sid, x, y, deadline).await?;
+    // Select all existing text in the focused input using Chromium's cross-platform editing command, then Backspace.
+    conn.call(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyDown",
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+            "commands": ["selectAll"],
+        }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    conn.call(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyUp",
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+        }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    conn.call(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyDown",
+            "key": "Backspace",
+            "code": "Backspace",
+            "windowsVirtualKeyCode": 8,
+            "nativeVirtualKeyCode": 8,
+        }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    conn.call(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyUp",
+            "key": "Backspace",
+            "code": "Backspace",
+            "windowsVirtualKeyCode": 8,
+            "nativeVirtualKeyCode": 8,
+        }),
+        Some(sid),
+        deadline,
+    )
+    .await?;
+    if !text.is_empty() {
+        conn.call(
+            "Input.insertText",
+            json!({ "text": text }),
+            Some(sid),
+            deadline,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn fetch_main_frame_id_with_retry(
@@ -1408,6 +1778,16 @@ fn build_credential_fill_js(
       return {{ status: 'password_not_found', error: 'password_not_found: no visible <input type="password"> or login/email field found on page' }};
     }}
 
+    const rectOf = (el) => {{
+      if (!el) return null;
+      try {{ if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (_) {{}}
+      const r = el.getBoundingClientRect();
+      if (!r || !(r.width > 0 && r.height > 0)) return null;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0) return null;
+      return {{ x: Math.round(cx * 100) / 100, y: Math.round(cy * 100) / 100 }};
+    }};
     const setVal = (el, val) => {{
       try {{ el.focus(); }} catch (_) {{}}
       const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -1417,25 +1797,40 @@ fn build_credential_fill_js(
       el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
     }};
     let usernameFilled = false, passwordFilled = false, submitted = false, needsEnterKey = false;
-    if (userEl && mode !== 'password_only' && u) {{ setVal(userEl, u); usernameFilled = true; }}
+    let userTarget = null, pwTarget = null, submitTarget = null;
+    if (userEl && mode !== 'password_only' && u) {{
+      const rc = rectOf(userEl);
+      if (rc) {{ userTarget = rc; }}
+      else {{ setVal(userEl, u); usernameFilled = true; }}
+    }}
     if (pwEl && mode !== 'username_only' && p !== null) {{
       if (!isPwInput(pwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
-      setVal(pwEl, p);
-      passwordFilled = true;
+      const rc = rectOf(pwEl);
+      if (rc) {{ pwTarget = rc; }}
+      else {{ setVal(pwEl, p); passwordFilled = true; }}
     }}
-    if (doSubmit && (usernameFilled || passwordFilled)) {{
+    const willFillUser = usernameFilled || Boolean(userTarget);
+    const willFillPw = passwordFilled || Boolean(pwTarget);
+    if (doSubmit && (willFillUser || willFillPw)) {{
       const anchor = pwEl || userEl;
       const form = formOf(pwEl) || formOf(userEl);
       const btn = (form && findFormSubmitBtn(form)) || findSpaSubmitBtn(anchor, !form) || null;
-      if (btn) {{ btn.click(); submitted = true; }}
+      if (btn) {{
+        const brc = rectOf(btn);
+        if (brc) {{ submitTarget = brc; }}
+        else {{ btn.click(); submitted = true; }}
+      }}
       else if (form && typeof form.requestSubmit === 'function') {{
-        try {{ form.requestSubmit(); submitted = true; }}
-        catch (_) {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
+        if (userTarget || pwTarget) {{ needsEnterKey = true; }}
+        else {{
+          try {{ form.requestSubmit(); submitted = true; }}
+          catch (_) {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
+        }}
       }}
       else {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
     }}
-    const step = (usernameFilled && passwordFilled) ? 'both' : (passwordFilled ? 'password_only' : (usernameFilled ? 'username_only' : null));
-    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, step, actualOrigin: parsedUrl.origin }};
+    const step = (willFillUser && willFillPw) ? 'both' : (willFillPw ? 'password_only' : (willFillUser ? 'username_only' : null));
+    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, userTarget, pwTarget, submitTarget, step, actualOrigin: parsedUrl.origin }};
   }} catch (e) {{ return {{ error: String(e && e.message ? e.message : e) }}; }}
 }})({spec_js}, {u}, {p}, {us}, {ps}, {submit}, {mode_js}, {auto_no_pw})"#
     ))
@@ -2905,5 +3300,156 @@ mod tests {
             vec!["https://only-pending.example/"],
             "must wait until about:blank placeholder resolves so r2 is not duplicated"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_geolocation_watcher_auto_attaches_and_keeps_sessions_open() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            let mut applied_tx = Some(applied_tx);
+            let mut geo_sessions = Vec::new();
+            if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    recorded.push(text.to_string());
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "Target.setAutoAttach" => {
+                            // Emit existing page target attached event + response
+                            let ev1 = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": "sess-existing",
+                                    "targetInfo": { "targetId": "page-1", "type": "page", "url": "https://example.com/" }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ev1.to_string().into())).await;
+                            let resp = json!({ "id": id, "result": {} });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        }
+                        "Target.getTargets" => {
+                            let resp = json!({
+                                "id": id,
+                                "result": { "targetInfos": [{ "targetId": "page-1", "type": "page", "url": "https://example.com/" }] }
+                            });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                            // Now simulate a newly opened tab
+                            let ev2 = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": "sess-new-tab",
+                                    "targetInfo": { "targetId": "page-2", "type": "page", "url": "https://maps.example/" }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ev2.to_string().into())).await;
+                        }
+                        "Emulation.setGeolocationOverride" => {
+                            if let Some(sid) = req.get("sessionId").and_then(Value::as_str) {
+                                geo_sessions.push(sid.to_owned());
+                            }
+                            let resp = json!({ "id": id, "result": {} });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                            if geo_sessions.len() >= 2 {
+                                if let Some(tx) = applied_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                        _ => {
+                            let resp = json!({ "id": id, "result": {} });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send(recorded);
+        });
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_geolocation_watcher(port, 52.52, 13.405, 35.0, cancel.clone());
+        tokio::time::timeout(Duration::from_secs(5), applied_rx)
+            .await
+            .expect("watcher should apply geolocation to both existing and newly opened tabs")
+            .unwrap();
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let sent = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(sent.iter().any(|m| m.contains("\"Target.setAutoAttach\"") && m.contains("\"flatten\":true")));
+        assert!(sent.iter().any(|m| m.contains("\"Emulation.setGeolocationOverride\"") && m.contains("\"sess-existing\"")));
+        assert!(sent.iter().any(|m| m.contains("\"Emulation.setGeolocationOverride\"") && m.contains("\"sess-new-tab\"")));
+        assert!(sent.iter().all(|m| !m.contains("\"Runtime.enable\"")), "watcher must never call Runtime.enable");
+        assert!(sent.iter().all(|m| !m.contains("\"Target.detachFromTarget\"")), "watcher must keep sessions open");
+    }
+
+    #[tokio::test]
+    async fn fill_credential_via_cdp_uses_native_trusted_input_when_coords_available() {
+        let cred = CredentialRecord {
+            id: "c_native000001".into(),
+            profile_id: "p_0123456789ab".into(),
+            label: "NativeLogin".into(),
+            origin_pattern: "app.example.com".into(),
+            username: "user@example.com".into(),
+            password: crate::models::RedactedString::new("NATIVE_TRUSTED_SECRET_42"),
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let (port, rx) = spawn_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            json!({
+                "usernameFilled": false,
+                "passwordFilled": false,
+                "submitted": false,
+                "needsEnterKey": false,
+                "userTarget": { "x": 120.5, "y": 210.0 },
+                "pwTarget": { "x": 120.5, "y": 260.0 },
+                "submitTarget": { "x": 150.0, "y": 320.0 },
+                "step": "both",
+                "actualOrigin": "https://app.example.com"
+            }),
+        )
+        .await;
+
+        let res = fill_credential_via_cdp(
+            port,
+            Some("page-1"),
+            &cred,
+            None,
+            None,
+            true,
+            CredentialFillMode::Auto,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(res.filled && res.username_filled && res.password_filled && res.submitted);
+        assert_eq!(res.step.as_deref(), Some("both"));
+        assert!(!serde_json::to_string(&res).unwrap().contains("NATIVE_TRUSTED_SECRET_42"));
+
+        let sent = rx.await.unwrap();
+        let methods: Vec<&str> = sent
+            .iter()
+            .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+            .filter_map(|v| v.get("method").and_then(Value::as_str).map(|s| Box::leak(s.to_owned().into_boxed_str()) as &str))
+            .collect();
+        assert!(methods.contains(&"Input.dispatchMouseEvent"));
+        assert!(methods.contains(&"Input.dispatchKeyEvent"));
+        assert!(methods.contains(&"Input.insertText"));
+        assert!(sent.iter().any(|m| m.contains("\"Input.insertText\"") && m.contains("user@example.com")));
+        assert!(sent.iter().any(|m| m.contains("\"Input.insertText\"") && m.contains("NATIVE_TRUSTED_SECRET_42")));
+        assert!(sent.iter().any(|m| m.contains("\"mousePressed\"") && m.contains("150.0") && m.contains("320.0")));
+        assert!(sent.iter().all(|m| !m.contains("\"Runtime.enable\"")));
     }
 }

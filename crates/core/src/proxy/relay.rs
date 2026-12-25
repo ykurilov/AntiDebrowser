@@ -58,6 +58,24 @@ impl ProxyRelayHandle {
     }
 
     pub async fn start_with_timeout(proxy: ProxySpec, bind_port: u16, upstream_timeout: Duration) -> Result<Self, RelayStartError> {
+        Self::start_inner(proxy, bind_port, upstream_timeout, false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_for_test_allowing_loopback(
+        proxy: ProxySpec,
+        bind_port: u16,
+        upstream_timeout: Duration,
+    ) -> Result<Self, RelayStartError> {
+        Self::start_inner(proxy, bind_port, upstream_timeout, true).await
+    }
+
+    async fn start_inner(
+        proxy: ProxySpec,
+        bind_port: u16,
+        upstream_timeout: Duration,
+        #[allow(unused_variables)] allow_loopback_targets_for_test: bool,
+    ) -> Result<Self, RelayStartError> {
         let scheme = proxy.scheme;
         let tls_connector = if scheme == ProxyScheme::Https {
             Some(Arc::new(build_default_tls_connector()?))
@@ -80,6 +98,8 @@ impl ProxyRelayHandle {
             tls_connector,
             cancel: cancel.clone(),
             last_failure: last_failure.clone(),
+            #[cfg(test)]
+            allow_loopback_targets_for_test,
         });
 
         let accept_cancel = cancel.clone();
@@ -135,6 +155,8 @@ struct RelayContext {
     tls_connector: Option<Arc<TlsConnector>>,
     cancel: CancellationToken,
     last_failure: Arc<Mutex<Option<RelayFailureSnapshot>>>,
+    #[cfg(test)]
+    allow_loopback_targets_for_test: bool,
 }
 
 impl RelayContext {
@@ -251,7 +273,13 @@ async fn handle_client_connection(mut client: TcpStream, ctx: Arc<RelayContext>)
         let _ = write_error_response(&mut client, 400, "Bad Request").await;
         return;
     };
-    if !is_loopback_host(&ctx.proxy.host) {
+    let allow_loopback_targets = {
+        #[cfg(test)]
+        { ctx.allow_loopback_targets_for_test }
+        #[cfg(not(test))]
+        { false }
+    };
+    if !allow_loopback_targets {
         let target_host = if req.method.eq_ignore_ascii_case("CONNECT") {
             parse_authority_host_port(&req.target, 443).map(|(h, _)| h)
         } else {
@@ -460,6 +488,12 @@ async fn handle_local_socks5_udp_associate(
         }
     };
 
+    if !is_loopback_host(&ctx.proxy.host) && is_forbidden_relay_target(&upstream_udp_addr.ip().to_string()) {
+        tracing::warn!(addr = %upstream_udp_addr, "SOCKS5 UDP relay blocked forbidden upstream BND.ADDR");
+        let _ = write_socks5_reply(&mut client, 0x02, SocketAddr::from(([0, 0, 0, 0], 0))).await;
+        return;
+    }
+
     let Ok(client_udp) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await else {
         let _ = write_socks5_reply(&mut client, 0x01, SocketAddr::from(([0, 0, 0, 0], 0))).await;
         return;
@@ -504,7 +538,11 @@ async fn handle_local_socks5_udp_associate(
                 if matches!(res, Ok(0) | Err(_)) { break; }
             }
             res = client_udp.recv_from(&mut client_buf) => {
-                let Ok((n, src)) = res else { break; };
+                let (n, src) = match res {
+                    Ok(pair) => pair,
+                    Err(ref err) if is_transient_udp_error(err) => continue,
+                    Err(_) => break,
+                };
                 if !src.ip().is_loopback() {
                     continue;
                 }
@@ -527,11 +565,17 @@ async fn handle_local_socks5_udp_associate(
                 let _ = upstream_udp.send(packet).await;
             }
             res = upstream_udp.recv(&mut upstream_buf) => {
-                let Ok(n) = res else { break; };
-                if n > 0 {
-                    if let Some(peer) = client_peer {
-                        let _ = client_udp.send_to(&upstream_buf[..n], peer).await;
-                    }
+                let n = match res {
+                    Ok(n) => n,
+                    Err(ref err) if is_transient_udp_error(err) => continue,
+                    Err(_) => break,
+                };
+                let packet = &upstream_buf[..n];
+                if !is_valid_socks5_udp_packet_header(packet) {
+                    continue;
+                }
+                if let Some(peer) = client_peer {
+                    let _ = client_udp.send_to(packet, peer).await;
                 }
             }
         }
@@ -832,7 +876,21 @@ fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(Stri
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+fn is_transient_udp_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+    ) || err.raw_os_error() == Some(10054)
+}
+
+fn is_valid_socks5_udp_packet_header(packet: &[u8]) -> bool {
+    packet.len() >= 10 && packet[0] == 0 && packet[1] == 0 && packet[2] == 0
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let trimmed = strip_brackets(host.trim()).trim_end_matches('.');
     if trimmed.eq_ignore_ascii_case("localhost") || trimmed.to_ascii_lowercase().ends_with(".localhost") {
         return true;
@@ -846,7 +904,7 @@ fn is_loopback_host(host: &str) -> bool {
     parse_ipv4_lenient(trimmed).is_some_and(|v4| v4.is_loopback())
 }
 
-fn is_forbidden_relay_target(host: &str) -> bool {
+pub(crate) fn is_forbidden_relay_target(host: &str) -> bool {
     let trimmed = strip_brackets(host.trim()).trim_end_matches('.');
     if trimmed.is_empty() {
         return false;
@@ -1031,7 +1089,7 @@ mod tests {
             s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
             let _ = tokio::io::copy_bidirectional(&mut s, &mut dest).await;
         });
-        let relay = ProxyRelayHandle::start(local_spec(ProxyScheme::Socks5, socks_port, "", ""), 0).await.unwrap();
+        let relay = ProxyRelayHandle::start_for_test_allowing_loopback(local_spec(ProxyScheme::Socks5, socks_port, "", ""), 0, DEFAULT_UPSTREAM_TIMEOUT).await.unwrap();
         let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(relay.local_proxy_url()).unwrap()).build().unwrap();
         assert_eq!(client.get(format!("http://127.0.0.1:{target_port}/hello?x=1")).send().await.unwrap().text().await.unwrap(), "OK");
         relay.close();
@@ -1522,5 +1580,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(up.active_udp_sessions.load(std::sync::atomic::Ordering::SeqCst), 0, "UDP session leaked after relay drop");
+    }
+
+    #[tokio::test]
+    async fn audit9_udp_transient_errors_header_check_and_local_upstream_ssrf() {
+        // #9: transient UDP error classification and RSV/FRAG/length header validation
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_transient_udp_error(&io::Error::new(kind, "transient")));
+        }
+        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10054)));
+        assert!(!is_transient_udp_error(&io::Error::new(io::ErrorKind::BrokenPipe, "fatal")));
+
+        assert!(is_valid_socks5_udp_packet_header(&[0, 0, 0, 1, 1, 1, 1, 1, 0, 53]));
+        assert!(!is_valid_socks5_udp_packet_header(&[0, 0, 0, 1, 1, 1, 1, 1, 0])); // too short (<10)
+        assert!(!is_valid_socks5_udp_packet_header(&[1, 0, 0, 1, 1, 1, 1, 1, 0, 53])); // non-zero RSV
+        assert!(!is_valid_socks5_udp_packet_header(&[0, 0, 1, 1, 1, 1, 1, 1, 0, 53])); // non-zero FRAG
+
+        // #38: SSRF check on DST.ADDR is enforced even when upstream proxy is on 127.0.0.1!
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up.local_addr().unwrap().port();
+        let relay = ProxyRelayHandle::start(local_spec(ProxyScheme::Http, up_port, "", ""), 0)
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", relay.port())).await.unwrap();
+        c.write_all(b"CONNECT 127.0.0.1:9333 HTTP/1.1\r\nHost: 127.0.0.1:9333\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 256];
+        let n = c.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            text.starts_with("HTTP/1.1 403"),
+            "loopback DST.ADDR must be blocked even with local upstream proxy, got: {text}"
+        );
+        relay.close();
     }
 }

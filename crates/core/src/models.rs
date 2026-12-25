@@ -3,6 +3,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 macro_rules! impl_display_as_str {
     ($($t:ty),+) => {$(
@@ -22,6 +23,12 @@ impl RedactedString {
     pub fn expose(&self) -> &str { &self.0 }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
 }
+impl Drop for RedactedString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl ZeroizeOnDrop for RedactedString {}
 impl From<String> for RedactedString { fn from(v: String) -> Self { Self(v) } }
 impl From<&str> for RedactedString { fn from(v: &str) -> Self { Self(v.to_owned()) } }
 impl fmt::Debug for RedactedString { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("[REDACTED]") } }
@@ -243,6 +250,8 @@ pub struct ProxyCheckResult {
     pub udp_supported: Option<bool>,
     #[serde(default)]
     pub region_changed_from: Option<String>,
+    #[serde(default)]
+    pub last_known_country_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -806,6 +815,7 @@ mod tests {
                 checked_at: 1_760_000_000,
                 udp_supported: None,
                 region_changed_from: None,
+                last_known_country_code: None,
             }),
             fingerprint: FingerprintConfig {
                 seed: 123_456_789, platform_os: PlatformOs::MacOs, user_agent: "Mozilla/5.0".into(),

@@ -137,9 +137,27 @@ fn matches_launch_owner(
             .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), expected_dir))
 }
 
+fn is_main_browser_process(p: &ProcessInfo) -> bool {
+    extract_arg_value(&p.argv, "--type").is_none()
+}
+
+fn select_launch_owner(
+    processes: impl IntoIterator<Item = ProcessInfo>,
+    expected_bin: &Path,
+    debug_port: u16,
+    port_str: &str,
+    expected_dir: &Path,
+) -> Option<ProcessInfo> {
+    processes.into_iter().find(|p| {
+        matches_launch_owner(p, expected_bin, debug_port, port_str, expected_dir)
+            && is_main_browser_process(p)
+    })
+}
+
 /// Verifies ownership of a Chromium launch by matching `(exe_path, debug_port, user_data_dir)`,
 /// preferring `preferred_pid` (when provided and matching as a main process without `--type=`)
 /// so a short-lived pre-exec forked child cannot shadow the recorded browser PID.
+/// Helper processes carrying `--type=` are never selected as owners.
 pub fn verify_launch_owner_preferring_pid(
     binary_path: &Path,
     debug_port: u16,
@@ -152,23 +170,19 @@ pub fn verify_launch_owner_preferring_pid(
     if let Some(pid) = preferred_pid.filter(|&p| p > 0) {
         if let Some(p) = inspect_process(pid) {
             if matches_launch_owner(&p, &expected_bin, debug_port, &port_str, &expected_dir)
-                && extract_arg_value(&p.argv, "--type").is_none()
+                && is_main_browser_process(&p)
             {
                 return Ok(Some(p));
             }
         }
     }
-    let mut fallback = None;
-    for p in list_processes()? {
-        if !matches_launch_owner(&p, &expected_bin, debug_port, &port_str, &expected_dir) {
-            continue;
-        }
-        if extract_arg_value(&p.argv, "--type").is_none() {
-            return Ok(Some(p));
-        }
-        fallback.get_or_insert(p);
-    }
-    Ok(fallback)
+    Ok(select_launch_owner(
+        list_processes()?,
+        &expected_bin,
+        debug_port,
+        &port_str,
+        &expected_dir,
+    ))
 }
 
 /// Verifies ownership of a Chromium launch by matching `(exe_path, debug_port, user_data_dir)`,
@@ -587,5 +601,64 @@ mod tests {
         assert!(holders.iter().any(|p| p.pid == pid));
         assert_eq!(owner.as_ref().map(|p| p.pid), Some(pid));
         assert!(wrong_port.is_none());
+    }
+
+    #[test]
+    fn select_launch_owner_never_picks_helper_process_with_type_flag() {
+        let bin = PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium");
+        let dir = PathBuf::from("/tmp/profile-a");
+        let helper_renderer = ProcessInfo {
+            pid: 1001,
+            exe_path: bin.clone(),
+            argv: vec![
+                bin.to_string_lossy().into_owned(),
+                "--type=renderer".into(),
+                "--remote-debugging-port=9222".into(),
+                format!("--user-data-dir={}", dir.display()),
+            ],
+        };
+        let helper_gpu = ProcessInfo {
+            pid: 1002,
+            exe_path: bin.clone(),
+            argv: vec![
+                bin.to_string_lossy().into_owned(),
+                "--type".into(),
+                "gpu-process".into(),
+                "--remote-debugging-port=9222".into(),
+                format!("--user-data-dir={}", dir.display()),
+            ],
+        };
+        let main_browser = ProcessInfo {
+            pid: 1000,
+            exe_path: bin.clone(),
+            argv: vec![
+                bin.to_string_lossy().into_owned(),
+                "--remote-debugging-port=9222".into(),
+                format!("--user-data-dir={}", dir.display()),
+            ],
+        };
+
+        let expected_bin = canonicalize_or_abs(&bin);
+        let expected_dir = canonicalize_or_abs(&dir);
+
+        // Only helper processes present -> MUST return None (never treat helper as owner).
+        let only_helpers = select_launch_owner(
+            vec![helper_renderer.clone(), helper_gpu.clone()],
+            &expected_bin,
+            9222,
+            "9222",
+            &expected_dir,
+        );
+        assert!(only_helpers.is_none(), "helper processes must never be selected as launch owner");
+
+        // Main process present alongside helpers -> selects main process.
+        let with_main = select_launch_owner(
+            vec![helper_renderer, helper_gpu, main_browser],
+            &expected_bin,
+            9222,
+            "9222",
+            &expected_dir,
+        );
+        assert_eq!(with_main.as_ref().map(|p| p.pid), Some(1000));
     }
 }

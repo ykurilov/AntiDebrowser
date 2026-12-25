@@ -34,7 +34,16 @@ impl Default for GeoIpEndpoints {
     }
 }
 
-/// Thread-safe TTL cache keyed by `proxy_identity_key`. Negative results (`None`) are never cached.
+/// Builds a `GeoIpCache` key combining proxy identity and the measured `exit_ip`
+/// so an IP rotation within the 60s TTL never returns stale GeoIP for the previous IP.
+pub fn geoip_cache_key(proxy_key: &str, exit_ip: Option<&str>) -> String {
+    match exit_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ip) => format!("{proxy_key}|{ip}"),
+        None => proxy_key.to_owned(),
+    }
+}
+
+/// Thread-safe TTL cache keyed by `proxy_identity_key|exit_ip`. Negative results (`None`) are never cached.
 #[derive(Debug)]
 pub struct GeoIpCache {
     ttl: Duration,

@@ -83,6 +83,8 @@ pub struct ProfileBackupInfo {
     pub has_cookies: bool,
     pub has_logins: bool,
     pub has_sessions: bool,
+    #[serde(default)]
+    pub skipped_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +294,25 @@ fn is_file_locked_io_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(32 | 33))
 }
 
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Returns `Ok(true)` if `path` starts with the 16-byte SQLite database header.
+/// Empty (0-byte) files or files with other headers return `Ok(false)`.
+fn is_sqlite_database_file(path: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    Ok(read_total == SQLITE_HEADER_MAGIC.len() && &header == SQLITE_HEADER_MAGIC)
+}
+
 fn dir_size_exceeds(dir: &Path, max_bytes: u64) -> bool {
     fn walk(dir: &Path, acc: &mut u64, max_bytes: u64) -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -321,13 +342,15 @@ fn dir_size_exceeds(dir: &Path, max_bytes: u64) -> bool {
     walk(dir, &mut acc, max_bytes)
 }
 
-/// Copies a SQLite database consistently via `rusqlite::backup::Backup` (read-only source),
-/// falling back to a plain file copy if the source is not a valid SQLite database.
+/// Copies a SQLite database consistently via `rusqlite::backup::Backup` (read-only source).
+/// Falls back to a plain file copy ONLY if the source is empty (0 bytes) or not a SQLite file.
+/// Real SQLite databases are NEVER copied verbatim without `-wal`.
 fn copy_sqlite_consistent(
     src: &Path,
     payload_root: &Path,
     rel_str: &str,
     kind: BackupKind,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<Option<(u64, u64)>, BackupError> {
     let Ok(meta) = fs::symlink_metadata(src) else {
         return Ok(None);
@@ -352,22 +375,56 @@ fn copy_sqlite_consistent(
             Ok(Some((size, 1)))
         }
         Err(err) => {
-            tracing::debug!(
-                src = %src.display(),
-                error = %err,
-                "SQLite online backup failed; falling back to direct file copy"
-            );
             let _ = fs::remove_file(&dst);
             let _ = remove_sqlite_sidecars(&dst);
-            match copy_file_0600(src, &dst, payload_root, rel) {
-                Ok(size) => Ok(Some((size, 1))),
+
+            match is_sqlite_database_file(src) {
+                Ok(true) => {
+                    // Real SQLite DB failed online backup: NEVER copy bare file without -wal.
+                    if kind == BackupKind::Auto {
+                        tracing::warn!(
+                            src = %src.display(),
+                            error = %err,
+                            "skipping locked/busy SQLite DB during Auto profile backup"
+                        );
+                        skipped_paths.push(rel_str.to_owned());
+                        Ok(None)
+                    } else {
+                        Err(BackupError::FileLocked(rel_str.to_owned()))
+                    }
+                }
+                Ok(false) => {
+                    tracing::debug!(
+                        src = %src.display(),
+                        error = %err,
+                        "non-SQLite or empty file; falling back to direct file copy"
+                    );
+                    match copy_file_0600(src, &dst, payload_root, rel) {
+                        Ok(size) => Ok(Some((size, 1))),
+                        Err(io_err) if is_file_locked_io_error(&io_err) => {
+                            if kind == BackupKind::Auto {
+                                tracing::warn!(
+                                    src = %src.display(),
+                                    error = %io_err,
+                                    "skipping locked non-SQLite file during Auto profile backup"
+                                );
+                                skipped_paths.push(rel_str.to_owned());
+                                Ok(None)
+                            } else {
+                                Err(BackupError::FileLocked(rel_str.to_owned()))
+                            }
+                        }
+                        Err(io_err) => Err(BackupError::Io(io_err)),
+                    }
+                }
                 Err(io_err) if is_file_locked_io_error(&io_err) => {
                     if kind == BackupKind::Auto {
                         tracing::warn!(
                             src = %src.display(),
                             error = %io_err,
-                            "skipping locked SQLite file during Auto profile backup"
+                            "skipping unreadable SQLite file during Auto profile backup"
                         );
+                        skipped_paths.push(rel_str.to_owned());
                         Ok(None)
                     } else {
                         Err(BackupError::FileLocked(rel_str.to_owned()))
@@ -382,21 +439,47 @@ fn copy_sqlite_consistent(
 fn copy_dir_recursive_0700(
     src_dir: &Path,
     dst_dir: &Path,
+    rel_prefix: &str,
+    kind: BackupKind,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<(u64, u64), BackupError> {
     ensure_dir_0700(dst_dir)?;
     let mut total_bytes = 0u64;
     let mut total_files = 0u64;
 
-    for entry in fs::read_dir(src_dir)? {
+    let read_dir = match fs::read_dir(src_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            if kind == BackupKind::Auto {
+                tracing::warn!(
+                    src = %src_dir.display(),
+                    error = %err,
+                    "skipping unreadable directory during Auto profile backup"
+                );
+                skipped_paths.push(rel_prefix.to_owned());
+                return Ok((0, 0));
+            }
+            return Err(if is_file_locked_io_error(&err) {
+                BackupError::FileLocked(rel_prefix.to_owned())
+            } else {
+                BackupError::Io(err)
+            });
+        }
+    };
+
+    for entry in read_dir {
         let entry = entry?;
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             continue;
         }
+        let file_name = entry.file_name();
+        let child_rel = format!("{rel_prefix}/{}", file_name.to_string_lossy());
         let src_path = entry.path();
-        let dst_path = dst_dir.join(entry.file_name());
+        let dst_path = dst_dir.join(&file_name);
         if file_type.is_dir() {
-            let (b, f) = copy_dir_recursive_0700(&src_path, &dst_path)?;
+            let (b, f) =
+                copy_dir_recursive_0700(&src_path, &dst_path, &child_rel, kind, skipped_paths)?;
             total_bytes = total_bytes.saturating_add(b);
             total_files = total_files.saturating_add(f);
         } else if file_type.is_file() {
@@ -407,11 +490,20 @@ fn copy_dir_recursive_0700(
                     total_files = total_files.saturating_add(1);
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        src = %src_path.display(),
-                        error = %err,
-                        "skipping unreadable file during profile backup"
-                    );
+                    if kind == BackupKind::Auto {
+                        tracing::warn!(
+                            src = %src_path.display(),
+                            error = %err,
+                            "skipping unreadable file during Auto profile backup"
+                        );
+                        skipped_paths.push(child_rel);
+                    } else {
+                        return Err(if is_file_locked_io_error(&err) {
+                            BackupError::FileLocked(child_rel)
+                        } else {
+                            BackupError::Io(err)
+                        });
+                    }
                 }
             }
         }
@@ -501,7 +593,12 @@ pub fn list_profile_backups(
     Ok(out)
 }
 
-fn rotate_backups(data_dir: &Path, profile_id: &str, kind: BackupKind) -> Result<(), BackupError> {
+fn rotate_backups(
+    data_dir: &Path,
+    profile_id: &str,
+    kind: BackupKind,
+    exclude_id: Option<&str>,
+) -> Result<(), BackupError> {
     let limit = match kind {
         BackupKind::Auto => MAX_AUTO_BACKUPS,
         BackupKind::PreRestore => MAX_PRE_RESTORE_BACKUPS,
@@ -512,7 +609,16 @@ fn rotate_backups(data_dir: &Path, profile_id: &str, kind: BackupKind) -> Result
     if matching.len() <= limit {
         return Ok(());
     }
-    for old in &matching[limit..] {
+    let to_remove_count = matching.len() - limit;
+    let mut removed = 0usize;
+    // Remove oldest backups first, never deleting `exclude_id`.
+    for old in matching.iter().rev() {
+        if removed >= to_remove_count {
+            break;
+        }
+        if exclude_id == Some(old.id.as_str()) {
+            continue;
+        }
         if let Err(err) = delete_profile_backup(data_dir, profile_id, &old.id) {
             tracing::warn!(
                 profile_id,
@@ -521,6 +627,7 @@ fn rotate_backups(data_dir: &Path, profile_id: &str, kind: BackupKind) -> Result
                 "failed to remove rotated backup"
             );
         }
+        removed += 1;
     }
     Ok(())
 }
@@ -561,6 +668,26 @@ fn create_profile_backup_with_dir_limit(
     created_at_ms: i64,
     max_optional_dir_bytes: u64,
 ) -> Result<ProfileBackupInfo, BackupError> {
+    create_profile_backup_inner(
+        data_dir,
+        profile_id,
+        kind,
+        note,
+        created_at_ms,
+        max_optional_dir_bytes,
+        true,
+    )
+}
+
+fn create_profile_backup_inner(
+    data_dir: &Path,
+    profile_id: &str,
+    kind: BackupKind,
+    note: Option<&str>,
+    created_at_ms: i64,
+    max_optional_dir_bytes: u64,
+    run_rotation: bool,
+) -> Result<ProfileBackupInfo, BackupError> {
     let profile_dir = resolve_existing_profile_dir(&data_dir.join("profiles"), profile_id)?;
     if !profile_dir.is_dir() {
         return Err(BackupError::EmptyProfile(profile_id.to_owned()));
@@ -583,11 +710,14 @@ fn create_profile_backup_with_dir_limit(
 
     let mut total_bytes = 0u64;
     let mut total_files = 0u64;
+    let mut skipped_paths: Vec<String> = Vec::new();
 
     // 1. Consistent SQLite DB copies
     for rel_str in SQLITE_DB_PATHS {
         let src = profile_dir.join(rel_str);
-        if let Some((bytes, files)) = copy_sqlite_consistent(&src, &payload_dir, rel_str, kind)? {
+        if let Some((bytes, files)) =
+            copy_sqlite_consistent(&src, &payload_dir, rel_str, kind, &mut skipped_paths)?
+        {
             total_bytes = total_bytes.saturating_add(bytes);
             total_files = total_files.saturating_add(files);
         }
@@ -602,9 +732,25 @@ fn create_profile_backup_with_dir_limit(
         }
         let rel = Path::new(rel_str);
         let dst = payload_dir.join(rel);
-        let bytes = copy_file_0600(&src, &dst, &payload_dir, rel)?;
-        total_bytes = total_bytes.saturating_add(bytes);
-        total_files = total_files.saturating_add(1);
+        match copy_file_0600(&src, &dst, &payload_dir, rel) {
+            Ok(bytes) => {
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_files = total_files.saturating_add(1);
+            }
+            Err(io_err) if is_file_locked_io_error(&io_err) => {
+                if kind == BackupKind::Auto {
+                    tracing::warn!(
+                        src = %src.display(),
+                        error = %io_err,
+                        "skipping locked regular file during Auto profile backup"
+                    );
+                    skipped_paths.push((*rel_str).to_owned());
+                } else {
+                    return Err(BackupError::FileLocked((*rel_str).to_owned()));
+                }
+            }
+            Err(io_err) => return Err(BackupError::Io(io_err)),
+        }
     }
 
     // 3. Valuable directories
@@ -624,11 +770,13 @@ fn create_profile_backup_with_dir_limit(
                 limit_bytes = max_optional_dir_bytes,
                 "skipping oversized directory in daily Auto backup"
             );
+            skipped_paths.push((*rel_str).to_owned());
             continue;
         }
         let rel = Path::new(rel_str);
         let dst = ensure_nested_dir_0700(&payload_dir, rel)?;
-        let (bytes, files) = copy_dir_recursive_0700(&src, &dst)?;
+        let (bytes, files) =
+            copy_dir_recursive_0700(&src, &dst, rel_str, kind, &mut skipped_paths)?;
         total_bytes = total_bytes.saturating_add(bytes);
         total_files = total_files.saturating_add(files);
     }
@@ -656,6 +804,7 @@ fn create_profile_backup_with_dir_limit(
         has_cookies,
         has_logins,
         has_sessions,
+        skipped_paths,
     };
 
     let manifest_path = staging_dir.join("manifest.json");
@@ -668,20 +817,98 @@ fn create_profile_backup_with_dir_limit(
     guard.disarm();
     set_dir_mode_0700(&final_dir)?;
 
-    rotate_backups(data_dir, profile_id, kind)?;
+    if run_rotation {
+        rotate_backups(data_dir, profile_id, kind, None)?;
+    }
 
     Ok(info)
+}
+
+fn is_path_skipped(rel_str: &str, skipped_paths: &[String]) -> bool {
+    skipped_paths.iter().any(|s| s == rel_str)
+}
+
+fn has_skipped_child(dir_rel: &str, skipped_paths: &[String]) -> bool {
+    let prefix = format!("{dir_rel}/");
+    skipped_paths.iter().any(|s| s.starts_with(&prefix))
+}
+
+fn move_into_prev(
+    profile_dir: &Path,
+    prev_dir: &Path,
+    rel_path: &Path,
+    moved: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let src = profile_dir.join(rel_path);
+    if !src.exists() {
+        return Ok(());
+    }
+    let dst = prev_dir.join(rel_path);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, &dst)?;
+    moved.push(rel_path.to_path_buf());
+    Ok(())
+}
+
+fn rollback_restore(
+    profile_dir: &Path,
+    prev_dir: &Path,
+    moved: &[PathBuf],
+    written: &[PathBuf],
+) {
+    // 1. Remove any newly written files/dirs
+    for rel in written.iter().rev() {
+        let target = profile_dir.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            } else {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+    // 2. Move back original live files/dirs from prev_dir
+    for rel in moved.iter().rev() {
+        let src = prev_dir.join(rel);
+        let dst = profile_dir.join(rel);
+        if src.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&dst);
+                } else {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+    let _ = fs::remove_dir_all(prev_dir);
 }
 
 /// Restores `profile_id` from `backup_id`.
 ///
 /// Automatically creates a `BackupKind::PreRestore` safety snapshot if `Default/` exists,
-/// cleans stale allowlisted files/dirs and SQLite WAL/SHM/journal sidecars, and copies
-/// the backup payload back without touching heavy caches or extensions.
+/// moves existing live files to a temporary `.restore-prev-<uuid>` directory before copying
+/// payload (rolling back atomically on any failure), preserves paths listed in `skipped_paths`,
+/// and runs `PreRestore` rotation only after the restore succeeds.
 pub fn restore_profile_backup(
     data_dir: &Path,
     profile_id: &str,
     backup_id: &str,
+) -> Result<RestoreBackupResult, BackupError> {
+    restore_profile_backup_inner(data_dir, profile_id, backup_id, None)
+}
+
+fn restore_profile_backup_inner(
+    data_dir: &Path,
+    profile_id: &str,
+    backup_id: &str,
+    fail_on_restore_rel: Option<&str>,
 ) -> Result<RestoreBackupResult, BackupError> {
     let backup_dir = resolve_backup_dir(data_dir, profile_id, backup_id)?;
     let manifest_path = backup_dir.join("manifest.json");
@@ -690,18 +917,22 @@ pub fn restore_profile_backup(
         return Err(BackupError::NotFound(backup_id.to_owned()));
     }
     let manifest_raw = fs::read_to_string(&manifest_path)?;
-    serde_json::from_str::<ProfileBackupInfo>(&manifest_raw)
+    let manifest: ProfileBackupInfo = serde_json::from_str(&manifest_raw)
         .map_err(|e| BackupError::CorruptManifest(e.to_string()))?;
 
     let profile_dir = resolve_existing_profile_dir(&data_dir.join("profiles"), profile_id)?;
 
-    // Mandatory PreRestore safety backup if Default/ currently exists
+    // Mandatory PreRestore safety backup if Default/ currently exists.
+    // Defer rotation until AFTER restore succeeds so `backup_id` can never be rotated out mid-restore.
     let safety_backup_id = if profile_dir.join("Default").is_dir() {
-        match create_profile_backup(
+        match create_profile_backup_inner(
             data_dir,
             profile_id,
             BackupKind::PreRestore,
             Some(&format!("Автоснимок до отката к {backup_id}")),
+            Utc::now().timestamp_millis(),
+            MAX_OPTIONAL_DIR_BYTES,
+            false,
         ) {
             Ok(safety) => Some(safety.id),
             Err(BackupError::EmptyProfile(_)) => None,
@@ -711,55 +942,127 @@ pub fn restore_profile_backup(
         None
     };
 
+    // Re-verify backup payload presence and integrity before touching any live profile files.
+    if !backup_dir.is_dir() || !manifest_path.is_file() || !payload_dir.is_dir() {
+        return Err(BackupError::NotFound(backup_id.to_owned()));
+    }
+    if manifest.files_count > 0 && !dir_has_any_file(&payload_dir) {
+        return Err(BackupError::CorruptManifest(
+            "backup payload directory is empty".to_owned(),
+        ));
+    }
+
     fs::create_dir_all(profile_dir.join("Default"))?;
 
-    // Clean old SQLite DBs + their -wal/-shm/-journal tails before restoring
-    for rel_str in SQLITE_DB_PATHS {
-        let target = profile_dir.join(rel_str);
-        match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(BackupError::Io(err)),
-        }
-        remove_sqlite_sidecars(&target)?;
-    }
+    let prev_dir = profile_dir.join(format!(".restore-prev-{}", Uuid::new_v4().simple()));
+    ensure_dir_0700(&prev_dir)?;
 
-    // Clean old allowlisted regular files
-    for rel_str in REGULAR_FILE_PATHS {
-        let target = profile_dir.join(rel_str);
-        match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(BackupError::Io(err)),
-        }
-    }
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let mut written: Vec<PathBuf> = Vec::new();
 
-    // Clean old allowlisted directories
-    for rel_str in DIRECTORY_PATHS {
-        let target = profile_dir.join(rel_str);
-        if target.exists() {
-            fs::remove_dir_all(&target)?;
-        }
-    }
-
-    // Restore payload back into profile_dir
-    for rel_str in SQLITE_DB_PATHS.iter().chain(REGULAR_FILE_PATHS.iter()) {
-        let src = payload_dir.join(rel_str);
-        if src.is_file() {
-            let dst = profile_dir.join(rel_str);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+    let apply_result: Result<(), BackupError> = (|| {
+        // 1. Move old SQLite DBs + their -wal/-shm/-journal sidecars into prev_dir
+        for rel_str in SQLITE_DB_PATHS {
+            if is_path_skipped(rel_str, &manifest.skipped_paths) {
+                continue;
             }
-            fs::copy(&src, &dst)?;
+            let rel = Path::new(rel_str);
+            move_into_prev(&profile_dir, &prev_dir, rel, &mut moved)?;
+            if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let sidecar_rel = rel.with_file_name(format!("{name}{suffix}"));
+                    move_into_prev(&profile_dir, &prev_dir, &sidecar_rel, &mut moved)?;
+                }
+            }
         }
+
+        // 2. Move old allowlisted regular files into prev_dir
+        for rel_str in REGULAR_FILE_PATHS {
+            if is_path_skipped(rel_str, &manifest.skipped_paths) {
+                continue;
+            }
+            move_into_prev(&profile_dir, &prev_dir, Path::new(rel_str), &mut moved)?;
+        }
+
+        // 3. Move old allowlisted directories into prev_dir (skipping directories in skipped_paths)
+        for rel_str in DIRECTORY_PATHS {
+            if is_path_skipped(rel_str, &manifest.skipped_paths)
+                || has_skipped_child(rel_str, &manifest.skipped_paths)
+            {
+                continue;
+            }
+            move_into_prev(&profile_dir, &prev_dir, Path::new(rel_str), &mut moved)?;
+        }
+
+        // 4. Copy payload files back into profile_dir
+        for rel_str in SQLITE_DB_PATHS.iter().chain(REGULAR_FILE_PATHS.iter()) {
+            if is_path_skipped(rel_str, &manifest.skipped_paths) {
+                continue;
+            }
+            if fail_on_restore_rel == Some(*rel_str) {
+                return Err(BackupError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("injected restore copy failure on {rel_str}"),
+                )));
+            }
+            let src = payload_dir.join(rel_str);
+            if src.is_file() {
+                let rel = Path::new(rel_str);
+                let dst = profile_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src, &dst)?;
+                written.push(rel.to_path_buf());
+            }
+        }
+
+        // 5. Copy payload directories back into profile_dir
+        for rel_str in DIRECTORY_PATHS {
+            if is_path_skipped(rel_str, &manifest.skipped_paths) {
+                continue;
+            }
+            if fail_on_restore_rel == Some(*rel_str) {
+                return Err(BackupError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("injected restore copy failure on {rel_str}"),
+                )));
+            }
+            let src = payload_dir.join(rel_str);
+            if src.is_dir() {
+                let rel = Path::new(rel_str);
+                let dst = profile_dir.join(rel);
+                if has_skipped_child(rel_str, &manifest.skipped_paths) {
+                    // Overlay non-skipped files while preserving skipped files in place
+                    copy_dir_overlay_with_prev(
+                        &src,
+                        &profile_dir,
+                        &prev_dir,
+                        rel,
+                        &manifest.skipped_paths,
+                        &mut moved,
+                        &mut written,
+                    )?;
+                } else {
+                    copy_dir_recursive_plain(&src, &dst)?;
+                    written.push(rel.to_path_buf());
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = apply_result {
+        rollback_restore(&profile_dir, &prev_dir, &moved, &written);
+        return Err(err);
     }
 
-    for rel_str in DIRECTORY_PATHS {
-        let src = payload_dir.join(rel_str);
-        if src.is_dir() {
-            let dst = profile_dir.join(rel_str);
-            copy_dir_recursive_plain(&src, &dst)?;
-        }
+    let _ = fs::remove_dir_all(&prev_dir);
+
+    // Run PreRestore rotation only AFTER restore has succeeded, excluding the restored backup_id.
+    if safety_backup_id.is_some() {
+        let _ = rotate_backups(data_dir, profile_id, BackupKind::PreRestore, Some(backup_id));
     }
 
     Ok(RestoreBackupResult {
@@ -767,6 +1070,50 @@ pub fn restore_profile_backup(
         safety_backup_id,
         stopped_running_profile: false,
     })
+}
+
+fn copy_dir_overlay_with_prev(
+    src_dir: &Path,
+    profile_dir: &Path,
+    prev_dir: &Path,
+    rel_dir: &Path,
+    skipped_paths: &[String],
+    moved: &mut Vec<PathBuf>,
+    written: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    fs::create_dir_all(profile_dir.join(rel_dir))?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let child_rel = rel_dir.join(entry.file_name());
+        let child_rel_str = child_rel.to_string_lossy().replace('\\', "/");
+        if is_path_skipped(&child_rel_str, skipped_paths) {
+            continue;
+        }
+        if file_type.is_dir() {
+            copy_dir_overlay_with_prev(
+                &entry.path(),
+                profile_dir,
+                prev_dir,
+                &child_rel,
+                skipped_paths,
+                moved,
+                written,
+            )?;
+        } else if file_type.is_file() {
+            move_into_prev(profile_dir, prev_dir, &child_rel, moved)?;
+            let dst = profile_dir.join(&child_rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(entry.path(), &dst)?;
+            written.push(child_rel);
+        }
+    }
+    Ok(())
 }
 
 /// Deletes a single backup by ID. Returns `true` if deleted, `false` if it did not exist.
@@ -1016,13 +1363,15 @@ mod tests {
             assert_eq!(val, "original_session_token");
         }
 
-        // Mutate live profile DB with new WAL data, then drop writer leaving WAL/SHM tails on disk
+        // Mutate live profile DB with new WAL data, snapshot live WAL/SHM tails before closing writer
         writer.execute("UPDATE cookies SET val = 'corrupted_or_new'", []).unwrap();
+        let saved_wal = std::fs::read(prof.join("Default/Cookies-wal")).unwrap();
+        let saved_shm = std::fs::read(prof.join("Default/Cookies-shm")).unwrap();
         drop(writer);
         // Simulate stale WAL/SHM/journal files sitting in profile before restore
-        std::fs::write(prof.join("Default/Cookies-wal"), b"stale-wal-garbage").unwrap();
-        std::fs::write(prof.join("Default/Cookies-shm"), b"stale-shm-garbage").unwrap();
-        std::fs::write(prof.join("Default/Cookies-journal"), b"stale-journal-garbage").unwrap();
+        std::fs::write(prof.join("Default/Cookies-wal"), &saved_wal).unwrap();
+        std::fs::write(prof.join("Default/Cookies-shm"), &saved_shm).unwrap();
+        std::fs::write(prof.join("Default/Cookies-journal"), b"").unwrap();
 
         let res = restore_profile_backup(&tmp.0, prof_id, &info.id).unwrap();
         assert_eq!(res.restored_backup_id, info.id);
@@ -1300,8 +1649,218 @@ mod tests {
                 let auto_info = create_profile_backup(&tmp.0, prof_id, BackupKind::Auto, None)
                     .expect("auto backup must softly skip locked Cookies file");
                 assert!(!auto_info.has_cookies);
+                assert!(auto_info.skipped_paths.iter().any(|p| p == "Default/Cookies"));
             }
             let _ = std::fs::set_permissions(&cookies, std::fs::Permissions::from_mode(0o600));
         }
+    }
+
+    #[test]
+    fn restoring_oldest_pre_restore_at_cap_does_not_rotate_itself_away() {
+        let tmp = TempDir::new("pre-restore-cap");
+        let prof_id = "p_prerestcap1";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+
+        // Create MAX_PRE_RESTORE_BACKUPS PreRestore backups with distinct Preferences versions.
+        let mut ids = Vec::new();
+        for i in 0..MAX_PRE_RESTORE_BACKUPS {
+            std::fs::write(
+                prof.join("Default/Preferences"),
+                format!(r#"{{"v":{i}}}"#),
+            )
+            .unwrap();
+            let info = create_profile_backup_at(
+                &tmp.0,
+                prof_id,
+                BackupKind::PreRestore,
+                Some(&format!("pre-{i}")),
+                1_700_000_000_000 + (i as i64) * 10_000,
+            )
+            .unwrap();
+            ids.push(info.id);
+        }
+
+        // Mutate live profile to a new state.
+        std::fs::write(prof.join("Default/Preferences"), r#"{"v":999}"#).unwrap();
+
+        // Restore the OLDEST PreRestore backup (ids[0]): previously rotation deleted it mid-restore!
+        let oldest_id = &ids[0];
+        let res = restore_profile_backup(&tmp.0, prof_id, oldest_id)
+            .expect("restoring oldest PreRestore backup must succeed");
+        assert_eq!(res.restored_backup_id, *oldest_id);
+        assert!(res.safety_backup_id.is_some());
+        assert_eq!(
+            std::fs::read_to_string(prof.join("Default/Preferences")).unwrap(),
+            r#"{"v":0}"#
+        );
+
+        let pre_restores: Vec<_> = list_profile_backups(&tmp.0, prof_id)
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.kind == BackupKind::PreRestore)
+            .collect();
+        assert_eq!(pre_restores.len(), MAX_PRE_RESTORE_BACKUPS);
+    }
+
+    #[test]
+    fn restore_rolls_back_atomically_on_copy_error() {
+        let tmp = TempDir::new("atomic-rollback");
+        let prof_id = "p_atomicrb001";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+        std::fs::write(prof.join("Default/Preferences"), r#"{"ver":"v1"}"#).unwrap();
+        std::fs::write(prof.join("Default/Bookmarks"), r#"{"bm":"v1"}"#).unwrap();
+
+        let b1 = create_profile_backup_at(
+            &tmp.0,
+            prof_id,
+            BackupKind::Manual,
+            Some("v1"),
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        // Mutate live profile to v2
+        std::fs::write(prof.join("Default/Preferences"), r#"{"ver":"v2"}"#).unwrap();
+        std::fs::write(prof.join("Default/Bookmarks"), r#"{"bm":"v2"}"#).unwrap();
+
+        // Inject failure while copying Default/Bookmarks (after Preferences was already overwritten)
+        let err = restore_profile_backup_inner(&tmp.0, prof_id, &b1.id, Some("Default/Bookmarks"))
+            .expect_err("expected injected failure");
+        assert!(err.to_string().contains("injected restore copy failure"));
+
+        // Live profile MUST be rolled back to v2 intact!
+        assert_eq!(
+            std::fs::read_to_string(prof.join("Default/Preferences")).unwrap(),
+            r#"{"ver":"v2"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(prof.join("Default/Bookmarks")).unwrap(),
+            r#"{"bm":"v2"}"#
+        );
+        // No leftover .restore-prev-* directory
+        let has_prev = std::fs::read_dir(&prof)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".restore-prev-"));
+        assert!(!has_prev, "temporary .restore-prev-* dir must be cleaned up after rollback");
+    }
+
+    #[test]
+    fn real_sqlite_db_failing_online_backup_never_falls_back_to_raw_copy() {
+        let tmp = TempDir::new("sqlite-no-raw");
+        let prof_id = "p_sqlitenoraw";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+        let cookies = prof.join("Default/Cookies");
+
+        // Write a file with genuine SQLite magic header followed by corrupt bytes so online backup fails.
+        let mut fake_corrupt_sqlite = b"SQLite format 3\0".to_vec();
+        fake_corrupt_sqlite.extend_from_slice(&[0xFF; 200]);
+        std::fs::write(&cookies, &fake_corrupt_sqlite).unwrap();
+
+        // Manual & PreRestore MUST fail with FileLocked (never copy bare SQLite without -wal).
+        let err_manual = create_profile_backup(&tmp.0, prof_id, BackupKind::Manual, None)
+            .expect_err("Manual backup must reject failed real SQLite DB");
+        assert!(matches!(err_manual, BackupError::FileLocked(ref p) if p == "Default/Cookies"));
+
+        let err_pre = create_profile_backup(&tmp.0, prof_id, BackupKind::PreRestore, None)
+            .expect_err("PreRestore backup must reject failed real SQLite DB");
+        assert!(matches!(err_pre, BackupError::FileLocked(ref p) if p == "Default/Cookies"));
+
+        // Auto MUST skip it and record in skipped_paths, NOT copy raw file.
+        let auto_info = create_profile_backup(&tmp.0, prof_id, BackupKind::Auto, None)
+            .expect("Auto backup must skip failed SQLite DB");
+        assert!(!auto_info.has_cookies);
+        assert!(auto_info.skipped_paths.iter().any(|p| p == "Default/Cookies"));
+        let copied_path = tmp
+            .0
+            .join("backups")
+            .join(prof_id)
+            .join(&auto_info.id)
+            .join("payload/Default/Cookies");
+        assert!(!copied_path.exists());
+
+        // Empty 0-byte file IS allowed to fall back to raw copy.
+        std::fs::write(&cookies, b"").unwrap();
+        let empty_ok = create_profile_backup(&tmp.0, prof_id, BackupKind::Manual, None)
+            .expect("0-byte file may fall back to raw copy");
+        assert!(empty_ok.has_cookies);
+    }
+
+    #[test]
+    fn restore_preserves_skipped_paths_from_auto_backup() {
+        let tmp = TempDir::new("skipped-preserve");
+        let prof_id = "p_skippres001";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+        std::fs::write(prof.join("Default/Preferences"), r#"{"ver":"v1"}"#).unwrap();
+        std::fs::write(
+            prof.join("Default/IndexedDB/https_example.com/big.ldb"),
+            vec![0x55; 2048],
+        )
+        .unwrap();
+
+        let auto_info = create_profile_backup_with_dir_limit(
+            &tmp.0,
+            prof_id,
+            BackupKind::Auto,
+            None,
+            1_700_000_000_000,
+            1024,
+        )
+        .unwrap();
+        assert!(auto_info.skipped_paths.iter().any(|p| p == "Default/IndexedDB"));
+
+        // Change Preferences to v2, keep live IndexedDB data
+        std::fs::write(prof.join("Default/Preferences"), r#"{"ver":"v2"}"#).unwrap();
+        std::fs::write(
+            prof.join("Default/IndexedDB/https_example.com/live.ldb"),
+            b"precious-live-idb",
+        )
+        .unwrap();
+
+        restore_profile_backup(&tmp.0, prof_id, &auto_info.id).unwrap();
+
+        // Preferences restored to v1, but live IndexedDB was NOT wiped!
+        assert_eq!(
+            std::fs::read_to_string(prof.join("Default/Preferences")).unwrap(),
+            r#"{"ver":"v1"}"#
+        );
+        assert_eq!(
+            std::fs::read(prof.join("Default/IndexedDB/https_example.com/live.ldb")).unwrap(),
+            b"precious-live-idb"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_dir_file_fails_manual_and_prerestore_and_records_skipped_on_auto() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("locked-dir-file");
+        let prof_id = "p_lockdir0001";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+        let session_file = prof.join("Default/Sessions/Session_1337");
+        std::fs::set_permissions(&session_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read(&session_file).is_err() {
+            let err_manual = create_profile_backup(&tmp.0, prof_id, BackupKind::Manual, None)
+                .expect_err("Manual must fail on locked dir file");
+            assert!(matches!(err_manual, BackupError::FileLocked(_)));
+
+            let err_pre = create_profile_backup(&tmp.0, prof_id, BackupKind::PreRestore, None)
+                .expect_err("PreRestore must fail on locked dir file");
+            assert!(matches!(err_pre, BackupError::FileLocked(_)));
+
+            let auto_info = create_profile_backup(&tmp.0, prof_id, BackupKind::Auto, None)
+                .expect("Auto must skip locked dir file");
+            assert!(
+                auto_info
+                    .skipped_paths
+                    .iter()
+                    .any(|p| p == "Default/Sessions/Session_1337"),
+                "expected Default/Sessions/Session_1337 in {:?}",
+                auto_info.skipped_paths
+            );
+        }
+
+        let _ = std::fs::set_permissions(&session_file, std::fs::Permissions::from_mode(0o600));
     }
 }

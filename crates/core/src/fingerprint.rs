@@ -142,6 +142,7 @@ pub fn compute_persona_digest(
     proxy: Option<&ProxySpec>,
     webrtc: WebRtcPolicy,
     extensions: &[String],
+    block_agent_access: bool,
 ) -> String {
     #[derive(Serialize)]
     struct ProxyDigestInput<'a> {
@@ -157,6 +158,7 @@ pub fn compute_persona_digest(
         proxy: Option<ProxyDigestInput<'a>>,
         webrtc: WebRtcPolicy,
         extensions: Vec<&'a str>,
+        block_agent_access: bool,
     }
     let mut norm_exts: Vec<&str> = extensions.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     norm_exts.sort_unstable();
@@ -168,7 +170,14 @@ pub fn compute_persona_digest(
         username: &p.username,
         password: p.password.expose(),
     });
-    let payload = serde_json::to_vec(&PersonaDigestInput { fingerprint: fp, proxy: norm_proxy, webrtc, extensions: norm_exts }).unwrap_or_default();
+    let payload = serde_json::to_vec(&PersonaDigestInput {
+        fingerprint: fp,
+        proxy: norm_proxy,
+        webrtc,
+        extensions: norm_exts,
+        block_agent_access,
+    })
+    .unwrap_or_default();
     hex_encode_lower(&Sha256::digest(&payload))
 }
 
@@ -576,13 +585,14 @@ mod tests {
         let fp = generate_fingerprint("p_001122334455", PlatformOs::MacOs, 136, 8, None, None);
         let pa = ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.10".into(), port: 1080, username: "u1".into(), password: RedactedString::new("secret-a"), has_password: true };
         let pb = ProxySpec { password: RedactedString::new("secret-b"), ..pa.clone() };
-        let d1 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[]);
-        assert!(d1.len() == 64 && !d1.contains("secret-a") && d1 == compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[]));
-        assert!(d1 != compute_persona_digest(&fp, Some(&pb), WebRtcPolicy::DisableNonProxiedUdp, &[]));
-        assert!(d1 != compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::Disabled, &[]));
-        assert!(d1 != compute_persona_digest(&fp, None, WebRtcPolicy::DisableNonProxiedUdp, &[]));
-        let de1 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &["ext_a".into(), "ext_b".into()]);
-        let de2 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[" ext_b ".into(), "ext_a".into(), "ext_a".into()]);
+        let d1 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[], false);
+        assert!(d1.len() == 64 && !d1.contains("secret-a") && d1 == compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[], false));
+        assert!(d1 != compute_persona_digest(&fp, Some(&pb), WebRtcPolicy::DisableNonProxiedUdp, &[], false));
+        assert!(d1 != compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::Disabled, &[], false));
+        assert!(d1 != compute_persona_digest(&fp, None, WebRtcPolicy::DisableNonProxiedUdp, &[], false));
+        assert!(d1 != compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[], true), "block_agent_access must change persona_digest");
+        let de1 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &["ext_a".into(), "ext_b".into()], false);
+        let de2 = compute_persona_digest(&fp, Some(&pa), WebRtcPolicy::DisableNonProxiedUdp, &[" ext_b ".into(), "ext_a".into(), "ext_a".into()], false);
         assert!(de1 != d1 && de1 == de2);
 
         for ((w, h), exp) in [((1920, 1080), (1248, 972)), ((1366, 768), (888, 691)), ((1024, 768), (800, 691)), ((640, 400), (640, 400))] {

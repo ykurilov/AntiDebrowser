@@ -22,10 +22,9 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{
-    apply_geolocation_override_via_cdp, capture_fingerprint_via_cdp, ensure_background_window_via_cdp,
-    fetch_cdp_version, graceful_browser_close, raise_browser_window,
-    restore_pending_tabs_in_existing_window, spawn_window_fit_watcher, wait_for_cdp_ready,
-    CdpError,
+    capture_fingerprint_via_cdp, ensure_background_window_via_cdp, fetch_cdp_version,
+    graceful_browser_close, raise_browser_window, restore_pending_tabs_in_existing_window,
+    spawn_geolocation_watcher, spawn_window_fit_watcher, wait_for_cdp_ready, CdpError,
 };
 use crate::extensions::resolve_extension_load_dirs;
 use crate::fingerprint::{
@@ -447,6 +446,7 @@ struct RunningProfileHandle {
     relay: Option<ProxyRelayHandle>,
     cancel_token: CancellationToken,
     window_fit_task: Option<tokio::task::JoinHandle<()>>,
+    geo_watcher_task: Option<tokio::task::JoinHandle<()>>,
     exit_watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -454,6 +454,7 @@ impl RunningProfileHandle {
     fn shutdown_aux_tasks(&mut self, abort_exit_watcher: bool) {
         self.cancel_token.cancel();
         if let Some(t) = self.window_fit_task.take() { t.abort(); }
+        if let Some(t) = self.geo_watcher_task.take() { t.abort(); }
         if let Some(t) = self.exit_watcher_task.take() { if abort_exit_watcher { t.abort(); } }
         if let Some(r) = self.relay.take() { r.close(); }
     }
@@ -658,7 +659,7 @@ impl Launcher {
             return Err(err);
         }
         let mut profile = self.inner.store.get_profile(profile_id)?.ok_or_else(|| LauncherError::ProfileNotFound(profile_id.into()))?;
-        validate_launchable(&profile)?;
+        self.validate_launchable(&profile)?;
         let conflicts = self.inner.store.conflicting_profile_ids(profile_id)?;
         if !conflicts.is_empty() {
             return Err(LauncherError::LaunchFailed(format!(
@@ -807,7 +808,7 @@ impl Launcher {
                         return Err(LauncherError::Store(err));
                     }
                 };
-                if let Err(err) = validate_launchable(&fresh) {
+                if let Err(err) = self.validate_launchable(&fresh) {
                     if let Some(r) = relay { r.close(); }
                     self.release_debug_port(debug_port);
                     return Err(err);
@@ -914,6 +915,7 @@ impl Launcher {
             launched_proxy.as_ref(),
             profile.webrtc_policy,
             &profile.extensions,
+            profile.block_agent_access,
         );
         let provisional = LaunchRecord {
             profile_id: profile_id.into(), pid: 0, debug_port, relay_port, ws_url: String::new(), started_at,
@@ -1050,7 +1052,7 @@ impl Launcher {
         };
 
         let persisted_pending = if debug_port > 0 {
-            let pending = restore_session_after_launch(
+            restore_session_after_launch(
                 profile_id,
                 debug_port,
                 &user_data_dir,
@@ -1059,26 +1061,7 @@ impl Launcher {
                 profile.close_cleanup.clear_tabs,
                 launch_cancel.clone(),
             )
-            .await;
-            if let Some(ref geo) = profile.fingerprint.geolocation {
-                if let Err(err) = apply_geolocation_override_via_cdp(
-                    debug_port,
-                    geo.latitude,
-                    geo.longitude,
-                    geo.accuracy,
-                    Duration::from_secs(5),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        profile_id,
-                        debug_port,
-                        error = %err,
-                        "failed to apply CDP geolocation override after launch"
-                    );
-                }
-            }
-            pending
+            .await
         } else {
             SavedSession::default()
         };
@@ -1127,7 +1110,13 @@ impl Launcher {
     }
 
     pub async fn stop_profile(&self, profile_id: &str, from_automation: bool) -> Result<CloseOutcome, LauncherError> {
-        self.stop_profile_inner(profile_id, from_automation, None, None, true).await.map(|(o, _, _)| o)
+        self.stop_profile_inner(profile_id, from_automation, None, None, true, false).await.map(|(o, _, _)| o)
+    }
+
+    /// Stops a running profile WITHOUT running `CloseCleanupPolicy` (e.g. before a `PreRestore`
+    /// backup snapshot during restore, so live profile data is preserved for the safety snapshot).
+    pub async fn stop_profile_skip_cleanup(&self, profile_id: &str, automation_client: bool) -> Result<CloseOutcome, LauncherError> {
+        self.stop_profile_inner(profile_id, automation_client, None, None, true, true).await.map(|(o, _, _)| o)
     }
 
     /// Atomically verifies `expected_started_at` under the per-profile lock before stopping.
@@ -1137,7 +1126,7 @@ impl Launcher {
         from_automation: bool,
         expected_started_at: Option<i64>,
     ) -> Result<(CloseOutcome, bool), LauncherError> {
-        self.stop_profile_inner(profile_id, from_automation, expected_started_at, None, true)
+        self.stop_profile_inner(profile_id, from_automation, expected_started_at, None, true, false)
             .await
             .map(|(o, changed, _)| (o, changed))
     }
@@ -1151,7 +1140,7 @@ impl Launcher {
         from_automation: bool,
         expected_request_id: Option<&str>,
     ) -> Result<(CloseOutcome, bool), LauncherError> {
-        self.stop_profile_inner(profile_id, from_automation, None, expected_request_id, true)
+        self.stop_profile_inner(profile_id, from_automation, None, expected_request_id, true, false)
             .await
             .map(|(o, changed, _)| (o, changed))
     }
@@ -1164,7 +1153,7 @@ impl Launcher {
         expected_started_at: Option<i64>,
         expected_request_id: Option<&str>,
     ) -> Result<(CloseOutcome, bool), LauncherError> {
-        self.stop_profile_inner(profile_id, from_automation, expected_started_at, expected_request_id, true)
+        self.stop_profile_inner(profile_id, from_automation, expected_started_at, expected_request_id, true, false)
             .await
             .map(|(o, changed, _)| (o, changed))
     }
@@ -1176,6 +1165,7 @@ impl Launcher {
         expected_started_at: Option<i64>,
         expected_request_id: Option<&str>,
         wait_for_cleanup: bool,
+        skip_close_cleanup: bool,
     ) -> Result<(CloseOutcome, bool, Option<CacheClearRx>), LauncherError> {
         if from_automation
             && self
@@ -1367,8 +1357,8 @@ impl Launcher {
 
         let _ = self.inner.store.delete_launch(profile_id);
         self.release_debug_port(debug_port);
-        let clear_rx = self.spawn_post_stop_cache_clear(profile_id.into(), user_data_dir);
-        if wait_for_cleanup && profile_opt.as_ref().is_some_and(|p| p.close_cleanup.is_any_enabled()) {
+        let clear_rx = self.spawn_post_stop_cache_clear_inner(profile_id.into(), user_data_dir, skip_close_cleanup);
+        if wait_for_cleanup && (skip_close_cleanup || profile_opt.as_ref().is_some_and(|p| p.close_cleanup.is_any_enabled())) {
             let cleanup_errors = await_cache_clear_rx(clear_rx).await;
             if !cleanup_errors.is_empty() {
                 let message = format!(
@@ -1553,7 +1543,7 @@ impl Launcher {
         }
 
         let results = futures_util::future::join_all(sorted_ids.iter().map(|id| async move {
-            (id.clone(), self.stop_profile_inner(id, false, None, None, false).await)
+            (id.clone(), self.stop_profile_inner(id, false, None, None, false, false).await)
         }))
         .await;
         let mut failed_stop_ids: HashSet<String> = HashSet::new();
@@ -1813,7 +1803,7 @@ impl Launcher {
             loaded_extension_ids: profile.extensions.clone(),
             headless: false, keep_open: profile.keep_open,
             relay_restore_failed: false, child: None, relay: None, cancel_token: CancellationToken::new(),
-            window_fit_task: None, exit_watcher_task: None,
+            window_fit_task: None, geo_watcher_task: None, exit_watcher_task: None,
         };
         self.inner.running.write().await.insert(profile.id.clone(), h);
     }
@@ -1835,7 +1825,7 @@ impl Launcher {
             loaded_extension_ids: profile.extensions.clone(),
             headless: false, keep_open: profile.keep_open,
             relay_restore_failed: false, child: None, relay: None, cancel_token: CancellationToken::new(),
-            window_fit_task: None, exit_watcher_task: None,
+            window_fit_task: None, geo_watcher_task: None, exit_watcher_task: None,
         };
         self.inner.running.write().await.insert(profile.id.clone(), h);
     }
@@ -1940,6 +1930,17 @@ impl Launcher {
         let window_fit_task = (!headless && debug_port > 0).then(|| {
             window_fit_bounds.map(|(w, h)| spawn_window_fit_watcher(debug_port, w, h, cancel_token.clone()))
         }).flatten();
+        let geo_watcher_task = (debug_port > 0).then(|| {
+            launched_fingerprint.as_ref().and_then(|fp| fp.geolocation.as_ref()).map(|geo| {
+                spawn_geolocation_watcher(
+                    debug_port,
+                    geo.latitude,
+                    geo.longitude,
+                    geo.accuracy,
+                    cancel_token.clone(),
+                )
+            })
+        }).flatten();
         let exit_watcher_task = Some(self.spawn_external_exit_watcher(
             profile_id.clone(), started_at, debug_port, binary_path.clone(), user_data_dir.clone(), cancel_token.clone(),
         ));
@@ -1948,7 +1949,7 @@ impl Launcher {
             launch_request_id,
             binary_path, user_data_dir, persona_digest, launched_fingerprint, loaded_extension_ids,
             headless, keep_open, relay_restore_failed,
-            child, relay, cancel_token, window_fit_task, exit_watcher_task,
+            child, relay, cancel_token, window_fit_task, geo_watcher_task, exit_watcher_task,
         };
         let view = handle.to_view(current_digest);
         self.inner.running.write().await.insert(profile_id, handle);
@@ -2257,7 +2258,7 @@ impl Launcher {
             }
             // Always refresh profile from store before binding relay (even if GeoIP will be skipped).
             let latest = self.inner.store.get_profile(profile_id)?.ok_or_else(|| LauncherError::ProfileNotFound(profile_id.into()))?;
-            validate_launchable(&latest)?;
+            self.validate_launchable(&latest)?;
             *profile = latest;
 
             let effective_proxy = resolve_effective_proxy(&self.inner.store, profile)?;
@@ -2284,7 +2285,7 @@ impl Launcher {
                         return Err(LauncherError::Store(err));
                     }
                 };
-                if let Err(err) = validate_launchable(&fresh) {
+                if let Err(err) = self.validate_launchable(&fresh) {
                     if let Some(r) = relay { r.close(); }
                     return Err(err);
                 }
@@ -2346,7 +2347,7 @@ impl Launcher {
                     return Err(LauncherError::Store(err));
                 }
             };
-            if let Err(err) = validate_launchable(&fresh) {
+            if let Err(err) = self.validate_launchable(&fresh) {
                 if let Some(r) = relay { r.close(); }
                 return Err(err);
             }
@@ -2417,9 +2418,10 @@ impl Launcher {
             attempts: Vec::new(), checked_at: Utc::now().timestamp_millis(),
             udp_supported: prev.and_then(|c| c.udp_supported),
             region_changed_from: None,
+            last_known_country_code: None,
         };
         if let Some(ref spid) = profile.proxy_id {
-            let _ = self.inner.store.save_saved_proxy_check(spid, &check);
+            let _ = self.inner.store.save_saved_proxy_check_if_matching(spid, launch_proxy, &check);
         } else if let Ok(true) = self.inner.store.save_proxy_check_if_matching(profile_id, launch_proxy, &check) {
             if let Ok(Some(u)) = self.inner.store.get_profile(profile_id) { *profile = u; }
         }
@@ -2427,7 +2429,13 @@ impl Launcher {
 
     fn persona_digest(&self, profile: &Profile) -> String {
         let effective = resolve_effective_proxy(&self.inner.store, profile).ok().flatten();
-        compute_persona_digest(&profile.fingerprint, effective.as_ref(), profile.webrtc_policy, &profile.extensions)
+        compute_persona_digest(
+            &profile.fingerprint,
+            effective.as_ref(),
+            profile.webrtc_policy,
+            &profile.extensions,
+            profile.block_agent_access,
+        )
     }
 
     fn view_with_current_profile(&self, profile_id: &str, handle: &RunningProfileHandle) -> ProfileRuntimeView {
@@ -2473,15 +2481,27 @@ impl Launcher {
     }
 
     fn spawn_post_stop_cache_clear(&self, profile_id: String, user_data_dir: PathBuf) -> CacheClearRx {
-        let initial_policy = self
-            .inner
-            .store
-            .get_profile(&profile_id)
-            .ok()
-            .flatten()
-            .map(|p| p.close_cleanup)
-            .unwrap_or_default();
-        if initial_policy.is_any_enabled() && user_data_dir.is_dir() {
+        self.spawn_post_stop_cache_clear_inner(profile_id, user_data_dir, false)
+    }
+
+    fn spawn_post_stop_cache_clear_inner(
+        &self,
+        profile_id: String,
+        user_data_dir: PathBuf,
+        skip_close_cleanup: bool,
+    ) -> CacheClearRx {
+        let initial_policy = if skip_close_cleanup {
+            CloseCleanupPolicy::default()
+        } else {
+            self.inner
+                .store
+                .get_profile(&profile_id)
+                .ok()
+                .flatten()
+                .map(|p| p.close_cleanup)
+                .unwrap_or_default()
+        };
+        if !skip_close_cleanup && initial_policy.is_any_enabled() && user_data_dir.is_dir() {
             let marker = user_data_dir.join(PENDING_CLEANUP_MARKER);
             if let Ok(payload) = serde_json::to_vec(&initial_policy) {
                 let _ = write_file_atomic(&marker, &payload);
@@ -2511,6 +2531,9 @@ impl Launcher {
             let pid = profile_id.clone();
             let cleanup_errors = match tokio::task::spawn_blocking(move || {
                 clean_post_stop_caches(&user_data_dir);
+                if skip_close_cleanup {
+                    return Vec::new();
+                }
                 let marker = user_data_dir.join(PENDING_CLEANUP_MARKER);
                 let current_policy = store.get_profile(&pid).ok().flatten().map(|p| p.close_cleanup).unwrap_or_default();
                 let effective = merge_cleanup_policies(&read_pending_cleanup_policy(&marker, &current_policy), &initial_policy);
@@ -2602,14 +2625,57 @@ impl Launcher {
     fn broadcast_error(&self, profile_id: &str, keep_open: bool, error: String) {
         self.broadcast_status(state_view(profile_id, ProfileLifecycleState::Error, keep_open, Some(error)));
     }
+    fn validate_launchable(&self, profile: &Profile) -> Result<(), LauncherError> {
+        if profile.trashed_at > 0 {
+            return Err(LauncherError::ProfileTrashed(profile.id.clone()));
+        }
+        if let Some(ref reason) = profile.proxy_error {
+            return Err(LauncherError::ProxyQuarantined {
+                profile_id: profile.id.clone(),
+                reason: reason.clone(),
+            });
+        }
+        if let Some(ref spid) = profile.proxy_id {
+            if let Ok(Some(saved)) = self.inner.store.get_saved_proxy(spid) {
+                if let Some(ref chk) = saved.last_check {
+                    if chk.status == ProxyStatus::Failed && is_fatal_proxy_failure(chk.failure_reason) {
+                        let detail = if chk.diagnostic_message.trim().is_empty() {
+                            chk.failure_reason
+                                .map(|r| r.user_message_ru())
+                                .unwrap_or("прокси не прошёл проверку")
+                        } else {
+                            chk.diagnostic_message.trim()
+                        };
+                        return Err(LauncherError::ProxyQuarantined {
+                            profile_id: profile.id.clone(),
+                            reason: format!("Прокси «{}» не прошёл проверку: {detail}", saved.name),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-fn validate_launchable(profile: &Profile) -> Result<(), LauncherError> {
-    if profile.trashed_at > 0 { return Err(LauncherError::ProfileTrashed(profile.id.clone())); }
-    if let Some(ref reason) = profile.proxy_error {
-        return Err(LauncherError::ProxyQuarantined { profile_id: profile.id.clone(), reason: reason.clone() });
+fn is_fatal_proxy_failure(reason: Option<crate::models::ProxyFailureReason>) -> bool {
+    use crate::models::ProxyFailureReason;
+    match reason {
+        Some(ProxyFailureReason::CheckUnavailable | ProxyFailureReason::Intermittent) => false,
+        Some(
+            ProxyFailureReason::AuthenticationFailed
+            | ProxyFailureReason::PaymentRequired
+            | ProxyFailureReason::ForbiddenByProxy
+            | ProxyFailureReason::Timeout
+            | ProxyFailureReason::DnsFailed
+            | ProxyFailureReason::ConnectionRefused
+            | ProxyFailureReason::NetworkUnreachable
+            | ProxyFailureReason::TlsError
+            | ProxyFailureReason::ProxyBypassed
+            | ProxyFailureReason::ConnectionFailed,
+        )
+        | None => true,
     }
-    Ok(())
 }
 
 fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
@@ -2630,7 +2696,13 @@ fn host_logical_cores() -> u32 {
 
 #[cfg(test)]
 fn current_persona_digest(profile: &Profile) -> String {
-    compute_persona_digest(&profile.fingerprint, profile.proxy.as_ref(), profile.webrtc_policy, &profile.extensions)
+    compute_persona_digest(
+        &profile.fingerprint,
+        profile.proxy.as_ref(),
+        profile.webrtc_policy,
+        &profile.extensions,
+        profile.block_agent_access,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3020,7 +3092,7 @@ mod tests {
         LaunchRecord { profile_id: p.id.clone(), pid, debug_port: dp, relay_port: rp, ws_url: String::new(), started_at: 1, binary_path: FAKE_BROWSER_BINARY.into(), binary_sha256: String::new(), user_data_dir: dir.to_string_lossy().into_owned(), persona_digest: current_persona_digest(p), persona_json: pj, headless: true }
     }
     fn fake_handle(p: &Profile, pid: u32, dp: u16, dir: &Path, hl: bool) -> RunningProfileHandle {
-        RunningProfileHandle { profile_id: p.id.clone(), pid, debug_port: dp, relay_port: None, ws_url: String::new(), started_at: 1, launch_request_id: None, binary_path: PathBuf::from(FAKE_BROWSER_BINARY), user_data_dir: dir.to_path_buf(), persona_digest: current_persona_digest(p), launched_fingerprint: Some(p.fingerprint.clone()), loaded_extension_ids: p.extensions.clone(), headless: hl, keep_open: p.keep_open, relay_restore_failed: false, child: None, relay: None, cancel_token: CancellationToken::new(), window_fit_task: None, exit_watcher_task: None }
+        RunningProfileHandle { profile_id: p.id.clone(), pid, debug_port: dp, relay_port: None, ws_url: String::new(), started_at: 1, launch_request_id: None, binary_path: PathBuf::from(FAKE_BROWSER_BINARY), user_data_dir: dir.to_path_buf(), persona_digest: current_persona_digest(p), launched_fingerprint: Some(p.fingerprint.clone()), loaded_extension_ids: p.extensions.clone(), headless: hl, keep_open: p.keep_open, relay_restore_failed: false, child: None, relay: None, cancel_token: CancellationToken::new(), window_fit_task: None, geo_watcher_task: None, exit_watcher_task: None }
     }
     async fn spawn_fake_browser(dp: u16, dir: &Path) -> Child {
         let c = Command::new(FAKE_BROWSER_BINARY)
@@ -3135,7 +3207,7 @@ mod tests {
             status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
             exit_ip: Some("198.51.100.1".into()), direct_ip: None, rotating: false, latency_ms: Some(30),
             geo: None, attempts: vec![], checked_at: Utc::now().timestamp_millis(),
-            udp_supported: Some(false), region_changed_from: None,
+            udp_supported: Some(false), region_changed_from: None, last_known_country_code: None,
         };
         assert!(!effective_relay_supports_udp(true, Some(&tcp_only_check)));
         assert!(effective_relay_supports_udp(true, None));
@@ -3364,7 +3436,7 @@ mod tests {
             status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
             exit_ip: Some("91.64.218.73".into()), direct_ip: None, rotating: false, latency_ms: Some(50),
             geo: Some(GeoIpInfo { ip: "91.64.218.73".into(), country_code: Some("DE".into()), country_name: Some("Germany".into()), region: Some("Berlin".into()), city: Some("Berlin".into()), timezone: Some("Europe/Berlin".into()), locale: Some("de-DE".into()), isp: None, latitude: Some(52.52), longitude: Some(13.405), source: "geojs".into() }),
-            attempts: vec![], checked_at: now_ms, udp_supported: None, region_changed_from: None,
+            attempts: vec![], checked_at: now_ms, udp_supported: None, region_changed_from: None, last_known_country_code: None,
         });
         assert!(!should_auto_sync_geoip(&p_chk, &def) && should_auto_sync_geoip(&p_chk, &exp));
         // 6-hour freshness TTL for static proxies: <= 6h skips sync, > 6h or unknown checked_at triggers sync
@@ -5573,5 +5645,77 @@ mod tests {
         );
         let digest_after = launcher.persona_digest(&prof);
         assert_ne!(digest_before, digest_after);
+    }
+
+    #[tokio::test]
+    async fn audit9_block_agent_access_in_digest_saved_proxy_quarantine_and_stop_skip_cleanup() {
+        let tmp = TempDirGuard::new("audit9-launcher");
+        let store = Arc::new(Store::open(&tmp.0.join("store.sqlite")).unwrap());
+        let launcher = Launcher::new(store.clone(), tmp.0.clone());
+
+        // #21: Toggling block_agent_access changes persona_digest and raises needs_restart = true
+        let prof = store.create_profile(ProfileCreateInput {
+            name: "Protected".into(),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        launcher.insert_test_running_handle(&prof, 1000).await;
+        assert!(!launcher.runtime_view(&prof.id).await.unwrap().needs_restart);
+        store.update_profile(&prof.id, ProfileUpdateInput {
+            block_agent_access: Some(true),
+            ..Default::default()
+        }).unwrap();
+        assert!(
+            launcher.runtime_view(&prof.id).await.unwrap().needs_restart,
+            "enabling block_agent_access on a running profile must raise needs_restart"
+        );
+
+        // #29: Saved proxy with Failed fatal check quarantines launch with proxy name
+        let saved = store.create_saved_proxy(crate::models::SavedProxyCreateInput {
+            name: "Broken EU Proxy".into(),
+            spec: ProxySpec {
+                scheme: ProxyScheme::Http,
+                host: "198.51.100.55".into(),
+                port: 8080,
+                username: "u".into(),
+                password: crate::models::RedactedString::new("p"),
+                has_password: true,
+            },
+            note: String::new(),
+        }).unwrap();
+        store.save_saved_proxy_check(&saved.id, &ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
+            diagnostic_message: "HTTP 407 auth failed".into(),
+            exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None,
+            attempts: vec![], checked_at: 1000, udp_supported: None, region_changed_from: None,
+            last_known_country_code: None,
+        }).unwrap();
+        let linked = store.create_profile(ProfileCreateInput {
+            name: "Linked Failed".into(),
+            proxy_id: Some(saved.id.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let err = launcher.validate_launchable(&linked).expect_err("failed saved proxy must quarantine launch");
+        assert!(
+            matches!(err, LauncherError::ProxyQuarantined { ref reason, .. } if reason.contains("Broken EU Proxy")),
+            "expected ProxyQuarantined mentioning saved proxy name, got: {err:?}"
+        );
+
+        // #8: stop_profile_skip_cleanup stops profile without running CloseCleanupPolicy
+        let prof_clean = store.create_profile(ProfileCreateInput {
+            name: "SkipCleanup".into(),
+            close_cleanup: Some(CloseCleanupPolicy { clear_cookies: true, clear_history: true, ..Default::default() }),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let prof_dir = tmp.0.join("profiles").join(&prof_clean.id);
+        std::fs::create_dir_all(prof_dir.join("Default/Network")).unwrap();
+        std::fs::write(prof_dir.join("Default/Network/Cookies"), b"keep-for-prerestore").unwrap();
+        std::fs::write(prof_dir.join("Default/History"), b"keep-history-for-prerestore").unwrap();
+        launcher.insert_test_running_handle(&prof_clean, 2000).await;
+
+        let out = launcher.stop_profile_skip_cleanup(&prof_clean.id, false).await.unwrap();
+        assert!(out.closed);
+        assert!(prof_dir.join("Default/Network/Cookies").is_file(), "stop_profile_skip_cleanup must preserve Cookies");
+        assert!(prof_dir.join("Default/History").is_file(), "stop_profile_skip_cleanup must preserve History");
     }
 }
