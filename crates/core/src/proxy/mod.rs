@@ -18,7 +18,7 @@ pub use relay::{
     ProxyRelayHandle, RelayFailureSnapshot, RelayStartError, DEFAULT_UPSTREAM_TIMEOUT,
     MAX_HEAD_BYTES,
 };
-pub use socks5::{open_socks5_tunnel, Socks5Error};
+pub use socks5::{open_socks5_tunnel, open_socks5_udp_associate, Socks5Error};
 pub use spec::{
     parse_proxy, proxy_identity_key, proxy_legacy_string, proxy_url, ProxyParseError,
 };

@@ -335,7 +335,8 @@ async fn live_e2e_socks5_relay_argv_hygiene_and_webrtc_attestation() {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let pi = inspect_process(pid).unwrap();
-        assert!(pi.argv.iter().any(|a| a == &format!("--proxy-server=http://127.0.0.1:{rp}")));
+        assert!(pi.argv.iter().any(|a| a == &format!("--proxy-server=socks5://127.0.0.1:{rp}")));
+        assert!(!pi.argv.iter().any(|a| a == "--disable-quic"));
         assert!(!pi.argv.iter().any(|a| a.contains("socks_user") || a.contains("s3cr3t")));
         assert!(pi.argv.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
     }

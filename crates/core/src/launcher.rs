@@ -270,6 +270,12 @@ fn should_use_mock_keychain_with(is_test: bool, allow_env: Option<&str>) -> bool
     cfg!(target_os = "macos") && (is_test || allow_env == Some("1"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayBrowserSpec<'a> {
+    pub proxy_url: &'a str,
+    pub supports_udp: bool,
+}
+
 /// Pure function assembling Chromium's exact argv and environment variables.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chromium_command_spec(
@@ -277,7 +283,7 @@ pub fn build_chromium_command_spec(
     profile: &Profile,
     user_data_dir: &Path,
     debug_port: u16,
-    relay_port: Option<u16>,
+    relay_browser: Option<RelayBrowserSpec<'_>>,
     extension_dirs: &[PathBuf],
     headless: bool,
     has_session: bool,
@@ -323,10 +329,12 @@ pub fn build_chromium_command_spec(
         format!("--lang={effective_locale}"),
         format!("--force-webrtc-ip-handling-policy={}", effective_webrtc_policy(profile).as_chromium_flag_value()),
     ]);
-    if let Some(rp) = relay_port {
-        args.push(format!("--proxy-server=http://127.0.0.1:{rp}"));
+    if let Some(relay_spec) = relay_browser {
+        args.push(format!("--proxy-server={}", relay_spec.proxy_url));
         args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into());
-        args.push("--disable-quic".into());
+        if !relay_spec.supports_udp {
+            args.push("--disable-quic".into());
+        }
         args.push("--proxy-bypass-list=<-loopback>".into());
     }
     if has_session {
@@ -690,11 +698,16 @@ impl Launcher {
                 }
 
                 let effective_headless = !profile.keep_open && options.headless;
-                let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
+                let relay_proxy_url = relay.as_ref().map(ProxyRelayHandle::browser_proxy_url);
+                let relay_supports_udp = relay.as_ref().is_some_and(ProxyRelayHandle::supports_udp);
+                let relay_browser = relay_proxy_url.as_deref().map(|proxy_url| RelayBrowserSpec {
+                    proxy_url,
+                    supports_udp: relay_supports_udp,
+                });
                 let effective_webrtc = effective_webrtc_policy(&profile);
                 let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
                 let effective_languages = effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
-                if let Err(err) = prepare_profile_preferences(&user_data_dir, effective_webrtc, &effective_languages, true, relay_port.is_some()) {
+                if let Err(err) = prepare_profile_preferences(&user_data_dir, effective_webrtc, &effective_languages, true, relay.is_some()) {
                     if let Some(r) = relay { r.close(); }
                     self.release_debug_port(debug_port);
                     return Err(LauncherError::Io(err));
@@ -716,7 +729,7 @@ impl Launcher {
                 let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, Some(&builtin_ext_dir));
                 let background_launch = should_background_launch(&options, effective_headless);
                 let spec = build_chromium_command_spec(
-                    &runtime, &profile, &user_data_dir, debug_port, relay_port, &extension_dirs,
+                    &runtime, &profile, &user_data_dir, debug_port, relay_browser, &extension_dirs,
                     effective_headless, has_restorable_session(&user_data_dir), exit_ip.as_deref(), host_logical_cores(),
                     background_launch,
                 );
@@ -777,7 +790,7 @@ impl Launcher {
                     let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, Some(&builtin_ext_dir));
                     let background_launch = should_background_launch(&options, effective_headless);
                     let spec = build_chromium_command_spec(
-                        &runtime, &profile, &user_data_dir, debug_port, relay_port, &extension_dirs,
+                        &runtime, &profile, &user_data_dir, debug_port, relay_browser, &extension_dirs,
                         effective_headless, has_restorable_session(&user_data_dir), exit_ip.as_deref(), host_logical_cores(),
                         background_launch,
                     );
@@ -2944,7 +2957,10 @@ mod tests {
         }, 136, 8).unwrap();
         let (stock_rt, patched_rt, user_dir, ext_dirs) = (test_runtime(false), test_runtime(true), PathBuf::from("/tmp/antidebrowser/profiles/p_spec_test01"), vec![PathBuf::from("/tmp/antidebrowser/ext1")]);
 
-        let spec = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, false, true, None, 8, false);
+        let http_relay = Some(RelayBrowserSpec { proxy_url: "http://127.0.0.1:51234", supports_udp: false });
+        let socks5_relay = Some(RelayBrowserSpec { proxy_url: "socks5://127.0.0.1:51234", supports_udp: true });
+
+        let spec = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, http_relay, &ext_dirs, false, true, None, 8, false);
         assert!(spec.env_set.iter().any(|(k, v)| k == "GOOGLE_API_KEY" && v == "no"));
         assert!(spec.env_set.iter().any(|(k, v)| k == "TZ" && v == &profile.fingerprint.timezone));
         assert!(spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_ID".into()) && spec.env_remove.contains(&"GOOGLE_DEFAULT_CLIENT_SECRET".into()));
@@ -2965,10 +2981,19 @@ mod tests {
             assert!(!spec.args.iter().any(|a| a == bad), "{bad}");
         }
 
+        // SOCKS5 relay supports UDP ASSOCIATE -> uses socks5:// and omits --disable-quic (enables HTTP/3 + WebRTC over SOCKS5 UDP)
+        let socks5_spec = build_chromium_command_spec(&patched_rt, &profile, &user_dir, 9455, socks5_relay, &ext_dirs, false, true, None, 8, false);
+        assert!(socks5_spec.args.contains(&"--proxy-server=socks5://127.0.0.1:51234".into()));
+        assert!(!socks5_spec.args.contains(&"--disable-quic".into()));
+        assert!(socks5_spec.args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into()));
+        assert!(socks5_spec.args.contains(&"--proxy-bypass-list=<-loopback>".into()));
+        assert!(socks5_spec.args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()));
+        assert!(!socks5_spec.args.iter().any(|a| a.starts_with("--fingerprint-webrtc-ip=")));
+
         // Protected profile (block_agent_access = true) MUST NOT expose any CDP port or address
         let mut protected = profile.clone();
         protected.block_agent_access = true;
-        let prot_spec = build_chromium_command_spec(&stock_rt, &protected, &user_dir, 9455, Some(51234), &ext_dirs, false, false, None, 8, true);
+        let prot_spec = build_chromium_command_spec(&stock_rt, &protected, &user_dir, 9455, http_relay, &ext_dirs, false, false, None, 8, true);
         assert!(!prot_spec.args.iter().any(|a| a.starts_with("--remote-debugging-port")));
         assert!(!prot_spec.args.iter().any(|a| a.starts_with("--remote-debugging-address")));
         assert!(!prot_spec.args.contains(&"--no-startup-window".into()));
@@ -2979,13 +3004,13 @@ mod tests {
         rtc_off.webrtc_policy = WebRtcPolicy::Disabled;
         assert_eq!(effective_webrtc_policy(&rtc_off), WebRtcPolicy::Disabled);
 
-        let stock_hl = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, Some(51234), &ext_dirs, true, false, None, 8, true);
+        let stock_hl = build_chromium_command_spec(&stock_rt, &profile, &user_dir, 9455, http_relay, &ext_dirs, true, false, None, 8, true);
         assert!(stock_hl.args.contains(&"--headless=new".into()) && stock_hl.args.contains(&"--disable-renderer-backgrounding".into()) && stock_hl.args.contains(&"--disable-blink-features=AutomationControlled".into()));
         assert!(!stock_hl.args.contains(&"--no-startup-window".into()) && !stock_hl.needs_background_window_init);
 
         let mut hc = profile.clone();
         hc.fingerprint.hardware_concurrency = 16;
-        let ph = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, Some(51234), &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
+        let ph = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, socks5_relay, &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
         assert!(ph.args.contains(&"--headless=new".into()) && ph.args.contains(&"--disable-renderer-backgrounding".into()) && ph.args.contains(&"--fingerprint-noise".into()));
         assert!(!ph.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !ph.args.contains(&"--restore-last-session".into()));
         assert!(!ph.args.iter().any(|a| a.starts_with("--fingerprint-webrtc-ip=")));

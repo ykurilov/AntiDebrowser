@@ -3,7 +3,7 @@
 //! Domain names ALWAYS use `ATYP = 0x03` so DNS resolves strictly on the proxy.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -132,17 +132,7 @@ pub(crate) async fn connect_tcp_classified(host: &str, port: u16) -> Result<TcpS
     Err((classify_io_error(&err), err.to_string()))
 }
 
-/// Opens a SOCKS5 TCP tunnel to `(target_host, target_port)` through `proxy`.
-pub async fn open_socks5_tunnel(
-    proxy: &ProxySpec,
-    target_host: &str,
-    target_port: u16,
-    timeout: Duration,
-) -> Result<TcpStream, Socks5Error> {
-    let clean_target = strip_brackets(target_host);
-    if clean_target.is_empty() {
-        return Err(Socks5Error::InvalidTargetHostLength(0));
-    }
+async fn connect_and_auth_socks5(proxy: &ProxySpec) -> Result<TcpStream, Socks5Error> {
     let has_user = !proxy.username.is_empty();
     if !has_user && !proxy.password.is_empty() {
         return Err(Socks5Error::InvalidUsernameLength(0));
@@ -155,50 +145,67 @@ pub async fn open_socks5_tunnel(
             return Err(Socks5Error::InvalidPasswordLength(proxy.password.expose().len()));
         }
     }
+
+    let mut stream = connect_tcp_classified(&proxy.host, proxy.port).await.map_err(|(r, d)| match r {
+        ProxyFailureReason::DnsFailed => Socks5Error::DnsFailed(d),
+        ProxyFailureReason::ConnectionRefused => Socks5Error::ConnectionRefused(d),
+        ProxyFailureReason::NetworkUnreachable => Socks5Error::NetworkUnreachable(d),
+        ProxyFailureReason::Timeout => Socks5Error::Timeout,
+        _ => Socks5Error::Io(io::Error::other(d)),
+    })?;
+
+    // 1. Greeting: strictly [0x05, 0x01, 0x02] when username is set (never offer 0x00).
+    let expected_method = if has_user { 0x02 } else { 0x00 };
+    stream.write_all(&[0x05, 0x01, expected_method]).await?;
+    let mut reply = [0u8; 2];
+    read_exact_or_eof(&mut stream, &mut reply, "method negotiation").await?;
+    if reply[0] != 0x05 {
+        return Err(Socks5Error::ProtocolError(format!("invalid SOCKS version 0x{:02x}", reply[0])));
+    }
+    if reply[1] != expected_method {
+        return Err(Socks5Error::AuthMethodRejected(reply[1]));
+    }
+
+    // 2. RFC 1929 username/password subnegotiation.
+    if expected_method == 0x02 {
+        let (ub, pb) = (proxy.username.as_bytes(), proxy.password.expose().as_bytes());
+        let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+        auth.extend_from_slice(&[0x01, ub.len() as u8]);
+        auth.extend_from_slice(ub);
+        auth.push(pb.len() as u8);
+        auth.extend_from_slice(pb);
+        stream.write_all(&auth).await?;
+
+        read_exact_or_eof(&mut stream, &mut reply, "RFC 1929 authentication").await?;
+        if reply[0] != 0x01 {
+            return Err(Socks5Error::ProtocolError(format!("invalid RFC 1929 auth version 0x{:02x}", reply[0])));
+        }
+        if reply[1] != 0x00 {
+            return Err(Socks5Error::AuthFailed(reply[1]));
+        }
+    }
+
+    Ok(stream)
+}
+
+/// Opens a SOCKS5 TCP tunnel to `(target_host, target_port)` through `proxy`.
+pub async fn open_socks5_tunnel(
+    proxy: &ProxySpec,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, Socks5Error> {
+    let clean_target = strip_brackets(target_host);
+    if clean_target.is_empty() {
+        return Err(Socks5Error::InvalidTargetHostLength(0));
+    }
     let target_ip = clean_target.parse::<IpAddr>().ok();
     if target_ip.is_none() && clean_target.len() > 255 {
         return Err(Socks5Error::InvalidTargetHostLength(clean_target.len()));
     }
 
     tokio::time::timeout(timeout, async {
-        let mut stream = connect_tcp_classified(&proxy.host, proxy.port).await.map_err(|(r, d)| match r {
-            ProxyFailureReason::DnsFailed => Socks5Error::DnsFailed(d),
-            ProxyFailureReason::ConnectionRefused => Socks5Error::ConnectionRefused(d),
-            ProxyFailureReason::NetworkUnreachable => Socks5Error::NetworkUnreachable(d),
-            ProxyFailureReason::Timeout => Socks5Error::Timeout,
-            _ => Socks5Error::Io(io::Error::other(d)),
-        })?;
-
-        // 1. Greeting: strictly [0x05, 0x01, 0x02] when username is set (never offer 0x00).
-        let expected_method = if has_user { 0x02 } else { 0x00 };
-        stream.write_all(&[0x05, 0x01, expected_method]).await?;
-        let mut reply = [0u8; 2];
-        read_exact_or_eof(&mut stream, &mut reply, "method negotiation").await?;
-        if reply[0] != 0x05 {
-            return Err(Socks5Error::ProtocolError(format!("invalid SOCKS version 0x{:02x}", reply[0])));
-        }
-        if reply[1] != expected_method {
-            return Err(Socks5Error::AuthMethodRejected(reply[1]));
-        }
-
-        // 2. RFC 1929 username/password subnegotiation.
-        if expected_method == 0x02 {
-            let (ub, pb) = (proxy.username.as_bytes(), proxy.password.expose().as_bytes());
-            let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
-            auth.extend_from_slice(&[0x01, ub.len() as u8]);
-            auth.extend_from_slice(ub);
-            auth.push(pb.len() as u8);
-            auth.extend_from_slice(pb);
-            stream.write_all(&auth).await?;
-
-            read_exact_or_eof(&mut stream, &mut reply, "RFC 1929 authentication").await?;
-            if reply[0] != 0x01 {
-                return Err(Socks5Error::ProtocolError(format!("invalid RFC 1929 auth version 0x{:02x}", reply[0])));
-            }
-            if reply[1] != 0x00 {
-                return Err(Socks5Error::AuthFailed(reply[1]));
-            }
-        }
+        let mut stream = connect_and_auth_socks5(proxy).await?;
 
         // 3. RFC 1928 CONNECT (domains strictly use ATYP = 0x03).
         let mut req = Vec::with_capacity(7 + clean_target.len());
@@ -232,6 +239,84 @@ pub async fn open_socks5_tunnel(
         };
         read_exact_or_eof(&mut stream, &mut vec![0u8; skip], "CONNECT bind address").await?;
         Ok(stream)
+    })
+    .await
+    .map_err(|_| Socks5Error::Timeout)?
+}
+
+/// Opens a SOCKS5 `UDP ASSOCIATE` (RFC 1928 CMD = `0x03`) control channel to `proxy`
+/// and returns `(control_tcp_stream, resolved_upstream_udp_relay_addr)`.
+pub async fn open_socks5_udp_associate(
+    proxy: &ProxySpec,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr), Socks5Error> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = connect_and_auth_socks5(proxy).await?;
+
+        // RFC 1928 UDP ASSOCIATE for 0.0.0.0:0.
+        stream.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+
+        let mut head = [0u8; 4];
+        read_exact_or_eof(&mut stream, &mut head, "UDP ASSOCIATE reply header").await?;
+        if head[0] != 0x05 {
+            return Err(Socks5Error::ProtocolError(format!("invalid SOCKS5 reply version 0x{:02x}", head[0])));
+        }
+        if head[1] != 0x00 {
+            return Err(Socks5Error::ReplyError { code: head[1], message: socks5_reply_message(head[1]) });
+        }
+
+        let (bnd_ip, bnd_port) = match head[3] {
+            0x01 => {
+                let mut raw = [0u8; 6];
+                read_exact_or_eof(&mut stream, &mut raw, "UDP ASSOCIATE IPv4 bind address").await?;
+                let ip = IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]));
+                let port = u16::from_be_bytes([raw[4], raw[5]]);
+                (ip, port)
+            }
+            0x04 => {
+                let mut raw = [0u8; 18];
+                read_exact_or_eof(&mut stream, &mut raw, "UDP ASSOCIATE IPv6 bind address").await?;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&raw[..16]);
+                let ip = IpAddr::V6(Ipv6Addr::from(octets));
+                let port = u16::from_be_bytes([raw[16], raw[17]]);
+                (ip, port)
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                read_exact_or_eof(&mut stream, &mut len, "UDP ASSOCIATE domain bind length").await?;
+                let mut body = vec![0u8; len[0] as usize + 2];
+                read_exact_or_eof(&mut stream, &mut body, "UDP ASSOCIATE domain bind address").await?;
+                let port = u16::from_be_bytes([body[body.len() - 2], body[body.len() - 1]]);
+                let domain = std::str::from_utf8(&body[..body.len() - 2])
+                    .map_err(|_| Socks5Error::ProtocolError("invalid UTF-8 in UDP ASSOCIATE bind domain".into()))?;
+                let ip = if let Ok(parsed) = strip_brackets(domain).parse::<IpAddr>() {
+                    parsed
+                } else {
+                    tokio::net::lookup_host((domain, port))
+                        .await
+                        .map_err(|e| Socks5Error::DnsFailed(e.to_string()))?
+                        .next()
+                        .map(|a| a.ip())
+                        .ok_or_else(|| Socks5Error::DnsFailed(format!("no addresses resolved for {domain}")))?
+                };
+                (ip, port)
+            }
+            other => return Err(Socks5Error::ProtocolError(format!("unsupported SOCKS5 reply ATYP 0x{other:02x}"))),
+        };
+
+        if bnd_port == 0 {
+            return Err(Socks5Error::ProtocolError("upstream UDP ASSOCIATE returned port 0".into()));
+        }
+
+        // If upstream returned 0.0.0.0 or :: as BND.ADDR, substitute the TCP peer IP.
+        let effective_ip = if bnd_ip.is_unspecified() {
+            stream.peer_addr()?.ip()
+        } else {
+            bnd_ip
+        };
+
+        Ok((stream, SocketAddr::new(effective_ip, bnd_port)))
     })
     .await
     .map_err(|_| Socks5Error::Timeout)?
