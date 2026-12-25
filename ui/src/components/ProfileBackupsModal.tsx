@@ -43,6 +43,7 @@ export function ProfileBackupsModal({
   const [note, setNote] = useState("");
   const [creating, setCreating] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -78,6 +79,10 @@ export function ProfileBackupsModal({
     if (e.key !== "Escape") return;
     e.preventDefault();
     e.stopImmediatePropagation();
+    if (confirmDeleteId && !busy) {
+      setConfirmDeleteId(null);
+      return;
+    }
     if (confirmRestoreId && !busy) {
       setConfirmRestoreId(null);
       return;
@@ -145,6 +150,7 @@ export function ProfileBackupsModal({
       await api.deleteProfileBackup(profile.id, backupId);
       if (!mountedRef.current) return;
       if (confirmRestoreId === backupId) setConfirmRestoreId(null);
+      if (confirmDeleteId === backupId) setConfirmDeleteId(null);
       await loadBackups();
       onNotify("info", "Снимок удалён", profile.name);
     } catch (err) {
@@ -181,20 +187,32 @@ export function ProfileBackupsModal({
         </Callout>
       )}
 
-      <form onSubmit={(e) => void handleCreate(e)} className="flex items-center gap-2">
-        <input
-          type="text"
-          disabled={busy}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder="Короткая заметка (необязательно)…"
-          maxLength={120}
-          className="hig-input flex-1 rounded-[10px] px-3 py-2 text-[13px]"
-        />
-        <button type="submit" disabled={busy} className="lg-btn-primary lg-btn-md shrink-0">
-          {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5 stroke-[2.3]" />}
-          Сделать снимок
-        </button>
+      <form onSubmit={(e) => void handleCreate(e)} className="space-y-2">
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            disabled={busy || isRunning}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="Короткая заметка (необязательно)…"
+            maxLength={120}
+            className="hig-input flex-1 rounded-[10px] px-3 py-2 text-[13px]"
+          />
+          <button
+            type="submit"
+            disabled={busy || isRunning}
+            title={isRunning ? "Закройте профиль перед созданием снимка" : undefined}
+            className="lg-btn-primary lg-btn-md shrink-0"
+          >
+            {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5 stroke-[2.3]" />}
+            Сделать снимок
+          </button>
+        </div>
+        {isRunning && (
+          <p className="text-[11.5px] text-[var(--warning-text)]">
+            Закройте профиль перед созданием снимка, чтобы вкладки и данные сайтов сохранились целиком.
+          </p>
+        )}
       </form>
 
       {loading ? (
@@ -217,8 +235,10 @@ export function ProfileBackupsModal({
           {backups.map((bk, idx) => {
             const meta = KIND_META[bk.kind];
             const isConfirming = confirmRestoreId === bk.id;
+            const isConfirmingDelete = confirmDeleteId === bk.id;
             const isRestoring = restoringId === bk.id;
             const isDeleting = deletingId === bk.id;
+            const skippedPaths = bk.skipped_paths ?? [];
 
             return (
               <div
@@ -271,32 +291,71 @@ export function ProfileBackupsModal({
                         {bk.note}
                       </p>
                     )}
+
+                    {skippedPaths.length > 0 && (
+                      <p className="inline-flex items-start gap-1 text-[11px] text-[var(--warning-text)] leading-snug">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                        <span>
+                          Пропущены крупные папки (&gt;64 МБ): {skippedPaths.join(", ")} — при откате текущие данные сайтов в них сохранятся.
+                        </span>
+                      </p>
+                    )}
                   </div>
 
                   <div className="shrink-0 flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setConfirmRestoreId(isConfirming ? null : bk.id)}
-                      className="lg-btn-tinted"
-                    >
-                      {isRestoring ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <RotateCcw className="w-3 h-3" />
-                      )}
-                      Откатить
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDelete(bk.id)}
-                      title="Удалить снимок"
-                      aria-label="Удалить снимок"
-                      className="lg-btn-icon hover:!text-[var(--danger-text)] hover:!bg-[var(--danger-soft)]"
-                    >
-                      {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                    </button>
+                    {isConfirmingDelete ? (
+                      <div className="flex items-center gap-1.5 bg-[var(--danger-soft)] px-2.5 py-1 rounded-full">
+                        <span className="text-[11.5px] font-medium text-[var(--danger-text)]">Удалить снимок?</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDelete(bk.id)}
+                          className="lg-btn-danger !h-6 !px-2.5 !text-[11.5px]"
+                        >
+                          {isDeleting ? <Loader2 className="w-3 h-3 animate-spin" /> : "Да"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="lg-btn !h-6 !px-2 !text-[11.5px]"
+                        >
+                          Нет
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            setConfirmRestoreId(isConfirming ? null : bk.id);
+                          }}
+                          className="lg-btn-tinted"
+                        >
+                          {isRestoring ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3 h-3" />
+                          )}
+                          Откатить
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmRestoreId(null);
+                            setConfirmDeleteId(bk.id);
+                          }}
+                          title="Удалить снимок"
+                          aria-label="Удалить снимок"
+                          className="lg-btn-icon hover:!text-[var(--danger-text)] hover:!bg-[var(--danger-soft)]"
+                        >
+                          {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 

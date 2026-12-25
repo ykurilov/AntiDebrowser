@@ -12,7 +12,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import type * as T from "./types";
-import { formatBytes } from "./utils/format";
+import { formatBytes, matchesSavedProxyQuery } from "./utils/format";
 import { proxiesEqual } from "./utils/proxy";
 
 const DEFAULT_SETTINGS: T.AppSettings = {
@@ -350,18 +350,8 @@ export function App() {
   }, [extensions, searchQuery]);
 
   const filteredProxiesCount = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return q
-      ? savedProxies.filter((px) => {
-          const geo = px.last_check?.geo;
-          return (
-            px.name.toLowerCase().includes(q) ||
-            px.scheme.toLowerCase().includes(q) ||
-            px.note.toLowerCase().includes(q) ||
-            (geo?.country_name?.toLowerCase().includes(q) ?? false) ||
-            (geo?.city?.toLowerCase().includes(q) ?? false)
-          );
-        }).length
+    return searchQuery.trim()
+      ? savedProxies.filter((px) => matchesSavedProxyQuery(px, searchQuery)).length
       : savedProxies.length;
   }, [savedProxies, searchQuery]);
 
@@ -520,8 +510,15 @@ export function App() {
       }
       if (outcome.warning) notify("warning", "Часовой пояс прокси не определён", outcome.warning);
       const freshEpoch = syncEpochRef.current;
+      const hadProxyId = Boolean(profilesRef.current.find((p) => p.id === profileId)?.proxy_id);
       const fresh = await api.listProfiles({ include_trashed: true }).catch(() => null);
       if (fresh && syncEpochRef.current === freshEpoch) setProfiles(fresh);
+      const hasProxyId = hadProxyId || Boolean(fresh?.find((p) => p.id === profileId)?.proxy_id);
+      if (hasProxyId) {
+        void api.listSavedProxies().then((sp) => {
+          if (syncEpochRef.current === freshEpoch) setSavedProxies(sp);
+        }).catch(() => {});
+      }
     } catch (err) {
       const msg = formatError(err);
       touchRuntime(profileId);
@@ -550,6 +547,7 @@ export function App() {
     const cloned = await api.cloneProfile(profileId, newName, mode);
     bumpSyncEpoch();
     setProfiles((prev) => [cloned, ...prev]);
+    if (cloned.proxy_id) void api.listSavedProxies().then(setSavedProxies).catch(() => {});
     notify("success", "Профиль клонирован", `${cloned.name} (${mode === "with_session_data" ? "с cookies и сессией" : "новый отпечаток"})`);
   }, [bumpSyncEpoch, notify]);
 

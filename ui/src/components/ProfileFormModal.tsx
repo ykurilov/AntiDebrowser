@@ -310,7 +310,8 @@ export function ProfileFormModal({
     if (!trimmed) {
       parseSeqRef.current += 1; parsedKeyRef.current = null;
       if (isRedactedSavedProxy(baseProxy) && !proxyCleared) {
-        setParsedProxy(baseProxy); setProxyParseErr(null);
+        setParsedProxy(baseProxy ? { ...baseProxy, scheme: defaultScheme } : null);
+        setProxyParseErr(null);
       } else {
         setParsedProxy(null); setProxyParseErr(null);
       }
@@ -338,7 +339,7 @@ export function ProfileFormModal({
 
   const resolveProxy = async (): Promise<T.ProxySpec | null> => {
     const trimmed = proxyRaw.trim();
-    if (!trimmed) return keepingSavedProxy ? baselineProxy : null;
+    if (!trimmed) return keepingSavedProxy && baselineProxy ? { ...baselineProxy, scheme: defaultScheme } : null;
     const key = proxyInputKey(trimmed, defaultScheme);
     if (parsedProxy && parsedKeyRef.current === key) return parsedProxy;
     const seq = ++parseSeqRef.current;
@@ -358,7 +359,7 @@ export function ProfileFormModal({
     setDefaultScheme(scheme);
     const trimmed = proxyRaw.trim();
     if (/^(https?|socks5):\/\//i.test(trimmed)) setProxyRaw(trimmed.replace(/^(https?|socks5):\/\//i, `${scheme}://`));
-    if (!keepingSavedProxy) invalidateProxyCheck();
+    invalidateProxyCheck();
   };
 
   const handleClearProxy = () => {
@@ -371,20 +372,22 @@ export function ProfileFormModal({
 
   const handleSelectProxyMode = (nextMode: "none" | "library" | "manual") => {
     if (nextMode === proxyMode) return;
+    invalidateProxyCheck();
     setProxyMode(nextMode);
     setProxyParseErr(null);
     setSaveToLibOpen(false);
-    if (nextMode === "none") {
-      invalidateProxyCheck();
-    } else if (nextMode === "library") {
+    if (nextMode === "library") {
       const targetId = selectedSavedProxyId || savedProxies[0]?.id || "";
       setSelectedSavedProxyId(targetId);
       const found = savedProxies.find((x) => x.id === targetId);
       setProxyResult(found?.last_check ?? null);
-      setProxyCheckedInModal(false);
-    } else {
-      setProxyResult(editingProfile?.proxy ? editingProfile.last_proxy_check : null);
-      setProxyCheckedInModal(false);
+    } else if (nextMode === "manual") {
+      const sameInline =
+        editingProfile?.proxy &&
+        !proxyCleared &&
+        !proxyRaw.trim() &&
+        defaultScheme === editingProfile.proxy.scheme;
+      setProxyResult(sameInline ? editingProfile.last_proxy_check : null);
     }
   };
 
@@ -452,15 +455,20 @@ export function ProfileFormModal({
 
   const handleCheckProxy = async () => {
     if (!proxyRaw.trim() && !keepingSavedProxy) return;
-    const key = keepingSavedProxy ? "__saved_redacted__" : proxyInputKey(proxyRaw, defaultScheme);
+    const key = keepingSavedProxy ? `__saved_redacted__\n${defaultScheme}` : proxyInputKey(proxyRaw, defaultScheme);
     const seq = ++checkSeqRef.current;
     setCheckingProxy(true); setProxyParseErr(null);
     try {
       if (keepingSavedProxy && editingProfile && baselineProxy) {
-        const { persisted, ...res } = await api.checkProxySpec(null, editingProfile.id);
+        const effectiveSaved: T.ProxySpec = { ...baselineProxy, scheme: defaultScheme };
+        const sameScheme = defaultScheme === baselineProxy.scheme;
+        const { persisted, ...res } = await api.checkProxySpec(
+          sameScheme ? null : effectiveSaved,
+          editingProfile.id,
+        );
         if (seq !== checkSeqRef.current || !mountedRef.current) return;
         checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
-        if (persisted) {
+        if (persisted && sameScheme) {
           onProxyCheckPersisted?.(editingProfile.id, baselineProxy, res);
         }
         if (res.region_changed_from) {
@@ -696,8 +704,11 @@ export function ProfileFormModal({
     try {
       const proxyToSave = proxyMode === "manual" ? await resolveProxy() : null;
       const savedProxyIdToSave = proxyMode === "library" ? selectedSavedProxyId : null;
+      const expectedCheckedKey = keepingSavedProxy
+        ? `__saved_redacted__\n${defaultScheme}`
+        : proxyInputKey(proxyRaw, defaultScheme);
       const checkedResult =
-        proxyMode === "manual" && proxyToSave && proxyCheckedInModal && proxyResult && checkedKeyRef.current === proxyInputKey(proxyRaw, defaultScheme)
+        proxyMode === "manual" && proxyToSave && proxyCheckedInModal && proxyResult && checkedKeyRef.current === expectedCheckedKey
           ? proxyResult : null;
       const pendingTag = tagInput.trim().replace(/^#/, "");
       const finalTags = pendingTag && !tags.includes(pendingTag) ? [...tags, pendingTag] : tags;
@@ -1241,6 +1252,7 @@ export function ProfileFormModal({
                         value={selectedSavedProxyId}
                         disabled={fieldsLocked}
                         onChange={(e) => {
+                          invalidateProxyCheck();
                           const nextId = e.target.value;
                           setSelectedSavedProxyId(nextId);
                           const found = savedProxies.find((x) => x.id === nextId);
@@ -1529,7 +1541,12 @@ export function ProfileFormModal({
 
           {fingerprint && (
             <div className="lg-section-group p-3.5 space-y-2.5">
-              <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Шум и MV3-защита</div>
+              <div className="space-y-0.5">
+                <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Шум и MV3-защита</div>
+                <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+                  На Patched Chromium используется единый встроенный генератор шума по Seed профиля.
+                </p>
+              </div>
               {FP_TOGGLES.map(({ key, label }) => (
                 <SwitchRow
                   key={key}

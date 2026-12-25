@@ -61,8 +61,11 @@ if [[ ! -d "$APP_PATH" || "$APP_PATH" != *.app ]]; then
 fi
 
 resolve_identity() {
-  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-    echo "$APPLE_SIGNING_IDENTITY"
+  local env_id="${APPLE_SIGNING_IDENTITY:-}"
+  env_id="${env_id#"${env_id%%[![:space:]]*}"}"
+  env_id="${env_id%"${env_id##*[![:space:]]}"}"
+  if [[ -n "$env_id" ]]; then
+    echo "$env_id"
     return 0
   fi
 
@@ -87,6 +90,18 @@ resolve_identity() {
 }
 
 IDENTITY="$(resolve_identity)"
+
+if [[ "$REQUIRE_DEV_ID" == true ]]; then
+  if [[ -z "$IDENTITY" || "$IDENTITY" == "-" ]]; then
+    echo "Error: --require-developer-id forbids ad-hoc signing ('-'); provide a valid 'Developer ID Application' identity." >&2
+    exit 1
+  fi
+  if ! security find-identity -v -p codesigning 2>/dev/null | grep -F "Developer ID Application:" | grep -Fq -- "$IDENTITY"; then
+    echo "Error: signing identity '$IDENTITY' is not a valid 'Developer ID Application' certificate in Keychain." >&2
+    exit 1
+  fi
+fi
+
 IS_ADHOC=false
 if [[ "$IDENTITY" == "-" ]]; then
   IS_ADHOC=true
@@ -127,8 +142,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+ENTITLEMENTS_PLIST="$(mktemp "${TMPDIR:-/tmp}/antidebrowser-entitlements.XXXXXX")"
 if [[ "$IS_CHROMIUM" == true ]]; then
-  ENTITLEMENTS_PLIST="$(mktemp /tmp/chromium-entitlements.XXXXXX.plist)"
   cat >"$ENTITLEMENTS_PLIST" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -140,6 +155,21 @@ if [[ "$IS_CHROMIUM" == true ]]; then
   <true/>
   <key>com.apple.security.cs.disable-library-validation</key>
   <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.personal-information.location</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+else
+  cat >"$ENTITLEMENTS_PLIST" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
   <key>com.apple.security.device.audio-input</key>
   <true/>
   <key>com.apple.security.device.camera</key>
@@ -244,12 +274,12 @@ else
     done < <(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f -print0)
 
     if [[ -n "$MAIN_EXEC" && -f "$APP_PATH/Contents/MacOS/$MAIN_EXEC" ]]; then
-      sign_item "$APP_PATH/Contents/MacOS/$MAIN_EXEC"
+      sign_item "$APP_PATH/Contents/MacOS/$MAIN_EXEC" "$ENTITLEMENTS_PLIST"
     fi
   fi
 
-  # 4. Sign the top-level .app bundle
-  sign_item "$APP_PATH"
+  # 4. Sign the top-level .app bundle with device entitlements
+  sign_item "$APP_PATH" "$ENTITLEMENTS_PLIST"
 fi
 
 echo "Verifying signature..."
