@@ -23,7 +23,15 @@ use crate::profile_id::{resolve_existing_profile_dir, ProfileIdError};
 pub const MAX_AUTO_BACKUPS: usize = 7;
 pub const MAX_PRE_RESTORE_BACKUPS: usize = 5;
 pub const AUTO_BACKUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const MAX_OPTIONAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BACKUP_ID_LEN: usize = 128;
+
+/// Directories subject to `MAX_OPTIONAL_DIR_BYTES` in daily `Auto` backups so multi-GB
+/// web apps (e.g. Telegram/WhatsApp IndexedDB) never stall profile startup.
+const SIZE_LIMITED_AUTO_DIRS: &[&str] = &[
+    "Default/IndexedDB",
+    "Default/Local Storage",
+];
 
 /// SQLite databases copied consistently via `rusqlite::backup::Backup` (relative to profile dir).
 const SQLITE_DB_PATHS: &[&str] = &[
@@ -98,6 +106,8 @@ pub enum BackupError {
     CorruptManifest(String),
     #[error("SQLite backup error: {0}")]
     Sqlite(String),
+    #[error("Файл занят запущенным браузером — закройте профиль перед снимком ({0})")]
+    FileLocked(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -278,12 +288,46 @@ fn try_sqlite_online_backup(src: &Path, dst: &Path) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
+fn is_file_locked_io_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn dir_size_exceeds(dir: &Path, max_bytes: u64) -> bool {
+    fn walk(dir: &Path, acc: &mut u64, max_bytes: u64) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if walk(&entry.path(), acc, max_bytes) {
+                    return true;
+                }
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    *acc = acc.saturating_add(meta.len());
+                    if *acc > max_bytes {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    let mut acc = 0u64;
+    walk(dir, &mut acc, max_bytes)
+}
+
 /// Copies a SQLite database consistently via `rusqlite::backup::Backup` (read-only source),
 /// falling back to a plain file copy if the source is not a valid SQLite database.
 fn copy_sqlite_consistent(
     src: &Path,
     payload_root: &Path,
     rel_str: &str,
+    kind: BackupKind,
 ) -> Result<Option<(u64, u64)>, BackupError> {
     let Ok(meta) = fs::symlink_metadata(src) else {
         return Ok(None);
@@ -315,8 +359,22 @@ fn copy_sqlite_consistent(
             );
             let _ = fs::remove_file(&dst);
             let _ = remove_sqlite_sidecars(&dst);
-            let size = copy_file_0600(src, &dst, payload_root, rel)?;
-            Ok(Some((size, 1)))
+            match copy_file_0600(src, &dst, payload_root, rel) {
+                Ok(size) => Ok(Some((size, 1))),
+                Err(io_err) if is_file_locked_io_error(&io_err) => {
+                    if kind == BackupKind::Auto {
+                        tracing::warn!(
+                            src = %src.display(),
+                            error = %io_err,
+                            "skipping locked SQLite file during Auto profile backup"
+                        );
+                        Ok(None)
+                    } else {
+                        Err(BackupError::FileLocked(rel_str.to_owned()))
+                    }
+                }
+                Err(io_err) => Err(BackupError::Io(io_err)),
+            }
         }
     }
 }
@@ -485,6 +543,24 @@ pub fn create_profile_backup_at(
     note: Option<&str>,
     created_at_ms: i64,
 ) -> Result<ProfileBackupInfo, BackupError> {
+    create_profile_backup_with_dir_limit(
+        data_dir,
+        profile_id,
+        kind,
+        note,
+        created_at_ms,
+        MAX_OPTIONAL_DIR_BYTES,
+    )
+}
+
+fn create_profile_backup_with_dir_limit(
+    data_dir: &Path,
+    profile_id: &str,
+    kind: BackupKind,
+    note: Option<&str>,
+    created_at_ms: i64,
+    max_optional_dir_bytes: u64,
+) -> Result<ProfileBackupInfo, BackupError> {
     let profile_dir = resolve_existing_profile_dir(&data_dir.join("profiles"), profile_id)?;
     if !profile_dir.is_dir() {
         return Err(BackupError::EmptyProfile(profile_id.to_owned()));
@@ -511,7 +587,7 @@ pub fn create_profile_backup_at(
     // 1. Consistent SQLite DB copies
     for rel_str in SQLITE_DB_PATHS {
         let src = profile_dir.join(rel_str);
-        if let Some((bytes, files)) = copy_sqlite_consistent(&src, &payload_dir, rel_str)? {
+        if let Some((bytes, files)) = copy_sqlite_consistent(&src, &payload_dir, rel_str, kind)? {
             total_bytes = total_bytes.saturating_add(bytes);
             total_files = total_files.saturating_add(files);
         }
@@ -536,6 +612,18 @@ pub fn create_profile_backup_at(
         let src = profile_dir.join(rel_str);
         let Ok(meta) = fs::symlink_metadata(&src) else { continue };
         if !meta.file_type().is_dir() {
+            continue;
+        }
+        if kind == BackupKind::Auto
+            && SIZE_LIMITED_AUTO_DIRS.contains(rel_str)
+            && dir_size_exceeds(&src, max_optional_dir_bytes)
+        {
+            tracing::warn!(
+                profile_id,
+                dir = rel_str,
+                limit_bytes = max_optional_dir_bytes,
+                "skipping oversized directory in daily Auto backup"
+            );
             continue;
         }
         let rel = Path::new(rel_str);
@@ -1129,5 +1217,91 @@ mod tests {
             .purge_trashed_profile(&created.id, &tmp.0.join("profiles"), false)
             .unwrap();
         assert!(!bk_root.exists(), "backups/<profile_id> must be removed on purge_profile");
+    }
+
+    #[test]
+    fn auto_backup_skips_oversized_indexeddb_and_local_storage_but_manual_keeps_them() {
+        let tmp = TempDir::new("dir-limit");
+        let prof_id = "p_dirlimit001";
+        let prof = seed_rich_profile(&tmp.0, prof_id);
+        std::fs::write(
+            prof.join("Default/IndexedDB/https_example.com/big.ldb"),
+            vec![0x42; 2048],
+        )
+        .unwrap();
+        std::fs::write(
+            prof.join("Default/Local Storage/leveldb/big.log"),
+            vec![0x43; 2048],
+        )
+        .unwrap();
+
+        let auto_info = create_profile_backup_with_dir_limit(
+            &tmp.0,
+            prof_id,
+            BackupKind::Auto,
+            None,
+            1_700_000_000_000,
+            1024,
+        )
+        .unwrap();
+        let auto_payload = tmp.0.join("backups").join(prof_id).join(&auto_info.id).join("payload");
+        assert!(!auto_payload.join("Default/IndexedDB").exists());
+        assert!(!auto_payload.join("Default/Local Storage").exists());
+        assert!(auto_payload.join("Default/Sessions/Session_1337").is_file());
+
+        let manual_info = create_profile_backup_with_dir_limit(
+            &tmp.0,
+            prof_id,
+            BackupKind::Manual,
+            Some("full"),
+            1_700_000_001_000,
+            1024,
+        )
+        .unwrap();
+        let manual_payload = tmp.0.join("backups").join(prof_id).join(&manual_info.id).join("payload");
+        assert!(manual_payload.join("Default/IndexedDB/https_example.com/big.ldb").is_file());
+        assert!(manual_payload.join("Default/Local Storage/leveldb/big.log").is_file());
+    }
+
+    #[test]
+    fn locked_sqlite_file_returns_friendly_error_on_manual_and_skips_on_auto() {
+        assert!(is_file_locked_io_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(is_file_locked_io_error(&io::Error::from_raw_os_error(32)));
+        assert!(is_file_locked_io_error(&io::Error::from_raw_os_error(33)));
+        assert!(!is_file_locked_io_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = TempDir::new("locked-cookies");
+            let prof_id = "p_locked00001";
+            let prof = seed_rich_profile(&tmp.0, prof_id);
+            let cookies = prof.join("Default/Cookies");
+            std::fs::write(&cookies, b"not-sqlite-and-locked").unwrap();
+            std::fs::set_permissions(&cookies, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip chmod-based check if running as root (uid 0 can still read 0o000 files).
+            let unreadable = std::fs::read(&cookies).is_err();
+            if unreadable {
+                let err = create_profile_backup(&tmp.0, prof_id, BackupKind::Manual, None)
+                    .expect_err("manual backup must fail with friendly FileLocked error");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("Файл занят запущенным браузером — закройте профиль перед снимком"),
+                    "unexpected error message: {msg}"
+                );
+
+                let auto_info = create_profile_backup(&tmp.0, prof_id, BackupKind::Auto, None)
+                    .expect("auto backup must softly skip locked Cookies file");
+                assert!(!auto_info.has_cookies);
+            }
+            let _ = std::fs::set_permissions(&cookies, std::fs::Permissions::from_mode(0o600));
+        }
     }
 }

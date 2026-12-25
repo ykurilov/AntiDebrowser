@@ -155,6 +155,7 @@ impl From<BackupError> for CommandError {
             BackupError::EmptyProfile(_) => "У профиля ещё нет сохранённых данных для снимка — сначала откройте его хотя бы один раз".into(),
             BackupError::CorruptManifest(d) => format!("Повреждён манифест снимка: {d}"),
             BackupError::Sqlite(d) => format!("Ошибка резервного копирования базы SQLite: {d}"),
+            BackupError::FileLocked(_) => "Файл занят запущенным браузером — закройте профиль перед снимком".into(),
             BackupError::Io(e) => format!("Ошибка файловой системы при работе со снимком: {e}"),
         })
     }
@@ -404,28 +405,33 @@ pub(crate) async fn restore_profile_backup_impl(
     }
     backup::validate_backup_id(backup_id)?;
 
+    const MAX_STOP_ATTEMPTS: usize = 5;
     let mut stopped_running_profile = false;
     let lock = state.launcher.get_profile_lock(profile_id);
-    let _guard = loop {
+    let mut acquired_guard = None;
+    for attempt in 0..MAX_STOP_ATTEMPTS {
+        state.launcher.wait_for_cache_clear(profile_id).await;
         if state.launcher.is_profile_busy(profile_id).await {
             let outcome = state.launcher.stop_profile(profile_id, false).await?;
             if outcome.closed {
                 stopped_running_profile = true;
             }
+            state.launcher.wait_for_cache_clear(profile_id).await;
         }
         let guard = lock.lock().await;
-        if state.launcher.is_profile_busy(profile_id).await {
-            drop(guard);
-            let outcome = state.launcher.stop_profile(profile_id, false).await?;
-            if outcome.closed {
-                stopped_running_profile = true;
-            }
-            continue;
+        state.launcher.wait_for_cache_clear(profile_id).await;
+        if !state.launcher.is_profile_busy(profile_id).await {
+            acquired_guard = Some(guard);
+            break;
         }
-        break guard;
-    };
-
-    state.launcher.wait_for_cache_clear(profile_id).await;
+        drop(guard);
+        if attempt + 1 < MAX_STOP_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    }
+    let _guard = acquired_guard.ok_or_else(|| {
+        CommandError::msg("Профиль сейчас занят или запускается, повторите откат")
+    })?;
 
     let data_dir = state.data_dir.clone();
     let pid = profile_id.to_owned();

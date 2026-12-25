@@ -670,10 +670,10 @@ impl Launcher {
         } else {
             self.allocate_debug_port()?
         };
-        let (relay, warning, effective_headless, spec) = {
+        let (relay, launched_proxy, warning, effective_headless, spec) = {
             let mut prepared = None;
             for prepare_attempt in 0..2 {
-                let (relay, exit_ip, warning) = match self
+                let (relay, launched_proxy, exit_ip, warning) = match self
                     .start_relay_and_sync_geoip_cancel(profile_id, &mut profile, &options, &launch_cancel)
                     .await
                 {
@@ -746,14 +746,6 @@ impl Launcher {
                     self.release_debug_port(debug_port);
                     return Err(LauncherError::LaunchFailed("Настройка защиты профиля от ИИ-агентов изменилась во время запуска; повторите запуск".into()));
                 }
-                let current_proxy = match resolve_effective_proxy(&self.inner.store, &profile) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        if let Some(r) = relay { r.close(); }
-                        self.release_debug_port(debug_port);
-                        return Err(LauncherError::Store(err));
-                    }
-                };
                 let fresh_proxy = match resolve_effective_proxy(&self.inner.store, &fresh) {
                     Ok(p) => p,
                     Err(err) => {
@@ -763,7 +755,7 @@ impl Launcher {
                     }
                 };
                 let proxy_changed = fresh_proxy.as_ref().map(proxy_identity_key)
-                    != current_proxy.as_ref().map(proxy_identity_key);
+                    != launched_proxy.as_ref().map(proxy_identity_key);
                 let fp_or_webrtc_changed = fresh.fingerprint != profile.fingerprint
                     || fresh.webrtc_policy != profile.webrtc_policy;
                 if proxy_changed || fp_or_webrtc_changed {
@@ -793,7 +785,7 @@ impl Launcher {
                 } else {
                     (effective_headless, spec)
                 };
-                prepared = Some((relay, warning, effective_headless, spec));
+                prepared = Some((relay, launched_proxy, warning, effective_headless, spec));
                 break;
             }
             match prepared {
@@ -846,10 +838,9 @@ impl Launcher {
         let binary_sha256 = runtime.sha256.clone().or_else(|| compute_file_sha256(&spec.program).ok()).unwrap_or_default();
         let loaded_extension_ids = profile.extensions.clone();
         let launched_fingerprint = profile.fingerprint.clone();
-        let effective_launch_proxy = resolve_effective_proxy(&self.inner.store, &profile)?;
         let persona_digest = compute_persona_digest(
             &profile.fingerprint,
-            effective_launch_proxy.as_ref(),
+            launched_proxy.as_ref(),
             profile.webrtc_policy,
             &profile.extensions,
         );
@@ -858,7 +849,7 @@ impl Launcher {
             binary_path: spec.program.to_string_lossy().into_owned(), binary_sha256,
             user_data_dir: user_data_dir.to_string_lossy().into_owned(),
             persona_digest: persona_digest.clone(),
-            persona_json: launch_persona_json_with_extensions(&profile.fingerprint, effective_launch_proxy.as_ref(), &loaded_extension_ids),
+            persona_json: launch_persona_json_with_extensions(&profile.fingerprint, launched_proxy.as_ref(), &loaded_extension_ids),
             headless: effective_headless,
         };
         if let Err(err) = self.inner.store.upsert_launch(&provisional) {
@@ -2146,7 +2137,7 @@ impl Launcher {
         profile_id: &str,
         profile: &mut Profile,
         options: &LaunchOptions,
-    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
+    ) -> Result<(Option<ProxyRelayHandle>, Option<ProxySpec>, Option<String>, Option<String>), LauncherError> {
         let cancel = self.current_shutdown_token().child_token();
         self.start_relay_and_sync_geoip_with(profile_id, profile, options, GEOIP_LAUNCH_TIMEOUT, &GeoIpEndpoints::default(), &cancel).await
     }
@@ -2157,7 +2148,7 @@ impl Launcher {
         profile: &mut Profile,
         options: &LaunchOptions,
         launch_cancel: &CancellationToken,
-    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
+    ) -> Result<(Option<ProxyRelayHandle>, Option<ProxySpec>, Option<String>, Option<String>), LauncherError> {
         self.start_relay_and_sync_geoip_with(profile_id, profile, options, GEOIP_LAUNCH_TIMEOUT, &GeoIpEndpoints::default(), launch_cancel).await
     }
 
@@ -2169,7 +2160,7 @@ impl Launcher {
         geoip_timeout: Duration,
         endpoints: &GeoIpEndpoints,
         launch_cancel: &CancellationToken,
-    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
+    ) -> Result<(Option<ProxyRelayHandle>, Option<ProxySpec>, Option<String>, Option<String>), LauncherError> {
         for attempt in 0..2 {
             if let Some(err) = self.launch_cancel_error(launch_cancel) {
                 return Err(err);
@@ -2221,10 +2212,10 @@ impl Launcher {
                     continue;
                 }
                 *profile = fresh;
-                return Ok((relay, saved_ip, None));
+                return Ok((relay, effective_proxy, saved_ip, None));
             }
             let (Some(launch_proxy), Some(rh)) = (effective_proxy, relay.as_ref()) else {
-                return Ok((relay, saved_ip, None));
+                return Ok((relay, None, saved_ip, None));
             };
 
             let (key, url) = (proxy_identity_key(&launch_proxy), rh.local_proxy_url());
@@ -2287,11 +2278,11 @@ impl Launcher {
             let Some(geo) = geo_opt else {
                 tracing::warn!(profile_id, "Auto-GeoIP lookup failed or timed out during launch");
                 let fresh_saved_ip = effective_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
-                return Ok((relay, fresh_saved_ip, geoip_fallback_warning(true, false)));
+                return Ok((relay, Some(launch_proxy), fresh_saved_ip, geoip_fallback_warning(true, false)));
             };
             let exit_ip = geo.ip.clone();
             self.apply_launch_geoip(profile_id, profile, &launch_proxy, geo, options.sync_geoip);
-            return Ok((relay, Some(exit_ip), geoip_fallback_warning(true, true)));
+            return Ok((relay, Some(launch_proxy), Some(exit_ip), geoip_fallback_warning(true, true)));
         }
         Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into()))
     }
@@ -3459,7 +3450,7 @@ mod tests {
             ipv6_fallback_url: "http://geo.invalid/6".into(), ipv6_fallback_timeout: Duration::from_millis(200),
         };
         let mut p_mut_copy = p_geo_mut.clone();
-        let (relay_after, _ip, warn_after) = launcher
+        let (relay_after, launched_proxy_after, _ip, warn_after) = launcher
             .start_relay_and_sync_geoip_with(
                 &p_geo_mut.id,
                 &mut p_mut_copy,
@@ -3470,7 +3461,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(relay_after.is_none() && p_mut_copy.proxy.is_none() && warn_after.is_none(), "proxy removal during GeoIP timeout must drop relay instead of keeping stale proxy");
+        assert!(relay_after.is_none() && launched_proxy_after.is_none() && p_mut_copy.proxy.is_none() && warn_after.is_none(), "proxy removal during GeoIP timeout must drop relay instead of keeping stale proxy");
         geo_srv.abort();
 
         // Item 7: stop_all_graceful immediately cancels start_profile waiting inside wait_for_cdp_ready
@@ -3610,8 +3601,8 @@ mod tests {
         // Simulate concurrent clear_proxy before start_relay_and_sync_geoip runs
         let p_nogeo_id = p_nogeo.id.clone();
         store.update_profile(&p_nogeo_id, ProfileUpdateInput { clear_proxy: true, ..Default::default() }).unwrap();
-        let (relay_res, _, _) = launcher.start_relay_and_sync_geoip(&p_nogeo_id, &mut p_nogeo, &LaunchOptions::default()).await.unwrap();
-        assert!(relay_res.is_none() && p_nogeo.proxy.is_none(), "must reload fresh profile before starting relay even when GeoIP is skipped");
+        let (relay_res, launched_proxy_res, _, _) = launcher.start_relay_and_sync_geoip(&p_nogeo_id, &mut p_nogeo, &LaunchOptions::default()).await.unwrap();
+        assert!(relay_res.is_none() && launched_proxy_res.is_none() && p_nogeo.proxy.is_none(), "must reload fresh profile before starting relay even when GeoIP is skipped");
 
         // 9a. External exit watcher requires 3 consecutive Dead checks and resets on alive child / non-Dead
         let mut streak = 0u32;
@@ -3725,7 +3716,7 @@ mod tests {
         match res_q {
             Err(LauncherError::ProxyQuarantined { .. }) => {}
             Err(other) => panic!("expected ProxyQuarantined when proxy_error appears during GeoIP timeout, got Err({other:?})"),
-            Ok((relay, ip, warn)) => {
+            Ok((relay, _proxy, ip, warn)) => {
                 if let Some(r) = relay { r.close(); }
                 panic!("expected ProxyQuarantined when proxy_error appears during GeoIP timeout, got Ok(ip={ip:?}, warn={warn:?})");
             }
@@ -5371,22 +5362,23 @@ mod tests {
         // 1. WebRTC enforces DisableNonProxiedUdp even when proxy is only referenced via proxy_id
         assert_eq!(effective_webrtc_policy(&prof), WebRtcPolicy::DisableNonProxiedUdp);
 
-        // 2. Launcher starts local relay for saved proxy referenced by proxy_id
+        // 2. Launcher starts local relay for saved proxy referenced by proxy_id and returns exact launched ProxySpec
         let prof_id = prof.id.clone();
-        let (relay, _ip, _warn) = launcher
+        let (relay, launched_proxy, _ip, _warn) = launcher
             .start_relay_and_sync_geoip(&prof_id, &mut prof, &LaunchOptions::default())
             .await
             .unwrap();
         let relay = relay.expect("relay must start for profile with saved proxy_id");
         assert!(relay.port() > 0);
+        let launched_proxy = launched_proxy.expect("launched_proxy must be returned when relay starts");
+        assert_eq!(launched_proxy.port, 18080);
         relay.close();
 
         // 3. Persona JSON never contains saved proxy password
-        let effective = resolve_effective_proxy(&store, &prof).unwrap();
-        let persona_json = launch_persona_json_with_extensions(&prof.fingerprint, effective.as_ref(), &prof.extensions);
+        let persona_json = launch_persona_json_with_extensions(&prof.fingerprint, Some(&launched_proxy), &prof.extensions);
         assert!(!persona_json.contains("ULTRA_SECRET_LIB_PW"));
 
-        // 4. Updating saved proxy host/port changes persona_digest (triggers needs_restart)
+        // 4. Updating saved proxy host/port changes persona_digest and diverges from launched_proxy
         let digest_before = launcher.persona_digest(&prof);
         store
             .update_saved_proxy(
@@ -5405,6 +5397,12 @@ mod tests {
                 },
             )
             .unwrap();
+        let fresh_proxy = resolve_effective_proxy(&store, &prof).unwrap();
+        assert_ne!(
+            fresh_proxy.as_ref().map(proxy_identity_key),
+            Some(proxy_identity_key(&launched_proxy)),
+            "concurrent saved_proxy edit must be detected against the actual launched_proxy"
+        );
         let digest_after = launcher.persona_digest(&prof);
         assert_ne!(digest_before, digest_after);
     }

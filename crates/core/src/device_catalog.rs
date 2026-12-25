@@ -271,40 +271,40 @@ const CATALOG: &[DeviceProfile] = &[
     win("HP EliteDesk 800 G6 (UHD 630)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E92) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Lenovo ThinkCentre M70q (UHD 630)", 4, "10.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00009BC5) Direct3D11 vs_5_0 ps_5_0, D3D11)", 6, 8, 1600, 900, 40, 1.0),
     win("Acer Aspire 5 (UHD Graphics)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics (0x00009A78) Direct3D11 vs_5_0 ps_5_0, D3D11)", 4, 4, 1366, 768, 48, 1.0),
-    win("ASUS VivoBook 15 (UHD Graphics)", 7, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A8) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1920, 1080, 48, 1.25),
+    win("ASUS VivoBook 15 (UHD Graphics)", 7, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A8) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1536, 864, 48, 1.25),
     win("Dell OptiPlex 7000 (UHD 730)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 730 (0x00004692) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1920, 1080, 48, 1.0),
     win("HP ProDesk 400 G9 (UHD 730)", 5, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 730 (0x00004692) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 2560, 1440, 48, 1.0),
     win("Lenovo IdeaCentre 5 (UHD 750)", 4, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 750 (0x00004C8A) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Dell Precision 3660 (UHD 770)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Intel Core i7-13700 Desktop (UHD 770)", 5, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x0000A780) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 1920, 1080, 48, 1.0),
     win("Dell XPS 13 9315 (Iris Xe)", 10, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
-    win("Lenovo ThinkPad X1 Carbon Gen 10 (Iris Xe)", 9, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.25),
-    win("HP EliteBook 840 G9 (Iris Xe)", 8, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.5),
+    win("Lenovo ThinkPad X1 Carbon Gen 10 (Iris Xe)", 9, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
+    win("HP EliteBook 840 G9 (Iris Xe)", 8, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
     win("Dell Latitude 5430 (Iris Xe, Win10)", 7, "10.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 40, 1.25),
-    win("Lenovo IdeaPad 5 (Iris Xe 11th Gen)", 9, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1920, 1080, 48, 1.25),
+    win("Lenovo IdeaPad 5 (Iris Xe 11th Gen)", 9, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1536, 864, 48, 1.25),
     win("Acer Swift 3 (Iris Xe 11th Gen)", 7, "10.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1536, 864, 40, 1.25),
     win("HP Pavilion 15 (Iris Xe, 4GB)", 4, "10.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 4, 1366, 768, 40, 1.0),
-    win("ASUS Zenbook 14 (Iris Xe 13th Gen)", 9, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.5),
-    win("Surface Laptop 5 (Iris Xe)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.5),
+    win("ASUS Zenbook 14 (Iris Xe 13th Gen)", 9, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
+    win("Surface Laptop 5 (Iris Xe)", 6, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1280, 720, 48, 1.5),
     win("HP Spectre x360 14 (Iris Xe 13th Gen)", 6, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 2560, 1440, 48, 1.5),
-    win("Lenovo Yoga 7i (Iris Xe 13th Gen)", 7, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.25),
+    win("Lenovo Yoga 7i (Iris Xe 13th Gen)", 7, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
     win("Dell Inspiron 15 3530 (Iris Xe)", 8, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
-    win("ASUS Zenbook 14 OLED (Intel Arc)", 7, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) Graphics (0x00007D55) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.5),
+    win("ASUS Zenbook 14 OLED (Intel Arc)", 7, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) Graphics (0x00007D55) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1200, 48, 1.5),
     win("ThinkPad X1 Carbon Gen 12 (Intel Arc)", 6, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) Graphics (0x00007D55) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
     win("Custom PC (Intel Arc A750)", 3, "15.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) A750 Graphics (0x000056A1) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 2560, 1440, 48, 1.0),
-    win("Custom PC (Intel Arc A770)", 2, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics (0x000056A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.25),
+    win("Custom PC (Intel Arc A770)", 2, "19.0.0", V_INTEL, "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics (0x000056A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2048, 1152, 48, 1.25),
 
     // =========================================================================
     // Windows — AMD Radeon iGPU & Discrete RX 6000/7000 (24)
     // =========================================================================
-    win("Lenovo IdeaPad 3 (Radeon Vega 8)", 7, "10.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.25),
+    win("Lenovo IdeaPad 3 (Radeon Vega 8)", 7, "10.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 40, 1.25),
     win("HP 15s (Ryzen 5, Radeon Vega 8, 4GB)", 4, "10.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) Vega 8 Graphics (0x000015D8) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 4, 1366, 768, 40, 1.0),
     win("Acer Aspire 5 AMD (Radeon Graphics)", 6, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) Graphics (0x0000164C) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
-    win("ThinkPad T14 Gen 3 AMD (Radeon 680M)", 7, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) 680M (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.25),
-    win("ASUS Zenbook S 13 (Radeon 680M)", 5, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) 680M (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.5),
-    win("Lenovo Yoga Pro 7 AMD (Radeon 780M)", 8, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.5),
-    win("Framework Laptop 13 AMD (Radeon 780M)", 5, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.5),
-    win("HP EliteBook 845 G10 (Radeon 780M)", 6, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.25),
+    win("ThinkPad T14 Gen 3 AMD (Radeon 680M)", 7, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) 680M (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
+    win("ASUS Zenbook S 13 (Radeon 680M)", 5, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon(TM) 680M (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1200, 48, 1.5),
+    win("Lenovo Yoga Pro 7 AMD (Radeon 780M)", 8, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1200, 48, 1.5),
+    win("Framework Laptop 13 AMD (Radeon 780M)", 5, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1280, 720, 48, 1.5),
+    win("HP EliteBook 845 G10 (Radeon 780M)", 6, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
     win("Mini PC Ryzen 7 7840HS (Radeon 780M)", 5, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (Radeon RX 6600, FHD)", 8, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (Radeon RX 6600, Win10)", 5, "10.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.0),
@@ -312,55 +312,55 @@ const CATALOG: &[DeviceProfile] = &[
     win("Gaming PC (Radeon RX 6700 XT, FHD)", 6, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6700 XT (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (Radeon RX 6700 XT, QHD)", 7, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6700 XT (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (Radeon RX 6800 XT)", 4, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6800 XT (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
-    win("Gaming PC (Radeon RX 6800 XT, 4K)", 2, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6800 XT (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 3840, 2160, 48, 1.5),
+    win("Gaming PC (Radeon RX 6800 XT, 4K)", 2, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 6800 XT (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.5),
     win("Gaming PC (Radeon RX 7600)", 6, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7600 (0x00007480) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (Radeon RX 7700 XT)", 5, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7700 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (Radeon RX 7800 XT, QHD)", 6, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7800 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
-    win("Gaming PC (Radeon RX 7800 XT, 125%)", 4, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7800 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.25),
+    win("Gaming PC (Radeon RX 7800 XT, 125%)", 4, "15.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7800 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2048, 1152, 48, 1.25),
     win("Workstation (Radeon RX 7900 XT)", 3, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7900 XT (0x0000744C) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Workstation (Radeon RX 7900 XTX, QHD)", 3, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7900 XTX (0x0000744C) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.0),
-    win("Workstation (Radeon RX 7900 XTX, 4K)", 2, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7900 XTX (0x0000744C) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 3840, 2160, 48, 1.5),
+    win("Workstation (Radeon RX 7900 XTX, 4K)", 2, "19.0.0", V_AMD, "ANGLE (AMD, AMD Radeon RX 7900 XTX (0x0000744C) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.5),
     win("Office Desktop (Radeon RX 580, Win10)", 4, "10.0.0", V_AMD, "ANGLE (AMD, Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.0),
 
     // =========================================================================
     // Windows — NVIDIA GTX 16xx & RTX 20xx/30xx/40xx (36)
     // =========================================================================
-    win("Acer Nitro 5 (GTX 1650)", 7, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F91) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1920, 1080, 40, 1.25),
+    win("Acer Nitro 5 (GTX 1650)", 7, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F91) Direct3D11 vs_5_0 ps_5_0, D3D11)", 8, 8, 1536, 864, 40, 1.25),
     win("HP Pavilion Gaming (GTX 1650, Win11)", 6, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
-    win("Lenovo IdeaPad Gaming 3 (GTX 1650 Ti)", 5, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Ti (0x00001F95) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.25),
+    win("Lenovo IdeaPad Gaming 3 (GTX 1650 Ti)", 5, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Ti (0x00001F95) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 40, 1.25),
     win("Gaming PC (GTX 1660 SUPER, Win10)", 7, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x000021C4) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.0),
     win("Gaming PC (GTX 1660 SUPER, Win11)", 6, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x000021C4) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
-    win("ASUS TUF Gaming (GTX 1660 Ti)", 5, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002191) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.25),
+    win("ASUS TUF Gaming (GTX 1660 Ti)", 5, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002191) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 40, 1.25),
     win("Gaming PC (RTX 2060, Win10)", 6, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 2060 (0x00001F08) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.0),
     win("Gaming PC (RTX 2060, Win11)", 6, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 2060 (0x00001F08) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (RTX 2070 SUPER)", 4, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 2070 SUPER (0x00001E84) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
-    win("HP Victus 15 (RTX 3050 Laptop)", 8, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Laptop GPU (0x000025A2) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.25),
-    win("Dell XPS 15 9520 (RTX 3050 Ti Laptop)", 5, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Ti Laptop GPU (0x000025A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 20, 8, 1920, 1080, 48, 1.5),
+    win("HP Victus 15 (RTX 3050 Laptop)", 8, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Laptop GPU (0x000025A2) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
+    win("Dell XPS 15 9520 (RTX 3050 Ti Laptop)", 5, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Ti Laptop GPU (0x000025A0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 20, 8, 1920, 1200, 48, 1.5),
     win("Gaming PC (RTX 3060, FHD)", 12, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (RTX 3060, QHD)", 8, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (RTX 3060, Win10)", 7, "10.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 40, 1.0),
-    win("Lenovo Legion 5 (RTX 3060 Laptop)", 9, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Laptop GPU (0x00002520) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.25),
+    win("Lenovo Legion 5 (RTX 3060 Laptop)", 9, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Laptop GPU (0x00002520) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
     win("Gaming PC (RTX 3060 Ti, FHD)", 8, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x00002489) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (RTX 3060 Ti, QHD)", 7, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x00002489) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (RTX 3070, QHD)", 8, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x00002484) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("ASUS ROG Zephyrus G15 (RTX 3070 Laptop)", 5, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Laptop GPU (0x0000249D) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.5),
     win("Gaming PC (RTX 3080, QHD)", 5, "15.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
-    win("Gaming PC (RTX 3080, 4K)", 3, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", 20, 8, 3840, 2160, 48, 1.5),
-    win("Acer Nitro V 15 (RTX 4050 Laptop)", 7, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.25),
+    win("Gaming PC (RTX 3080, 4K)", 3, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", 20, 8, 2560, 1440, 48, 1.5),
+    win("Acer Nitro V 15 (RTX 4050 Laptop)", 7, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1536, 864, 48, 1.25),
     win("Gaming PC (RTX 4060, FHD)", 12, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)", 12, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (RTX 4060, QHD)", 9, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
-    win("Lenovo LOQ 15 (RTX 4060 Laptop)", 10, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.25),
+    win("Lenovo LOQ 15 (RTX 4060 Laptop)", 10, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1536, 864, 48, 1.25),
     win("ASUS ROG Zephyrus G14 (RTX 4060 Laptop)", 7, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.5),
     win("Gaming PC (RTX 4060 Ti, FHD)", 7, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Ti (0x00002803) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 1920, 1080, 48, 1.0),
     win("Gaming PC (RTX 4070, QHD)", 9, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Lenovo Legion Pro 5 (RTX 4070 Laptop)", 6, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Laptop GPU (0x00002820) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.5),
     win("Gaming PC (RTX 4070 SUPER, QHD)", 8, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 SUPER (0x00002783) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.0),
     win("Gaming PC (RTX 4070 Ti, QHD)", 5, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Ti (0x00002782) Direct3D11 vs_5_0 ps_5_0, D3D11)", 20, 8, 2560, 1440, 48, 1.0),
-    win("Gaming PC (RTX 4070 Ti SUPER, 4K)", 4, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Ti SUPER (0x00002705) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 3840, 2160, 48, 1.5),
+    win("Gaming PC (RTX 4070 Ti SUPER, 4K)", 4, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Ti SUPER (0x00002705) Direct3D11 vs_5_0 ps_5_0, D3D11)", 16, 8, 2560, 1440, 48, 1.5),
     win("Workstation (RTX 4080, QHD)", 4, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4080 (0x00002704) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.0),
-    win("Workstation (RTX 4080 SUPER, 4K)", 3, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4080 SUPER (0x00002702) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 3840, 2160, 48, 2.0),
+    win("Workstation (RTX 4080 SUPER, 4K)", 3, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4080 SUPER (0x00002702) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 1920, 1080, 48, 2.0),
     win("Creator PC (RTX 4090, QHD)", 2, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.0),
-    win("Creator PC (RTX 4090, 4K)", 2, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 3840, 2160, 48, 1.5),
+    win("Creator PC (RTX 4090, 4K)", 2, "19.0.0", V_NVIDIA, "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)", 24, 8, 2560, 1440, 48, 1.5),
 
     // =========================================================================
     // Linux — Desktop & Laptop (12)
@@ -541,6 +541,105 @@ mod tests {
                 d.model_label,
                 d.scale_factor
             );
+
+            // Physical display resolution invariants: CSS * scale_factor must match real monitors
+            let phys_w = (f64::from(d.screen_width) * d.scale_factor).round() as u32;
+            let phys_h = (f64::from(d.screen_height) * d.scale_factor).round() as u32;
+            match d.os {
+                PlatformOs::MacOs => {
+                    assert!(
+                        phys_w <= 5120 && phys_h <= 2880,
+                        "macOS '{}' physical resolution {}x{} exceeds 5K (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                    assert!(
+                        matches!(
+                            (phys_w, phys_h),
+                            (1920, 1080)
+                                | (2880, 1800)
+                                | (2940, 1912)
+                                | (3024, 1964)
+                                | (3360, 2100)
+                                | (3456, 2234)
+                                | (3584, 2240)
+                                | (3840, 2160)
+                                | (4096, 2560)
+                                | (4112, 2658)
+                                | (4480, 2520)
+                                | (5120, 2880)
+                        ),
+                        "macOS '{}' non-standard physical resolution {}x{} (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                }
+                PlatformOs::Windows => {
+                    assert!(
+                        phys_w <= 3840 && phys_h <= 2160,
+                        "Windows '{}' physical resolution {}x{} exceeds 4K (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                    assert!(
+                        matches!(
+                            (phys_w, phys_h),
+                            (1366, 768)
+                                | (1600, 900)
+                                | (1920, 1080)
+                                | (1920, 1200)
+                                | (2560, 1440)
+                                | (2560, 1600)
+                                | (2880, 1800)
+                                | (3840, 2160)
+                        ),
+                        "Windows '{}' non-standard physical resolution {}x{} (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                }
+                PlatformOs::Linux => {
+                    assert!(
+                        phys_w <= 3840 && phys_h <= 2160,
+                        "Linux '{}' physical resolution {}x{} exceeds 4K (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                    assert!(
+                        matches!(
+                            (phys_w, phys_h),
+                            (1366, 768) | (1920, 1080) | (1920, 1200) | (2560, 1440) | (3840, 2160)
+                        ),
+                        "Linux '{}' non-standard physical resolution {}x{} (CSS {}x{} @ {})",
+                        d.model_label,
+                        phys_w,
+                        phys_h,
+                        d.screen_width,
+                        d.screen_height,
+                        d.scale_factor
+                    );
+                }
+            }
 
             match d.os {
                 PlatformOs::MacOs => {

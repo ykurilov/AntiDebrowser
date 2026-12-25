@@ -348,6 +348,7 @@ impl Store {
         if let Some(notes) = patch.notes { p.notes = notes; }
 
         let had_any_proxy = p.proxy.is_some() || p.proxy_id.is_some();
+        let has_patch_proxy_id = patch.proxy_id.is_some();
         if patch.clear_proxy_id {
             p.proxy_id = None;
         } else if let Some(raw_pid) = patch.proxy_id {
@@ -375,6 +376,9 @@ impl Store {
                 if patch.proxy_error.is_none() { p.proxy_error = None; }
             }
         } else if let Some(mut proxy) = patch.proxy {
+            if !has_patch_proxy_id {
+                p.proxy_id = None;
+            }
             proxy.has_password = !proxy.password.is_empty() || proxy.has_password;
             let new_key = proxy_identity_key(&proxy);
             if p.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(new_key.as_str()) {
@@ -997,10 +1001,16 @@ impl Store {
             if spec.port == 0 {
                 return Err(StoreError::InvalidInput("proxy port must be in 1..=65535".to_owned()));
             }
-            if spec.password.is_empty() && (input.keep_existing_password || spec.has_password) {
-                spec.password = existing.spec.password.clone();
+            if spec.username.trim().is_empty() {
+                spec.username.clear();
+                spec.password = RedactedString::default();
+                spec.has_password = false;
+            } else {
+                if spec.password.is_empty() && (input.keep_existing_password || spec.has_password) {
+                    spec.password = existing.spec.password.clone();
+                }
+                spec.has_password = !spec.password.is_empty();
             }
-            spec.has_password = !spec.password.is_empty();
             existing.spec = spec;
         }
 
@@ -2905,6 +2915,65 @@ mod tests {
             .unwrap();
         assert_eq!(p2_updated.proxy_id.as_deref(), Some(created_view.id.as_str()));
         assert!(p2_updated.proxy.is_none());
+
+        // Switch p2 back to inline proxy via update_profile without setting proxy_id -> clears proxy_id
+        let p2_inline = store
+            .update_profile(
+                &p2.id,
+                ProfileUpdateInput {
+                    proxy: Some(ProxySpec {
+                        scheme: ProxyScheme::Http,
+                        host: "inline-override.example.com".into(),
+                        port: 8888,
+                        username: String::new(),
+                        password: RedactedString::default(),
+                        has_password: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p2_inline.proxy_id, None, "setting inline proxy without proxy_id must clear stale proxy_id");
+        assert_eq!(
+            resolve_effective_proxy(&store, &p2_inline).unwrap().unwrap().host,
+            "inline-override.example.com"
+        );
+
+        // Switch p2 back to library proxy so usage_count test below sees both profiles
+        let p2_relinked = store
+            .update_profile(
+                &p2.id,
+                ProfileUpdateInput {
+                    proxy_id: Some(created_view.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p2_relinked.proxy_id.as_deref(), Some(created_view.id.as_str()));
+
+        // Clearing username in update_saved_proxy resets password & has_password even with keep_existing_password=true
+        let cleared_auth_view = store
+            .update_saved_proxy(
+                &created_view.id,
+                SavedProxyUpdateInput {
+                    spec: Some(ProxySpec {
+                        scheme: ProxyScheme::Socks5,
+                        host: "198.51.100.88".into(),
+                        port: 1081,
+                        username: "   ".into(),
+                        password: RedactedString::default(),
+                        has_password: true,
+                    }),
+                    keep_existing_password: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!cleared_auth_view.has_password);
+        let cleared_full = store.get_saved_proxy(&created_view.id).unwrap().unwrap();
+        assert!(cleared_full.spec.username.is_empty());
+        assert!(cleared_full.spec.password.is_empty());
+        assert!(!cleared_full.spec.has_password);
 
         let list = store.list_saved_proxies().unwrap();
         assert_eq!(list.len(), 1);
