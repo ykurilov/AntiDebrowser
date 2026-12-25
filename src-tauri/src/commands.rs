@@ -383,13 +383,46 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     if profile.trashed_at <= 0 {
         return Err(CommandError::from(StoreError::NotTrashed(profile_id.to_owned())));
     }
-    let data_dir = state.data_dir.clone();
+    let backups_root = state.data_dir.join("backups");
     let pid = profile_id.to_owned();
-    tokio::task::spawn_blocking(move || backup::delete_all_profile_backups(&data_dir, &pid))
+    let quarantine_paths: Option<(PathBuf, PathBuf)> =
+        tokio::task::spawn_blocking(move || -> Result<Option<(PathBuf, PathBuf)>, String> {
+            antidebrowser_core::profile_id::validate_profile_id(&pid)
+                .map_err(|e| format!("Не удалось удалить снимки профиля: {e}"))?;
+            let orig = backups_root.join(&pid);
+            if !orig.exists() {
+                return Ok(None);
+            }
+            let quarantine =
+                backups_root.join(format!(".purging-{pid}-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(&orig, &quarantine)
+                .map_err(|e| format!("Не удалось удалить снимки профиля: {e}"))?;
+            let probe = quarantine.join(format!(".purge-probe-{}", uuid::Uuid::new_v4().simple()));
+            let probe_res =
+                std::fs::File::create(&probe).and_then(|_| std::fs::remove_file(&probe));
+            if let Err(err) = probe_res {
+                let _ = std::fs::rename(&quarantine, &orig);
+                return Err(format!("Не удалось удалить снимки профиля: {err}"));
+            }
+            Ok(Some((orig, quarantine)))
+        })
         .await
         .map_err(|e| CommandError::msg(format!("Сбой удаления снимков профиля: {e}")))?
-        .map_err(|e| CommandError::msg(format!("Не удалось удалить снимки профиля: {e}")))?;
-    state.store.purge_trashed_profile(profile_id, &state.profiles_root(), busy)?;
+        .map_err(CommandError::msg)?;
+
+    if let Err(err) = state.store.purge_trashed_profile(profile_id, &state.profiles_root(), busy) {
+        if let Some((orig, quarantine)) = quarantine_paths {
+            let _ = tokio::task::spawn_blocking(move || std::fs::rename(&quarantine, &orig)).await;
+        }
+        return Err(CommandError::from(err));
+    }
+
+    if let Some((_orig, quarantine)) = quarantine_paths {
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&quarantine))
+            .await
+            .map_err(|e| CommandError::msg(format!("Сбой удаления снимков профиля: {e}")))?
+            .map_err(|e| CommandError::msg(format!("Не удалось удалить снимки профиля: {e}")))?;
+    }
     Ok(())
 }
 
@@ -907,10 +940,25 @@ pub(crate) async fn delete_saved_proxy_impl(
         include_trashed: true,
         ..Default::default()
     })?;
+    let mut linked_profiles: Vec<(String, String)> = profiles
+        .into_iter()
+        .filter(|profile| profile.proxy_id.as_deref() == Some(id))
+        .map(|profile| (profile.id, profile.name))
+        .collect();
+    // Sort by profile_id to guarantee a deterministic lock acquisition order (deadlock-free).
+    linked_profiles.sort_by(|a, b| a.0.cmp(&b.0));
+    linked_profiles.dedup_by(|a, b| a.0 == b.0);
+
+    let mut guards = Vec::with_capacity(linked_profiles.len());
+    for (pid, _) in &linked_profiles {
+        let lock = state.launcher.get_profile_lock(pid);
+        guards.push(lock.lock_owned().await);
+    }
+
     let mut running_names = Vec::new();
-    for profile in profiles {
-        if profile.proxy_id.as_deref() == Some(id) && state.launcher.is_profile_busy(&profile.id).await {
-            running_names.push(profile.name);
+    for (pid, name) in &linked_profiles {
+        if state.launcher.is_profile_busy(pid).await {
+            running_names.push(name.clone());
         }
     }
     if !running_names.is_empty() {
@@ -919,7 +967,9 @@ pub(crate) async fn delete_saved_proxy_impl(
             running_names.join(", ")
         )));
     }
-    Ok(state.store.delete_saved_proxy(id)?)
+    let result = state.store.delete_saved_proxy(id)?;
+    drop(guards);
+    Ok(result)
 }
 
 pub(crate) async fn check_saved_proxy_impl(state: &AppState, id: &str) -> Result<SavedProxyView, CommandError> {
@@ -943,9 +993,23 @@ pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec
     let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
     let mut join_set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let mut total = 0usize;
+    let mut errors = Vec::new();
 
     for item in items {
-        let Some(saved) = state.store.get_saved_proxy(&item.id)? else { continue };
+        let saved = match state.store.get_saved_proxy(&item.id) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => continue,
+            Err(err) => {
+                total += 1;
+                tracing::error!(
+                    proxy_id = %item.id,
+                    error = %err,
+                    "Failed to load saved proxy during bulk check"
+                );
+                errors.push(format!("{}: {err}", item.name));
+                continue;
+            }
+        };
         total += 1;
         let store = Arc::clone(&state.store);
         let geo_cache = state.launcher.geo_cache().clone();
@@ -970,7 +1034,6 @@ pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec
         });
     }
 
-    let mut errors = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok(Ok(())) => {}
@@ -984,7 +1047,7 @@ pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec
 
     if !errors.is_empty() {
         return Err(CommandError::msg(format!(
-            "Не удалось сохранить результаты проверки прокси ({} из {}): {}",
+            "Не удалось проверить или сохранить результаты для части прокси ({} из {}): {}",
             errors.len(),
             total,
             errors[0]

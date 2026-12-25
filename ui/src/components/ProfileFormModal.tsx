@@ -730,6 +730,9 @@ export function ProfileFormModal({
         if (proxyMode === "none") {
           if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
           if (base.proxy_id !== null) { patch.clear_proxy_id = true; patch.clear_proxy_error = true; proxyChanged = true; }
+          if (editingProfile.proxy_error && editingProfile.proxy_error.trim().length > 0) {
+            patch.clear_proxy_error = true;
+          }
         } else if (proxyMode === "library") {
           if (savedProxyIdToSave !== base.proxy_id || base.proxy !== null) {
             patch.proxy_id = savedProxyIdToSave;
@@ -1234,9 +1237,30 @@ export function ProfileFormModal({
             </div>
 
             {proxyMode === "none" && (
-              <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                Профиль выходит в интернет напрямую через ваше текущее подключение (без прокси).
-              </p>
+              <div className="space-y-2.5">
+                <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                  Профиль выходит в интернет напрямую через ваше текущее подключение (без прокси).
+                </p>
+                {isEdit && editingProfile?.proxy_error?.trim() && (
+                  <Callout tone="warning" icon={<AlertTriangle className="w-4 h-4" />} className="text-[12px] space-y-2">
+                    <div className="space-y-1">
+                      <div className="font-semibold">Запуск профиля заблокирован после ошибки прокси</div>
+                      <p className="leading-relaxed opacity-90">{editingProfile.proxy_error}</p>
+                      <p className="text-[11.5px] opacity-80">
+                        Выберите новый прокси или подтвердите прямое подключение без прокси, чтобы снять ограничение.
+                      </p>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={submitting || loadingFp || checkingProxy || fpPlatformMismatch}
+                      className="lg-btn-tinted !h-7 !px-3 !text-[11.5px]"
+                    >
+                      {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3 stroke-[2.4]" />}
+                      Подтвердить прямое подключение (сбросить ошибку)
+                    </button>
+                  </Callout>
+                )}
+              </div>
             )}
 
             {proxyMode === "library" && (

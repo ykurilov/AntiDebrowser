@@ -296,7 +296,7 @@ export function ProfileBackupsModal({
                       <p className="inline-flex items-start gap-1 text-[11px] text-[var(--warning-text)] leading-snug">
                         <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
                         <span>
-                          Пропущены крупные папки (&gt;64 МБ): {skippedPaths.join(", ")} — при откате текущие данные сайтов в них сохранятся.
+                          Часть данных не попала в снимок (папки крупнее 64 МБ или файлы были заняты): {skippedPaths.join(", ")}. При откате пропущенные пути не стираются.
                         </span>
                       </p>
                     )}
