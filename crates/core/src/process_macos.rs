@@ -119,25 +119,48 @@ pub fn find_profile_dir_holders(user_data_dir: &Path) -> io::Result<Vec<ProcessI
         .collect())
 }
 
+fn matches_launch_owner(
+    p: &ProcessInfo,
+    expected_bin: &Path,
+    debug_port: u16,
+    port_str: &str,
+    expected_dir: &Path,
+) -> bool {
+    let port_matches = if debug_port == 0 {
+        extract_arg_value(&p.argv, "--remote-debugging-port").is_none()
+    } else {
+        extract_arg_value(&p.argv, "--remote-debugging-port") == Some(port_str)
+    };
+    paths_match(&canonicalize_or_abs(&p.exe_path), expected_bin)
+        && port_matches
+        && extract_arg_value(&p.argv, "--user-data-dir")
+            .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), expected_dir))
+}
+
 /// Verifies ownership of a Chromium launch by matching `(exe_path, debug_port, user_data_dir)`,
-/// preferring the main browser process (no `--type=` switch).
-/// When `debug_port == 0` (CDP disabled for protected profiles), verifies `--remote-debugging-port` is absent.
-pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &Path) -> io::Result<Option<ProcessInfo>> {
+/// preferring `preferred_pid` (when provided and matching as a main process without `--type=`)
+/// so a short-lived pre-exec forked child cannot shadow the recorded browser PID.
+pub fn verify_launch_owner_preferring_pid(
+    binary_path: &Path,
+    debug_port: u16,
+    user_data_dir: &Path,
+    preferred_pid: Option<u32>,
+) -> io::Result<Option<ProcessInfo>> {
     let expected_bin = canonicalize_or_abs(binary_path);
     let expected_dir = canonicalize_or_abs(user_data_dir);
     let port_str = debug_port.to_string();
+    if let Some(pid) = preferred_pid.filter(|&p| p > 0) {
+        if let Some(p) = inspect_process(pid) {
+            if matches_launch_owner(&p, &expected_bin, debug_port, &port_str, &expected_dir)
+                && extract_arg_value(&p.argv, "--type").is_none()
+            {
+                return Ok(Some(p));
+            }
+        }
+    }
     let mut fallback = None;
     for p in list_processes()? {
-        let port_matches = if debug_port == 0 {
-            extract_arg_value(&p.argv, "--remote-debugging-port").is_none()
-        } else {
-            extract_arg_value(&p.argv, "--remote-debugging-port") == Some(port_str.as_str())
-        };
-        let matched = paths_match(&canonicalize_or_abs(&p.exe_path), &expected_bin)
-            && port_matches
-            && extract_arg_value(&p.argv, "--user-data-dir")
-                .is_some_and(|v| paths_match(&canonicalize_or_abs(Path::new(v)), &expected_dir));
-        if !matched {
+        if !matches_launch_owner(&p, &expected_bin, debug_port, &port_str, &expected_dir) {
             continue;
         }
         if extract_arg_value(&p.argv, "--type").is_none() {
@@ -146,6 +169,13 @@ pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &
         fallback.get_or_insert(p);
     }
     Ok(fallback)
+}
+
+/// Verifies ownership of a Chromium launch by matching `(exe_path, debug_port, user_data_dir)`,
+/// preferring the main browser process (no `--type=` switch).
+/// When `debug_port == 0` (CDP disabled for protected profiles), verifies `--remote-debugging-port` is absent.
+pub fn verify_launch_owner(binary_path: &Path, debug_port: u16, user_data_dir: &Path) -> io::Result<Option<ProcessInfo>> {
+    verify_launch_owner_preferring_pid(binary_path, debug_port, user_data_dir, None)
 }
 
 /// Sends `SIGTERM` (Unix) or graceful close request (Windows) to `pid`; refuses PID 0 or current process.

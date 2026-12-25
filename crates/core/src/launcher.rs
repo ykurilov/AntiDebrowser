@@ -2867,9 +2867,16 @@ async fn kill_profile_processes_blocking(bin: &Path, port: u16, dir: &Path) {
 }
 
 async fn verify_launch_owner_blocking(launch: &LaunchRecord) -> io::Result<Option<ProcessInfo>> {
-    let (bin, dir, port) = (PathBuf::from(&launch.binary_path), PathBuf::from(&launch.user_data_dir), launch.debug_port);
-    tokio::task::spawn_blocking(move || verify_launch_owner(&bin, port, &dir))
-        .await.unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
+    let (bin, dir, port, recorded_pid) = (
+        PathBuf::from(&launch.binary_path),
+        PathBuf::from(&launch.user_data_dir),
+        launch.debug_port,
+        (launch.pid > 0).then_some(launch.pid),
+    );
+    tokio::task::spawn_blocking(move || {
+        crate::process_macos::verify_launch_owner_preferring_pid(&bin, port, &dir, recorded_pid)
+    })
+    .await.unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
 }
 
 async fn reap_orphan_holders(user_data_dir: &Path) -> Result<(), LauncherError> {
@@ -3461,7 +3468,12 @@ mod tests {
             let pid2 = f2.id().unwrap();
             store.upsert_launch(&fake_launch(&p2, pid2, dp2, None, &d2, "{}".into())).unwrap();
             let o2 = launcher.start_profile(&p2.id, LaunchOptions { headless: true, ..Default::default() }).await.unwrap();
-            assert!(o2.already_open && o2.runtime.pid == Some(pid2) && matches!(f2.try_wait(), Ok(None)));
+            let f2_wait = f2.try_wait();
+            assert!(
+                o2.already_open && o2.runtime.pid == Some(pid2) && matches!(f2_wait, Ok(None)),
+                "unexpected survivor adoption outcome: already_open={}, runtime_pid={:?}, expected_pid={}, f2_try_wait={:?}, runtime={:?}",
+                o2.already_open, o2.runtime.pid, pid2, f2_wait, o2.runtime
+            );
             launcher.inner.running.write().await.remove(&p2.id);
             let _ = store.delete_launch(&p2.id);
             let _ = f2.kill().await;
