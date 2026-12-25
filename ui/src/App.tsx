@@ -5,6 +5,7 @@ import { CloneProfileModal } from "./components/CloneProfileModal";
 import { ExtensionsWorkspace } from "./components/ExtensionsWorkspace";
 import { ProfileFormModal } from "./components/ProfileFormModal";
 import { ProfileList } from "./components/ProfileList";
+import { ProxiesWorkspace } from "./components/ProxiesWorkspace";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/Toast";
@@ -29,7 +30,7 @@ const UPDATER_STAGE_LABELS: Record<T.UpdaterStage, string> = {
   installing: "Установка и перезапуск…",
 };
 const SECTION_TITLES: Record<T.NavSection, string> = {
-  all: "Все профили", running: "Запущенные", keep_open: "Постоянные", extensions: "Расширения", trash: "Корзина",
+  all: "Все профили", running: "Запущенные", keep_open: "Постоянные", proxies: "Прокси", extensions: "Расширения", trash: "Корзина",
 };
 
 const makeView = (
@@ -51,6 +52,7 @@ export function App() {
   const [profiles, setProfiles] = useState<T.Profile[]>([]);
   const [groups, setGroups] = useState<T.GroupRecord[]>([]);
   const [extensions, setExtensions] = useState<T.ExtensionRecord[]>([]);
+  const [savedProxies, setSavedProxies] = useState<T.SavedProxyView[]>([]);
   const [runtimes, setRuntimes] = useState<T.RuntimeInfo[]>([]);
   const [runtimeById, setRuntimeById] = useState<Record<string, T.ProfileRuntimeView>>({});
   const [settings, setSettings] = useState<T.AppSettings>(DEFAULT_SETTINGS);
@@ -153,6 +155,7 @@ export function App() {
         setBootstrapped(true);
         if (syncEpochRef.current !== bootEpoch) return;
         setProfiles(d.profiles); setGroups(d.groups); setExtensions(d.extensions);
+        setSavedProxies(d.saved_proxies ?? []);
         setRuntimes(d.runtimes); setSettings(d.settings);
         if (d.core?.version) setAppVersion(d.core.version);
         applyRuntimeSnapshot(d.runtime_views, requestedAt);
@@ -221,11 +224,18 @@ export function App() {
     const syncEpoch = ++syncEpochRef.current;
     const requestedAt = ++runtimeClockRef.current;
     try {
-      const [p, g, v, s] = await Promise.all([api.listProfiles({ include_trashed: true }), api.listGroups(), api.getRuntimeViews(), api.getSettings()]);
+      const [p, g, v, s, sp] = await Promise.all([
+        api.listProfiles({ include_trashed: true }),
+        api.listGroups(),
+        api.getRuntimeViews(),
+        api.getSettings(),
+        api.listSavedProxies(),
+      ]);
       if (syncEpochRef.current !== syncEpoch) return;
       applyRuntimeSnapshot(v, requestedAt);
       setProfiles(p);
       setGroups(g);
+      setSavedProxies(sp);
       if (pendingSettingsSavesRef.current === 0) setSettings(s);
     } catch { /* Harmless background refresh */ }
   }, [applyRuntimeSnapshot]);
@@ -286,13 +296,19 @@ export function App() {
   const activeProfiles = useMemo(() => profiles.filter((p) => p.trashed_at === 0), [profiles]);
   const trashedProfiles = useMemo(() => profiles.filter((p) => p.trashed_at > 0), [profiles]);
 
+  const savedProxiesById = useMemo(
+    () => Object.fromEntries(savedProxies.map((px) => [px.id, px])) as Record<string, T.SavedProxyView>,
+    [savedProxies],
+  );
+
   const counts = useMemo(() => ({
     all: activeProfiles.length,
     running: activeProfiles.filter((p) => runtimeById[p.id]?.state === "running").length,
     keepOpen: activeProfiles.filter((p) => p.keep_open).length,
+    proxies: savedProxies.length,
     extensions: extensions.length,
     trash: trashedProfiles.length,
-  }), [activeProfiles, trashedProfiles.length, runtimeById, extensions.length]);
+  }), [activeProfiles, trashedProfiles.length, runtimeById, savedProxies.length, extensions.length]);
 
   const groupCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -315,26 +331,52 @@ export function App() {
       if (selectedGroup && p.group_name !== selectedGroup) return false;
       if (selectedTag && !p.tags.includes(selectedTag)) return false;
       if (!q) return true;
+      const linkedProxyName = p.proxy_id ? savedProxiesById[p.proxy_id]?.name : undefined;
       return (
         p.name.toLowerCase().includes(q) || p.notes.toLowerCase().includes(q) || p.group_name.toLowerCase().includes(q) ||
-        p.tags.some((t) => t.toLowerCase().includes(q)) || (p.proxy?.host.toLowerCase().includes(q) ?? false) ||
+        p.tags.some((t) => t.toLowerCase().includes(q)) ||
+        (linkedProxyName?.toLowerCase().includes(q) ?? false) ||
+        (p.proxy?.host.toLowerCase().includes(q) ?? false) ||
         (p.last_proxy_check?.exit_ip?.toLowerCase().includes(q) ?? false) || String(p.serial).includes(q)
       );
     });
-  }, [activeSection, activeProfiles, trashedProfiles, runtimeById, selectedGroup, selectedTag, searchQuery]);
+  }, [activeSection, activeProfiles, trashedProfiles, runtimeById, selectedGroup, selectedTag, searchQuery, savedProxiesById]);
 
   const filteredExtensionsCount = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return q ? extensions.filter((e) => e.name.toLowerCase().includes(q) || e.extension_id.toLowerCase().includes(q) || e.source.toLowerCase().includes(q)).length : extensions.length;
   }, [extensions, searchQuery]);
 
+  const filteredProxiesCount = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return q
+      ? savedProxies.filter((px) => {
+          const geo = px.last_check?.geo;
+          return (
+            px.name.toLowerCase().includes(q) ||
+            px.scheme.toLowerCase().includes(q) ||
+            px.note.toLowerCase().includes(q) ||
+            (geo?.country_name?.toLowerCase().includes(q) ?? false) ||
+            (geo?.city?.toLowerCase().includes(q) ?? false)
+          );
+        }).length
+      : savedProxies.length;
+  }, [savedProxies, searchQuery]);
+
   const isExtensionsView = activeSection === "extensions";
+  const isProxiesView = activeSection === "proxies";
   const editingProfile = useMemo(() => (editingProfileId ? (profiles.find((p) => p.id === editingProfileId) ?? null) : null), [profiles, editingProfileId]);
   const activeRuntime = useMemo(() => runtimes.find((r) => r.id === settings.active_runtime_id) ?? runtimes.find((r) => r.installed) ?? runtimes[0] ?? null, [runtimes, settings.active_runtime_id]);
 
-  const toolbarTitle = isExtensionsView ? "Расширения" : selectedGroup || (selectedTag ? `#${selectedTag}` : SECTION_TITLES[activeSection]);
+  const toolbarTitle = isExtensionsView
+    ? "Расширения"
+    : isProxiesView
+      ? "Прокси"
+      : selectedGroup || (selectedTag ? `#${selectedTag}` : SECTION_TITLES[activeSection]);
   const toolbarSubtitle = isExtensionsView
     ? "установка и подключение к профилям"
+    : isProxiesView
+      ? "общая библиотека без показа IP"
     : selectedGroup && selectedTag ? `тег #${selectedTag}`
     : activeSection === "running" ? "активные процессы Chromium"
     : activeSection === "keep_open" ? "автозапуск и защита от закрытия"
@@ -443,7 +485,8 @@ export function App() {
     const created = input.last_proxy_check && !raw.last_proxy_check ? { ...raw, last_proxy_check: input.last_proxy_check } : raw;
     bumpSyncEpoch();
     setProfiles((prev) => [created, ...prev]);
-    if (activeSection === "trash" || activeSection === "extensions") setActiveSection("all");
+    if (created.proxy_id) void api.listSavedProxies().then(setSavedProxies).catch(() => {});
+    if (activeSection === "trash" || activeSection === "extensions" || activeSection === "proxies") setActiveSection("all");
     notify("success", "Профиль создан", created.name);
     return created;
   }, [activeSection, bumpSyncEpoch, notify]);
@@ -456,6 +499,9 @@ export function App() {
     const merged = meta.checkedProxyResult !== undefined ? { ...updated, last_proxy_check: meta.checkedProxyResult } : updated;
     bumpSyncEpoch();
     setProfiles((prev) => prev.map((p) => (p.id === profileId ? merged : p)));
+    if (patch.proxy_id !== undefined || patch.clear_proxy_id) {
+      void api.listSavedProxies().then(setSavedProxies).catch(() => {});
+    }
     if (merged.block_agent_access) setSettings((prev) => (prev.default_agent_profile_id === profileId ? { ...prev, default_agent_profile_id: null } : prev));
     const running = runtimeById[profileId]?.state === "running";
     notify("success", "Профиль обновлён", running && meta.personaChanged ? `${merged.name} · изменения применятся после перезапуска` : merged.name);
@@ -621,9 +667,10 @@ export function App() {
       <main className="flex-1 min-w-0 h-full flex flex-col">
         <Toolbar
           title={toolbarTitle} subtitle={toolbarSubtitle}
-          count={isExtensionsView ? filteredExtensionsCount : filteredProfiles.length}
-          searchQuery={searchQuery} searchPlaceholder={isExtensionsView ? "Поиск расширений…" : undefined}
-          viewMode={viewMode} showViewSwitcher={!isExtensionsView} searchInputRef={searchInputRef}
+          count={isExtensionsView ? filteredExtensionsCount : isProxiesView ? filteredProxiesCount : filteredProfiles.length}
+          searchQuery={searchQuery}
+          searchPlaceholder={isExtensionsView ? "Поиск расширений…" : isProxiesView ? "Поиск прокси по названию, стране…" : undefined}
+          viewMode={viewMode} showViewSwitcher={!isExtensionsView && !isProxiesView} searchInputRef={searchInputRef}
           onSearchChange={setSearchQuery} onViewModeChange={setViewMode}
           newProfileDisabled={loading}
           onNewProfile={() => { if (loading || !bootstrappedRef.current) return; setEditingProfileId(null); setCreateOpen(true); }}
@@ -724,6 +771,18 @@ export function App() {
             <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
             <span className="text-[13px] font-medium">Загрузка профилей AntiDebrowser…</span>
           </div>
+        ) : isProxiesView ? (
+          <ProxiesWorkspace
+            savedProxies={savedProxies}
+            searchQuery={searchQuery}
+            onResetSearch={() => setSearchQuery("")}
+            onSavedProxiesChanged={setSavedProxies}
+            onProfilesNeedRefresh={async () => {
+              const p = await api.listProfiles({ include_trashed: true });
+              setProfiles(p);
+            }}
+            onNotify={notify}
+          />
         ) : isExtensionsView ? (
           <ExtensionsWorkspace
             extensions={extensions} profiles={profiles} runtimeById={runtimeById} searchQuery={searchQuery}
@@ -743,7 +802,7 @@ export function App() {
           />
         ) : (
           <ProfileList
-            profiles={filteredProfiles} runtimeById={runtimeById} defaultAgentProfileId={settings.default_agent_profile_id}
+            profiles={filteredProfiles} savedProxiesById={savedProxiesById} runtimeById={runtimeById} defaultAgentProfileId={settings.default_agent_profile_id}
             viewMode={viewMode} isTrashView={activeSection === "trash"} hasActiveFilters={hasActiveFilters}
             onStartProfile={(id) => void handleStartProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
@@ -794,6 +853,7 @@ export function App() {
           dataDir={settings.data_dir}
           groups={groups}
           extensions={extensions}
+          savedProxies={savedProxies}
           defaultGroupName={selectedGroup ?? ""}
           defaultWebRtcPolicy={settings.default_webrtc_policy}
           defaultAgentProfileId={settings.default_agent_profile_id}
@@ -802,6 +862,8 @@ export function App() {
           onCreate={handleCreateProfile}
           onUpdate={handleEditProfileSave}
           onProfileReplaced={(u) => { bumpSyncEpoch(); setProfiles((prev) => prev.map((p) => (p.id === u.id ? u : p))); }}
+          onSavedProxyCreated={(saved) => setSavedProxies((prev) => [...prev, saved])}
+          onSavedProxyUpdated={(saved) => setSavedProxies((prev) => prev.map((item) => (item.id === saved.id ? saved : item)))}
           onProxyCheckPersisted={(profileId, checkedProxy, res) => {
             bumpSyncEpoch();
             setProfiles((prev) =>

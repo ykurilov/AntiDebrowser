@@ -4,6 +4,7 @@ import type {
   ProxyFailureReason,
   ProxySpec,
   RuntimeKind,
+  SavedProxyView,
   WebRtcPolicy,
 } from "../types";
 
@@ -121,7 +122,42 @@ export interface ProxyCapsulePresentation {
   rotating: boolean;
 }
 
-export function getProxyCapsule(profile: Profile): ProxyCapsulePresentation {
+export function getProxyCapsule(profile: Profile, savedProxy?: SavedProxyView | null): ProxyCapsulePresentation {
+  if (profile.proxy_id) {
+    const label = savedProxy?.name ?? "Прокси из библиотеки";
+    const scheme = savedProxy ? savedProxy.scheme.toUpperCase() : null;
+    const check = savedProxy?.last_check ?? profile.last_proxy_check;
+    if (check) {
+      const flag = countryCodeToFlag(check.geo?.country_code);
+      if (check.status === "working" && !profile.proxy_error) {
+        return {
+          isDirect: false, flag, endpoint: label, scheme, latencyMs: check.latency_ms,
+          badgeText: check.rotating ? "Ротация" : "OK", tone: "success", rotating: check.rotating,
+        };
+      }
+      if (check.status === "unstable") {
+        const fb = proxyFailureBadge(check.failure_reason ?? "intermittent");
+        return {
+          isDirect: false, flag, endpoint: label, scheme, latencyMs: check.latency_ms,
+          badgeText: fb.short, tone: "warning", rotating: check.rotating,
+        };
+      }
+      const fb = proxyFailureBadge(check.failure_reason);
+      return {
+        isDirect: false, flag: check.geo?.country_code ? flag : "⚠️", endpoint: label,
+        scheme, latencyMs: check.latency_ms, badgeText: fb.short, tone: fb.tone, rotating: false,
+      };
+    }
+    return profile.proxy_error
+      ? {
+          isDirect: false, flag: "⚠️", endpoint: label, scheme,
+          latencyMs: null, badgeText: "Ошибка", tone: "danger", rotating: false,
+        }
+      : {
+          isDirect: false, flag: "🔌", endpoint: label, scheme,
+          latencyMs: null, badgeText: "Не проверен", tone: "neutral", rotating: false,
+        };
+  }
   if (!profile.proxy) {
     return {
       isDirect: true, flag: "🌐", endpoint: "Прямой IP", scheme: null,

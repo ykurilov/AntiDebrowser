@@ -178,11 +178,56 @@ const byId = (id: string) => {
   return idx;
 };
 
+interface MockSavedProxyRecord {
+  id: string;
+  name: string;
+  spec: T.ProxySpec;
+  note: string;
+  last_check: T.ProxyCheckResult | null;
+  created_at: number;
+  updated_at: number;
+}
+
+let savedProxies: MockSavedProxyRecord[] = [
+  {
+    id: "px_nl_main0001",
+    name: "Нидерланды — основной",
+    spec: { scheme: "socks5", host: "nl.example.invalid", port: 1080, username: "demo", password: "secret", has_password: true },
+    note: "Основной для эфиров",
+    last_check: mkCheckOk(sgGeo, 52),
+    created_at: nowSec() - 86400,
+    updated_at: nowSec() - 3600,
+  },
+];
+
+const toSavedProxyView = (rec: MockSavedProxyRecord): T.SavedProxyView => ({
+  id: rec.id,
+  name: rec.name,
+  scheme: rec.spec.scheme,
+  masked_endpoint: `${rec.spec.scheme}://•••`,
+  has_auth: Boolean(rec.spec.username || rec.spec.password || rec.spec.has_password),
+  has_password: Boolean(rec.spec.password || rec.spec.has_password),
+  note: rec.note,
+  last_check: rec.last_check,
+  usage_count: profiles.filter((p) => p.trashed_at === 0 && p.proxy_id === rec.id).length,
+  created_at: rec.created_at,
+  updated_at: rec.updated_at,
+});
+
 export const mockApi = {
   subscribeProfileStatus: (fn: (v: T.ProfileRuntimeView) => void) => { statusSubs.add(fn); return () => statusSubs.delete(fn); },
   subscribeDownloadProgress: (fn: (p: T.RuntimeDownloadProgress) => void) => { progressSubs.add(fn); return () => progressSubs.delete(fn); },
   ping: async (): Promise<T.PingResponse> => ({ ok: true, appName: "AntiDebrowser", core: { app_id: "com.antidebrowser.desktop", version: "0.1.0-preview", engine: "chromium" } }),
-  getBootstrap: async (): Promise<T.BootstrapPayload> => clone({ profiles, groups, extensions, runtimes, settings, runtime_views: profiles.map(viewOf) }),
+  getBootstrap: async (): Promise<T.BootstrapPayload> =>
+    clone({
+      profiles,
+      groups,
+      extensions,
+      saved_proxies: savedProxies.map(toSavedProxyView),
+      runtimes,
+      settings,
+      runtime_views: profiles.map(viewOf),
+    }),
   listProfiles: async (f?: T.ProfileListFilter) => clone(profiles.filter((p) => (f?.trashed_only ? p.trashed_at > 0 : f?.include_trashed || p.trashed_at === 0))),
 
   async createProfile(input: T.ProfileCreateInput): Promise<T.Profile> {
@@ -191,7 +236,7 @@ export const mockApi = {
     const created = mkProfile({
       id: input.id?.trim() || `prof_${now}_${nextSerial}`, serial: nextSerial++, custom_no: input.custom_no ?? null,
       name: input.name.trim() || `Профиль #${nextSerial}`, group_name: input.group_name ?? "", tags: input.tags ?? [],
-      notes: input.notes ?? "", proxy: input.proxy ?? null, last_proxy_check: input.last_proxy_check ?? null,
+      notes: input.notes ?? "", proxy_id: input.proxy_id ?? null, proxy: input.proxy_id ? null : (input.proxy ?? null), last_proxy_check: input.last_proxy_check ?? null,
       fingerprint: input.fingerprint ?? makeFp(os, randSeed()), webrtc_policy: input.webrtc_policy ?? settings.default_webrtc_policy,
       keep_open: Boolean(input.keep_open), block_agent_access: Boolean(input.block_agent_access),
       close_cleanup: input.close_cleanup ? { ...input.close_cleanup } : { ...CLEAN_CLOSE },
@@ -207,6 +252,7 @@ export const mockApi = {
     const updated: T.Profile = {
       ...cur, name: patch.name ?? cur.name, group_name: patch.group_name ?? cur.group_name,
       tags: patch.tags ?? cur.tags, notes: patch.notes ?? cur.notes,
+      proxy_id: patch.clear_proxy_id ? null : patch.proxy_id !== undefined ? patch.proxy_id : cur.proxy_id,
       proxy: patch.clear_proxy ? null : patch.proxy !== undefined ? patch.proxy : cur.proxy,
       proxy_error: patch.clear_proxy_error || patch.clear_proxy ? null : patch.proxy_error !== undefined ? patch.proxy_error : cur.proxy_error,
       last_proxy_check: patch.clear_proxy ? null : patch.last_proxy_check !== undefined ? patch.last_proxy_check : cur.last_proxy_check,
@@ -306,8 +352,15 @@ export const mockApi = {
     };
   },
 
-  async checkProxySpec(proxy: T.ProxySpec | null, profileId?: string | null): Promise<T.ProxyCheckCommandResponse> {
+  async checkProxySpec(proxy: T.ProxySpec | null, profileId?: string | null, savedProxyId?: string | null): Promise<T.ProxyCheckCommandResponse> {
     await delay(220);
+    if (savedProxyId) {
+      const rec = savedProxies.find((x) => x.id === savedProxyId);
+      if (!rec) throw new Error("Прокси не найден");
+      const res = mkCheckOk(sgGeo, 48);
+      rec.last_check = res;
+      return clone({ ...res, persisted: true });
+    }
     const p = profileId ? profiles.find((x) => x.id === profileId) : undefined;
     const effective = proxy ?? p?.proxy ?? null;
     if (!effective) throw new Error("Укажите адрес прокси или профиль для проверки");
@@ -329,6 +382,82 @@ export const mockApi = {
     );
     if (p && matches) { p.last_proxy_check = res; p.proxy_error = fail ? res.diagnostic_message : null; }
     return clone({ ...res, persisted: matches });
+  },
+
+  listSavedProxies: async (): Promise<T.SavedProxyView[]> => clone(savedProxies.map(toSavedProxyView)),
+  async revealSavedProxy(id: string): Promise<T.SavedProxyReveal> {
+    const rec = savedProxies.find((x) => x.id === id);
+    if (!rec) throw new Error("Прокси не найден");
+    return clone({
+      id: rec.id,
+      scheme: rec.spec.scheme,
+      host: rec.spec.host,
+      port: rec.spec.port,
+      username: rec.spec.username,
+      has_password: Boolean(rec.spec.password || rec.spec.has_password),
+    });
+  },
+  async createSavedProxy(input: T.SavedProxyCreateInput): Promise<T.SavedProxyView> {
+    const now = Date.now();
+    const spec = input.spec
+      ?? (input.proxy_input ? await mockApi.parseProxyInput(input.proxy_input, input.default_scheme ?? "socks5") : null)
+      ?? (input.host && input.port
+        ? { scheme: input.scheme ?? "socks5", host: input.host, port: input.port, username: input.username ?? "", password: input.password ?? "", has_password: Boolean(input.password) }
+        : null);
+    if (!spec) throw new Error("Введите адрес прокси");
+    const rec: MockSavedProxyRecord = {
+      id: `px_${Math.random().toString(16).slice(2, 14)}`,
+      name: input.name.trim(),
+      spec,
+      note: input.note ?? "",
+      last_check: null,
+      created_at: now,
+      updated_at: now,
+    };
+    savedProxies = [...savedProxies, rec];
+    return clone(toSavedProxyView(rec));
+  },
+  async updateSavedProxy(id: string, input: T.SavedProxyUpdateInput): Promise<T.SavedProxyView> {
+    const rec = savedProxies.find((x) => x.id === id);
+    if (!rec) throw new Error("Прокси не найден");
+    if (input.name) rec.name = input.name.trim();
+    if (input.note !== undefined && input.note !== null) rec.note = input.note;
+    if (input.spec) {
+      const pw = input.spec.password || (input.keep_existing_password ? rec.spec.password : "");
+      rec.spec = { ...input.spec, password: pw, has_password: Boolean(pw) };
+    } else if (input.proxy_input) {
+      const parsed = await mockApi.parseProxyInput(input.proxy_input, input.default_scheme ?? rec.spec.scheme);
+      const pw = parsed.password || (input.keep_existing_password ? rec.spec.password : "");
+      rec.spec = { ...parsed, password: pw, has_password: Boolean(pw) };
+    } else if (input.host && input.port) {
+      const pw = input.password || (input.keep_existing_password ? rec.spec.password : "");
+      rec.spec = { scheme: input.scheme ?? rec.spec.scheme, host: input.host, port: input.port, username: input.username ?? "", password: pw, has_password: Boolean(pw) };
+    }
+    rec.updated_at = Date.now();
+    return clone(toSavedProxyView(rec));
+  },
+  async deleteSavedProxy(id: string): Promise<T.DeleteSavedProxyResult> {
+    let affected = 0;
+    profiles = profiles.map((p) => {
+      if (p.proxy_id === id) { affected += 1; return { ...p, proxy_id: null }; }
+      return p;
+    });
+    const before = savedProxies.length;
+    savedProxies = savedProxies.filter((x) => x.id !== id);
+    return { deleted: savedProxies.length < before, affected_profiles: affected };
+  },
+  async checkSavedProxy(id: string): Promise<T.SavedProxyView> {
+    await delay(200);
+    const rec = savedProxies.find((x) => x.id === id);
+    if (!rec) throw new Error("Прокси не найден");
+    rec.last_check = mkCheckOk(sgGeo, 46);
+    rec.updated_at = Date.now();
+    return clone(toSavedProxyView(rec));
+  },
+  async checkAllSavedProxies(): Promise<T.SavedProxyView[]> {
+    await delay(250);
+    savedProxies.forEach((rec) => { rec.last_check = mkCheckOk(sgGeo, 50); rec.updated_at = Date.now(); });
+    return clone(savedProxies.map(toSavedProxyView));
   },
   checkLocaleTimezoneMismatch: async (_locale: string, _timezone: string) => null,
 

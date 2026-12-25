@@ -25,6 +25,61 @@ export interface ProxySummary {
   scheme: ProxyScheme; host: string; port: number; has_auth: boolean; display: string;
 }
 
+export interface SavedProxyView {
+  id: string;
+  name: string;
+  scheme: ProxyScheme;
+  masked_endpoint: string;
+  has_auth: boolean;
+  has_password: boolean;
+  note: string;
+  last_check: ProxyCheckResult | null;
+  usage_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SavedProxyReveal {
+  id: string;
+  scheme: ProxyScheme;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+}
+
+export interface SavedProxyCreateInput {
+  name: string;
+  proxy_input?: string | null;
+  default_scheme?: ProxyScheme | null;
+  spec?: ProxySpec | null;
+  scheme?: ProxyScheme | null;
+  host?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  note?: string;
+}
+
+export interface SavedProxyUpdateInput {
+  name?: string | null;
+  proxy_input?: string | null;
+  default_scheme?: ProxyScheme | null;
+  spec?: ProxySpec | null;
+  scheme?: ProxyScheme | null;
+  host?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  keep_existing_password?: boolean;
+  note?: string | null;
+}
+
+export interface DeleteSavedProxyResult {
+  deleted: boolean;
+  affected_profiles: number;
+}
+
 export interface ProxyCheckAttempt {
   ok: boolean; exit_ip: string | null; latency_ms: number | null;
   failure_reason: ProxyFailureReason | null; http_status: number | null; error_detail: string | null;
@@ -87,6 +142,7 @@ export interface CloseCleanupPolicy {
 export interface Profile {
   id: string; serial: number; custom_no: string | null;
   name: string; group_name: string; tags: string[]; notes: string;
+  proxy_id?: string | null;
   proxy: ProxySpec | null; proxy_error: string | null; last_proxy_check: ProxyCheckResult | null;
   fingerprint: FingerprintConfig;
   fp_expected: ObservedFingerprint | null; fp_observed: ObservedFingerprint | null; fp_verdict: FingerprintVerdict | null;
@@ -98,6 +154,7 @@ export interface Profile {
 export interface ProfileCreateInput {
   id?: string | null; custom_no?: string | null; name: string;
   group_name?: string; tags?: string[]; notes?: string;
+  proxy_id?: string | null;
   proxy?: ProxySpec | null; last_proxy_check?: ProxyCheckResult | null;
   platform_os?: PlatformOs | null; fingerprint?: FingerprintConfig | null;
   webrtc_policy?: WebRtcPolicy | null; keep_open?: boolean; block_agent_access?: boolean;
@@ -107,6 +164,7 @@ export interface ProfileCreateInput {
 export interface ProfileUpdateInput {
   name?: string | null; custom_no?: string | null; clear_custom_no?: boolean;
   group_name?: string | null; tags?: string[] | null; notes?: string | null;
+  proxy_id?: string | null; clear_proxy_id?: boolean;
   proxy?: ProxySpec | null; clear_proxy?: boolean; last_proxy_check?: ProxyCheckResult | null;
   proxy_error?: string | null; clear_proxy_error?: boolean;
   fingerprint?: FingerprintConfig | null; webrtc_policy?: WebRtcPolicy | null;
@@ -182,6 +240,7 @@ export interface PingResponse { ok: boolean; appName: string; core: CoreHealth; 
 
 export interface BootstrapPayload {
   profiles: Profile[]; groups: GroupRecord[]; extensions: ExtensionRecord[];
+  saved_proxies: SavedProxyView[];
   runtimes: RuntimeInfo[]; runtime_views: ProfileRuntimeView[]; settings: AppSettings;
   core?: CoreHealth;
 }
@@ -211,7 +270,7 @@ export interface UpdaterProgressEvent {
   total_bytes: number | null;
 }
 
-export type NavSection = "all" | "running" | "keep_open" | "extensions" | "trash";
+export type NavSection = "all" | "running" | "keep_open" | "proxies" | "extensions" | "trash";
 export type ViewMode = "cards" | "table";
 export type ProfileModalTab = "general" | "proxy" | "fingerprint" | "credentials" | "session";
 export type SettingsTab = "runtime" | "mcp" | "general";

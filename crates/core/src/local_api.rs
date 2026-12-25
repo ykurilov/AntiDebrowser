@@ -165,6 +165,7 @@ pub struct ProfileWithRuntime {
     pub group_name: String,
     pub tags: Vec<String>,
     pub notes: String,
+    #[serde(default)] pub proxy_id: Option<String>,
     pub proxy: Option<ProxySummary>,
     pub proxy_error: Option<String>,
     pub platform_os: PlatformOs,
@@ -201,7 +202,7 @@ impl ProfileWithRuntime {
         Self {
             id: p.id.clone(), serial: p.serial, custom_no: p.custom_no.clone(),
             name: p.name.clone(), group_name: p.group_name.clone(), tags: p.tags.clone(),
-            notes: p.notes.clone(), proxy: p.proxy.as_ref().map(|x| x.to_safe_summary()),
+            notes: p.notes.clone(), proxy_id: p.proxy_id.clone(), proxy: p.proxy.as_ref().map(|x| x.to_safe_summary()),
             proxy_error: p.proxy_error.clone(), platform_os: p.fingerprint.platform_os,
             timezone: p.fingerprint.timezone.clone(), locale: p.fingerprint.locale.clone(),
             screen_width: p.fingerprint.screen_width, screen_height: p.fingerprint.screen_height,
@@ -217,6 +218,7 @@ struct ApiCreateProfileRequest {
     #[serde(default)] pub id: Option<String>,
     #[serde(default)] pub custom_no: Option<String>,
     #[serde(default)] pub platform_os: Option<PlatformOs>,
+    #[serde(default)] pub proxy_id: Option<String>,
     #[serde(default)] pub proxy_raw: Option<String>,
     #[serde(default)] pub group_name: Option<String>,
     #[serde(default)] pub tags: Option<Vec<String>>,
@@ -232,6 +234,8 @@ struct ApiUpdateProfileRequest {
     pub name: Option<String>,
     pub custom_no: Option<String>,
     pub clear_custom_no: Option<bool>,
+    pub proxy_id: Option<String>,
+    pub clear_proxy_id: Option<bool>,
     pub proxy_raw: Option<String>,
     pub clear_proxy: Option<bool>,
     pub group_name: Option<String>,
@@ -773,7 +777,7 @@ fn handle_create_profile(body: &[u8], state: &LocalApiState) -> ApiResult {
     let input = ProfileCreateInput {
         id: req.id, custom_no: req.custom_no, name: req.name,
         group_name: req.group_name.unwrap_or_default(), tags: req.tags.unwrap_or_default(),
-        notes: req.notes.unwrap_or_default(), proxy, platform_os: req.platform_os,
+        notes: req.notes.unwrap_or_default(), proxy_id: req.proxy_id, proxy, platform_os: req.platform_os,
         webrtc_policy: req.webrtc_policy, keep_open: req.keep_open.unwrap_or(false),
         block_agent_access: false, extensions: req.extensions.unwrap_or_default(), ..Default::default()
     };
@@ -788,6 +792,7 @@ async fn handle_update_profile(raw_id: &str, body: &[u8], state: &LocalApiState)
     let mut patch = ProfileUpdateInput {
         name: req.name, custom_no: req.custom_no, clear_custom_no: req.clear_custom_no.unwrap_or(false),
         group_name: req.group_name, tags: req.tags, notes: req.notes,
+        proxy_id: req.proxy_id, clear_proxy_id: req.clear_proxy_id.unwrap_or(false),
         webrtc_policy: req.webrtc_policy, keep_open: req.keep_open, extensions: req.extensions,
         ..Default::default()
     };

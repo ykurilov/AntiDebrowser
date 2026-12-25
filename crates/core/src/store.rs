@@ -16,9 +16,11 @@ use crate::fingerprint::{
 };
 use crate::models::{
     AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
-    CredentialUpdateInput, DomainPacingRule, ExtensionRecord, FingerprintVerdict, GroupRecord,
-    LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode, Profile, ProfileCreateInput,
-    ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus, RedactedString, WebRtcPolicy,
+    CredentialUpdateInput, DeleteSavedProxyResult, DomainPacingRule, ExtensionRecord,
+    FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode,
+    Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
+    ProxyStatus, RedactedString, SavedProxy, SavedProxyCreateInput, SavedProxyUpdateInput,
+    SavedProxyView, WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_existing_profile_dir, resolve_profile_dir, validate_profile_id,
@@ -180,10 +182,26 @@ impl Store {
                 password TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_profile_credentials_profile_id ON profile_credentials(profile_id);",
+            CREATE INDEX IF NOT EXISTS idx_profile_credentials_profile_id ON profile_credentials(profile_id);
+            CREATE TABLE IF NOT EXISTS saved_proxies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                password TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                last_check_json TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_saved_proxies_name ON saved_proxies(name);",
         )?;
         ensure_column(&conn, "profiles", "close_cleanup_json", "TEXT NOT NULL DEFAULT '{}'")?;
         ensure_column(&conn, "profiles", "block_agent_access", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "profiles", "proxy_id", "TEXT")?;
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_proxy_id ON profiles(proxy_id)", [])?;
         migrate_plaintext_secrets(&mut conn, &self.vault)?;
         let collisions = find_case_insensitive_id_collisions_with_conn(&conn)?;
         if !collisions.is_empty() {
@@ -209,6 +227,7 @@ impl Store {
         let name = require_non_empty(&input.name, "profile name")?;
         let group_name = input.group_name.trim().to_owned();
         let custom_no = clean_opt_string(input.custom_no);
+        let proxy_id = clean_opt_string(input.proxy_id);
         let tags = clean_string_list(input.tags);
         let extensions = clean_string_list(input.extensions);
         let fingerprint = input.fingerprint.unwrap_or_else(|| {
@@ -222,24 +241,28 @@ impl Store {
         if conn.query_row("SELECT 1 FROM profiles WHERE LOWER(id) = LOWER(?1)", params![&id], |_| Ok(())).optional()?.is_some() {
             return Err(StoreError::AlreadyExists(id));
         }
+        if let Some(ref spid) = proxy_id {
+            ensure_saved_proxy_exists(&conn, spid)?;
+        }
         if !group_name.is_empty() {
             ensure_group_exists(&conn, &group_name, now)?;
         }
-        let last_check = input.proxy.as_ref().and(input.last_proxy_check.as_ref()).map(sanitize_proxy_check_for_storage);
+        let inline_proxy = if proxy_id.is_some() { None } else { input.proxy.as_ref() };
+        let last_check = inline_proxy.and(input.last_proxy_check.as_ref()).map(sanitize_proxy_check_for_storage);
         let proxy_error = last_check.as_ref().and_then(proxy_error_from_check);
-        let proxy_json = serialize_proxy_encrypted(&self.vault, input.proxy.as_ref())?;
+        let proxy_json = serialize_proxy_encrypted(&self.vault, inline_proxy)?;
         conn.execute(
             "INSERT INTO profiles (
-                id, custom_no, name, group_name, tags_json, notes, proxy_json, proxy_error,
+                id, custom_no, name, group_name, tags_json, notes, proxy_id, proxy_json, proxy_error,
                 last_proxy_check_json, fingerprint_seed, platform_os, screen_width, screen_height,
                 hardware_concurrency, locale, timezone, timezone_manual, stealth_ext_enabled,
                 fingerprint_json, fp_expected_json, fp_observed_json, fp_verdict_json,
                 webrtc_policy, keep_open, block_agent_access, close_cleanup_json, extensions_json,
                 trashed_at, created_at, updated_at, last_open_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,NULL,NULL,?20,?21,?22,?23,?24,0,?25,?25,NULL)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,NULL,NULL,NULL,?21,?22,?23,?24,?25,0,?26,?26,NULL)",
             params![
                 &id, &custom_no, &name, &group_name, serde_json::to_string(&tags)?, &input.notes,
-                proxy_json, &proxy_error, to_json_opt(last_check.as_ref())?,
+                &proxy_id, proxy_json, &proxy_error, to_json_opt(last_check.as_ref())?,
                 i64::from(fingerprint.seed), fingerprint.platform_os.as_str(),
                 i64::from(fingerprint.screen_width), i64::from(fingerprint.screen_height),
                 i64::from(fingerprint.hardware_concurrency), &fingerprint.locale, &fingerprint.timezone,
@@ -324,18 +347,32 @@ impl Store {
         if let Some(tags) = patch.tags { p.tags = clean_string_list(tags); }
         if let Some(notes) = patch.notes { p.notes = notes; }
 
+        let had_any_proxy = p.proxy.is_some() || p.proxy_id.is_some();
+        if patch.clear_proxy_id {
+            p.proxy_id = None;
+        } else if let Some(raw_pid) = patch.proxy_id {
+            let cleaned = clean_opt_string(Some(raw_pid));
+            if let Some(ref spid) = cleaned {
+                ensure_saved_proxy_exists(&conn, spid)?;
+                if p.proxy_id.as_deref() != Some(spid.as_str()) {
+                    p.last_proxy_check = None;
+                    if patch.proxy_error.is_none() { p.proxy_error = None; }
+                }
+                p.proxy_id = Some(spid.clone());
+                // Switching to a library proxy clears any inline proxy spec unless explicitly supplied.
+                if patch.proxy.is_none() {
+                    p.proxy = None;
+                }
+            } else {
+                p.proxy_id = None;
+            }
+        }
+
         if patch.clear_proxy {
             p.proxy = None;
-            p.last_proxy_check = None;
-            if patch.proxy_error.is_none() { p.proxy_error = None; }
-            if patch.fingerprint.is_none() && !p.fingerprint.timezone_manual {
-                let sys_tz = crate::locale::system_timezone();
-                p.fingerprint.timezone = sys_tz.clone();
-                p.fingerprint.locale = crate::locale::locale_for_country_or_tz(None, Some(&sys_tz));
-                p.fingerprint.languages = crate::locale::languages_for_locale(&p.fingerprint.locale);
-                if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
-                    p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
-                }
+            if p.proxy_id.is_none() {
+                p.last_proxy_check = None;
+                if patch.proxy_error.is_none() { p.proxy_error = None; }
             }
         } else if let Some(mut proxy) = patch.proxy {
             proxy.has_password = !proxy.password.is_empty() || proxy.has_password;
@@ -347,8 +384,22 @@ impl Store {
             p.proxy = Some(proxy);
         }
 
+        if had_any_proxy && p.proxy.is_none() && p.proxy_id.is_none() {
+            p.last_proxy_check = None;
+            if patch.proxy_error.is_none() { p.proxy_error = None; }
+            if patch.fingerprint.is_none() && !p.fingerprint.timezone_manual {
+                let sys_tz = crate::locale::system_timezone();
+                p.fingerprint.timezone = sys_tz.clone();
+                p.fingerprint.locale = crate::locale::locale_for_country_or_tz(None, Some(&sys_tz));
+                p.fingerprint.languages = crate::locale::languages_for_locale(&p.fingerprint.locale);
+                if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
+                    p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
+                }
+            }
+        }
+
         if patch.clear_proxy_error { p.proxy_error = None; } else if let Some(e) = patch.proxy_error { p.proxy_error = Some(e); }
-        if let Some(check) = patch.last_proxy_check { if p.proxy.is_some() { p.last_proxy_check = Some(sanitize_proxy_check_for_storage(&check)); } }
+        if let Some(check) = patch.last_proxy_check { if p.proxy.is_some() || p.proxy_id.is_some() { p.last_proxy_check = Some(sanitize_proxy_check_for_storage(&check)); } }
         if let Some(fp) = patch.fingerprint {
             if fp != p.fingerprint {
                 p.fp_expected = None;
@@ -378,7 +429,7 @@ impl Store {
                 timezone=?16, timezone_manual=?17, stealth_ext_enabled=?18, fingerprint_json=?19,
                 webrtc_policy=?20, keep_open=?21, extensions_json=?22, updated_at=?23,
                 fp_expected_json=?24, fp_observed_json=?25, fp_verdict_json=?26,
-                close_cleanup_json=?27, block_agent_access=?28
+                close_cleanup_json=?27, block_agent_access=?28, proxy_id=?29
             WHERE id=?1",
             params![
                 &p.id, &p.custom_no, &p.name, &p.group_name, serde_json::to_string(&p.tags)?, &p.notes,
@@ -391,7 +442,7 @@ impl Store {
                 i64::from(p.keep_open), serde_json::to_string(&p.extensions)?, p.updated_at,
                 to_json_opt(p.fp_expected.as_ref())?, to_json_opt(p.fp_observed.as_ref())?,
                 to_json_opt(p.fp_verdict.as_ref())?, serde_json::to_string(&p.close_cleanup)?,
-                i64::from(p.block_agent_access),
+                i64::from(p.block_agent_access), &p.proxy_id,
             ],
         )?;
         if p.block_agent_access {
@@ -540,7 +591,8 @@ impl Store {
             ProfileCreateInput {
                 id: Some(new_id.clone()), custom_no: None,
                 name: clean_opt_string(new_name).unwrap_or_else(|| format!("{} (Copy)", source.name)),
-                group_name: source.group_name, tags: source.tags, notes: source.notes, proxy: source.proxy,
+                group_name: source.group_name, tags: source.tags, notes: source.notes,
+                proxy_id: source.proxy_id, proxy: source.proxy,
                 platform_os: Some(fp.platform_os), fingerprint: Some(fp),
                 webrtc_policy: Some(source.webrtc_policy), keep_open: false,
                 block_agent_access: source.block_agent_access, close_cleanup: Some(source.close_cleanup),
@@ -843,6 +895,175 @@ impl Store {
         Ok(self.lock()?.execute("DELETE FROM profile_credentials WHERE id = ?1", params![credential_id])? > 0)
     }
 
+    // ========================================================================
+    // Shared Saved Proxies Library
+    // ========================================================================
+
+    pub fn list_saved_proxies(&self) -> Result<Vec<SavedProxyView>, StoreError> {
+        let conn = self.lock()?;
+        let rows = query_all(
+            &conn,
+            "SELECT
+                sp.id, sp.name, sp.scheme, sp.host, sp.port, sp.username, sp.password,
+                sp.note, sp.last_check_json, sp.created_at, sp.updated_at,
+                (SELECT COUNT(*) FROM profiles p WHERE p.proxy_id = sp.id AND p.trashed_at = 0) AS usage_count
+             FROM saved_proxies sp
+             ORDER BY sp.created_at ASC, sp.id ASC",
+            [],
+            |r| {
+                let raw_proxy = row_to_saved_proxy_raw(r)?;
+                let usage_count = usize::try_from(r.get::<_, i64>(11)?).unwrap_or(0);
+                Ok((raw_proxy, usage_count))
+            },
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (mut proxy, usage_count) in rows {
+            decrypt_saved_proxy(&self.vault, &mut proxy)?;
+            out.push(proxy.to_view(usage_count));
+        }
+        Ok(out)
+    }
+
+    pub fn get_saved_proxy(&self, id: &str) -> Result<Option<SavedProxy>, StoreError> {
+        let conn = self.lock()?;
+        fetch_saved_proxy_by_id(&conn, &self.vault, id)
+    }
+
+    pub fn get_saved_proxy_view(&self, id: &str) -> Result<Option<SavedProxyView>, StoreError> {
+        let conn = self.lock()?;
+        let Some(proxy) = fetch_saved_proxy_by_id(&conn, &self.vault, id)? else {
+            return Ok(None);
+        };
+        let usage = saved_proxy_usage_count(&conn, &proxy.id)?;
+        Ok(Some(proxy.to_view(usage)))
+    }
+
+    pub fn create_saved_proxy(&self, input: SavedProxyCreateInput) -> Result<SavedProxyView, StoreError> {
+        let name = require_non_empty(&input.name, "saved proxy name")?;
+        let host = require_non_empty(&input.spec.host, "proxy host")?;
+        if input.spec.port == 0 {
+            return Err(StoreError::InvalidInput("proxy port must be in 1..=65535".to_owned()));
+        }
+        let enc_password = if input.spec.password.is_empty() {
+            String::new()
+        } else {
+            self.vault.encrypt(input.spec.password.expose())?
+        };
+        let id = format!("px_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = now_ms();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO saved_proxies (
+                id, name, scheme, host, port, username, password, note, last_check_json, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9)",
+            params![
+                &id,
+                &name,
+                input.spec.scheme.as_str(),
+                &host,
+                i64::from(input.spec.port),
+                &input.spec.username,
+                &enc_password,
+                &input.note,
+                now,
+            ],
+        )?;
+        let saved = fetch_saved_proxy_by_id(&conn, &self.vault, &id)?
+            .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
+        Ok(saved.to_view(0))
+    }
+
+    pub fn update_saved_proxy(&self, id: &str, input: SavedProxyUpdateInput) -> Result<SavedProxyView, StoreError> {
+        let conn = self.lock()?;
+        let mut existing = fetch_saved_proxy_by_id(&conn, &self.vault, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
+        let prev_key = proxy_identity_key(&existing.spec);
+
+        if let Some(name) = input.name {
+            existing.name = require_non_empty(&name, "saved proxy name")?;
+        }
+        if let Some(note) = input.note {
+            existing.note = note;
+        }
+        if let Some(mut spec) = input.spec {
+            spec.host = require_non_empty(&spec.host, "proxy host")?;
+            if spec.port == 0 {
+                return Err(StoreError::InvalidInput("proxy port must be in 1..=65535".to_owned()));
+            }
+            if spec.password.is_empty() && (input.keep_existing_password || spec.has_password) {
+                spec.password = existing.spec.password.clone();
+            }
+            spec.has_password = !spec.password.is_empty();
+            existing.spec = spec;
+        }
+
+        let new_key = proxy_identity_key(&existing.spec);
+        if new_key != prev_key {
+            existing.last_check = None;
+        }
+        existing.updated_at = now_ms();
+
+        let enc_password = if existing.spec.password.is_empty() {
+            String::new()
+        } else {
+            self.vault.encrypt(existing.spec.password.expose())?
+        };
+
+        conn.execute(
+            "UPDATE saved_proxies SET
+                name = ?2, scheme = ?3, host = ?4, port = ?5, username = ?6,
+                password = ?7, note = ?8, last_check_json = ?9, updated_at = ?10
+             WHERE id = ?1",
+            params![
+                &existing.id,
+                &existing.name,
+                existing.spec.scheme.as_str(),
+                &existing.spec.host,
+                i64::from(existing.spec.port),
+                &existing.spec.username,
+                &enc_password,
+                &existing.note,
+                to_json_opt(existing.last_check.as_ref())?,
+                existing.updated_at,
+            ],
+        )?;
+        let usage = saved_proxy_usage_count(&conn, &existing.id)?;
+        Ok(existing.to_view(usage))
+    }
+
+    pub fn delete_saved_proxy(&self, id: &str) -> Result<DeleteSavedProxyResult, StoreError> {
+        let mut conn = self.lock()?;
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE profiles SET proxy_id = NULL, updated_at = ?2 WHERE proxy_id = ?1",
+            params![id, now],
+        )?;
+        let deleted = tx.execute("DELETE FROM saved_proxies WHERE id = ?1", params![id])? > 0;
+        tx.commit()?;
+        Ok(DeleteSavedProxyResult { deleted, affected_profiles: affected })
+    }
+
+    pub fn save_saved_proxy_check(&self, id: &str, result: &ProxyCheckResult) -> Result<SavedProxyView, StoreError> {
+        let conn = self.lock()?;
+        let mut existing = fetch_saved_proxy_by_id(&conn, &self.vault, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
+        let sanitized = sanitize_proxy_check_for_storage(result);
+        let now = now_ms();
+        conn.execute(
+            "UPDATE saved_proxies SET last_check_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, serde_json::to_string(&sanitized)?, now],
+        )?;
+        existing.last_check = Some(sanitized);
+        existing.updated_at = now;
+        let usage = saved_proxy_usage_count(&conn, &existing.id)?;
+        Ok(existing.to_view(usage))
+    }
+
+    pub fn resolve_effective_proxy(&self, profile: &Profile) -> Result<Option<ProxySpec>, StoreError> {
+        resolve_effective_proxy(self, profile)
+    }
+
     pub fn get_settings(&self, default_data_dir: &str) -> Result<AppSettings, StoreError> {
         let conn = self.lock()?;
         read_settings_with_conn(&conn, default_data_dir)
@@ -1024,8 +1245,23 @@ const PROFILE_SELECT_COLS: &str = "
     rowid, id, custom_no, name, group_name, tags_json, notes, proxy_json, proxy_error,
     last_proxy_check_json, fingerprint_json, fp_expected_json, fp_observed_json, fp_verdict_json,
     webrtc_policy, keep_open, close_cleanup_json, extensions_json, trashed_at, created_at,
-    updated_at, last_open_at, block_agent_access
+    updated_at, last_open_at, block_agent_access, proxy_id
 ";
+
+/// Resolves the effective `ProxySpec` for a profile: if `profile.proxy_id` is set,
+/// loads the up-to-date proxy from `saved_proxies`; otherwise falls back to inline `profile.proxy`.
+pub fn resolve_effective_proxy(store: &Store, profile: &Profile) -> Result<Option<ProxySpec>, StoreError> {
+    if let Some(ref pid) = profile.proxy_id {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            return match store.get_saved_proxy(trimmed)? {
+                Some(saved) => Ok(Some(saved.spec)),
+                None => Err(StoreError::NotFound(format!("saved proxy '{trimmed}'"))),
+            };
+        }
+    }
+    Ok(profile.proxy.clone())
+}
 
 const LAUNCH_COLS: &str = "
     profile_id, pid, debug_port, relay_port, ws_url, started_at,
@@ -1120,6 +1356,13 @@ fn migrate_plaintext_secrets(conn: &mut Connection, vault: &Vault) -> Result<(),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    let saved_proxy_rows: Vec<(String, String)> = query_all(
+        conn,
+        "SELECT id, password FROM saved_proxies WHERE password != ''",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
     let mut cred_updates: Vec<(String, String)> = Vec::new();
     for (id, raw_pw) in cred_rows {
         if !raw_pw.is_empty() && !Vault::is_encrypted(&raw_pw) {
@@ -1138,7 +1381,14 @@ fn migrate_plaintext_secrets(conn: &mut Connection, vault: &Vault) -> Result<(),
         }
     }
 
-    if cred_updates.is_empty() && proxy_updates.is_empty() {
+    let mut saved_proxy_updates: Vec<(String, String)> = Vec::new();
+    for (id, raw_pw) in saved_proxy_rows {
+        if !raw_pw.is_empty() && !Vault::is_encrypted(&raw_pw) {
+            saved_proxy_updates.push((id, vault.encrypt(&raw_pw)?));
+        }
+    }
+
+    if cred_updates.is_empty() && proxy_updates.is_empty() && saved_proxy_updates.is_empty() {
         return Ok(());
     }
 
@@ -1148,6 +1398,9 @@ fn migrate_plaintext_secrets(conn: &mut Connection, vault: &Vault) -> Result<(),
     }
     for (id, enc_json) in proxy_updates {
         tx.execute("UPDATE profiles SET proxy_json = ?2 WHERE id = ?1", params![&id, &enc_json])?;
+    }
+    for (id, enc_pw) in saved_proxy_updates {
+        tx.execute("UPDATE saved_proxies SET password = ?2 WHERE id = ?1", params![&id, &enc_pw])?;
     }
     tx.commit()?;
     Ok(())
@@ -1172,7 +1425,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
         serial: row.get(0)?, id: row.get(1)?, custom_no: row.get(2)?, name: row.get(3)?,
         group_name: row.get(4)?, tags: parse_json_col(&row.get::<_, String>(5)?, 5)?,
-        notes: row.get(6)?, proxy: parse_opt_json_col(row.get(7)?, 7)?, proxy_error: row.get(8)?,
+        notes: row.get(6)?, proxy_id: row.get(23)?, proxy: parse_opt_json_col(row.get(7)?, 7)?, proxy_error: row.get(8)?,
         last_proxy_check: parse_opt_json_col(row.get(9)?, 9)?,
         fingerprint: parse_json_col(&row.get::<_, String>(10)?, 10)?,
         fp_expected: parse_opt_json_col(row.get(11)?, 11)?,
@@ -1185,6 +1438,99 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         trashed_at: row.get(18)?, created_at: row.get(19)?, updated_at: row.get(20)?,
         last_open_at: row.get(21)?, block_agent_access: row.get::<_, i64>(22)? != 0,
     })
+}
+
+fn parse_proxy_scheme_col(raw: &str, col_idx: usize) -> rusqlite::Result<ProxyScheme> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "http" => Ok(ProxyScheme::Http),
+        "https" => Ok(ProxyScheme::Https),
+        "socks5" => Ok(ProxyScheme::Socks5),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            col_idx,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown proxy scheme '{other}'"),
+            )),
+        )),
+    }
+}
+
+fn row_to_saved_proxy_raw(row: &Row<'_>) -> rusqlite::Result<SavedProxy> {
+    let scheme_raw: String = row.get(2)?;
+    let scheme = parse_proxy_scheme_col(&scheme_raw, 2)?;
+    let port_i64: i64 = row.get(4)?;
+    let port = u16::try_from(port_i64).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Integer, Box::new(err))
+    })?;
+    let raw_pw: String = row.get(6)?;
+    let has_password = !raw_pw.is_empty();
+    Ok(SavedProxy {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        spec: ProxySpec {
+            scheme,
+            host: row.get(3)?,
+            port,
+            username: row.get(5)?,
+            password: RedactedString::new(raw_pw),
+            has_password,
+        },
+        note: row.get(7)?,
+        last_check: parse_opt_json_col(row.get(8)?, 8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn decrypt_saved_proxy(vault: &Vault, proxy: &mut SavedProxy) -> Result<(), StoreError> {
+    let raw = proxy.spec.password.expose();
+    if !raw.is_empty() {
+        let plain = if Vault::is_encrypted(raw) {
+            vault.decrypt(raw)?
+        } else {
+            raw.to_owned()
+        };
+        proxy.spec.password = RedactedString::new(plain);
+    }
+    proxy.spec.has_password = !proxy.spec.password.is_empty();
+    Ok(())
+}
+
+fn fetch_saved_proxy_by_id(conn: &Connection, vault: &Vault, id: &str) -> Result<Option<SavedProxy>, StoreError> {
+    let mut opt = conn
+        .query_row(
+            "SELECT id, name, scheme, host, port, username, password, note, last_check_json, created_at, updated_at
+             FROM saved_proxies WHERE id = ?1",
+            params![id],
+            row_to_saved_proxy_raw,
+        )
+        .optional()
+        .map_err(StoreError::Sqlite)?;
+    if let Some(ref mut sp) = opt {
+        decrypt_saved_proxy(vault, sp)?;
+    }
+    Ok(opt)
+}
+
+fn ensure_saved_proxy_exists(conn: &Connection, id: &str) -> Result<(), StoreError> {
+    let exists = conn
+        .query_row("SELECT 1 FROM saved_proxies WHERE id = ?1", params![id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(StoreError::NotFound(format!("saved proxy '{id}'")));
+    }
+    Ok(())
+}
+
+fn saved_proxy_usage_count(conn: &Connection, id: &str) -> Result<usize, StoreError> {
+    let cnt: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM profiles WHERE proxy_id = ?1 AND trashed_at = 0",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(cnt).unwrap_or(0))
 }
 
 fn fetch_credential_secret(conn: &Connection, vault: &Vault, id: &str) -> Result<Option<CredentialRecord>, StoreError> {
@@ -2387,5 +2733,183 @@ mod tests {
         assert!(!migrated_proxy.contains("LEGACY_PLAIN_PROXY_PW") && migrated_proxy.contains("enc:v1:"));
         let migrated_cred: String = conn.query_row("SELECT password FROM profile_credentials WHERE id = 'c_legacy000001'", [], |r| r.get(0)).unwrap();
         assert!(Vault::is_encrypted(&migrated_cred) && !migrated_cred.contains("LEGACY_PLAIN_CRED_PW"));
+    }
+
+    #[test]
+    fn saved_proxies_crud_encryption_migration_unlink_and_resolve() {
+        let dir = TempDirGuard::new("saved-proxies");
+        let db_path = dir.path().join("antidebrowser.db");
+
+        // 1. Create a legacy DB without `proxy_id` column on `profiles` and without `saved_proxies`
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY, custom_no TEXT, name TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT '', proxy_json TEXT, proxy_error TEXT,
+                    last_proxy_check_json TEXT, fingerprint_seed INTEGER NOT NULL,
+                    platform_os TEXT NOT NULL, screen_width INTEGER NOT NULL,
+                    screen_height INTEGER NOT NULL, hardware_concurrency INTEGER NOT NULL,
+                    locale TEXT NOT NULL, timezone TEXT NOT NULL,
+                    timezone_manual INTEGER NOT NULL DEFAULT 0,
+                    stealth_ext_enabled INTEGER NOT NULL DEFAULT 1,
+                    fingerprint_json TEXT NOT NULL, fp_expected_json TEXT,
+                    fp_observed_json TEXT, fp_verdict_json TEXT,
+                    webrtc_policy TEXT NOT NULL DEFAULT 'disable_non_proxied_udp',
+                    keep_open INTEGER NOT NULL DEFAULT 0,
+                    block_agent_access INTEGER NOT NULL DEFAULT 0,
+                    close_cleanup_json TEXT NOT NULL DEFAULT '{}',
+                    extensions_json TEXT NOT NULL DEFAULT '[]',
+                    trashed_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_open_at INTEGER
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening Store runs soft migration adding `proxy_id` and `saved_proxies`
+        let store = Store::open(&db_path).unwrap();
+
+        // 2. Create saved proxy with secret password -> encrypted in SQLite, masked in view
+        let created_view = store
+            .create_saved_proxy(SavedProxyCreateInput {
+                name: "Нидерланды — основной".into(),
+                spec: ProxySpec {
+                    scheme: ProxyScheme::Socks5,
+                    host: "198.51.100.77".into(),
+                    port: 1080,
+                    username: "nl_user".into(),
+                    password: RedactedString::new("SUPER_SECRET_SAVED_PW"),
+                    has_password: true,
+                },
+                note: "Основной для эфиров".into(),
+            })
+            .unwrap();
+        assert!(created_view.id.starts_with("px_") && created_view.id.len() == 15);
+        assert_eq!(created_view.masked_endpoint, "socks5://•••");
+        assert!(created_view.has_auth && created_view.has_password);
+        assert_eq!(created_view.usage_count, 0);
+        let view_json = serde_json::to_string(&created_view).unwrap();
+        assert!(!view_json.contains("198.51.100.77"));
+        assert!(!view_json.contains("nl_user"));
+        assert!(!view_json.contains("SUPER_SECRET_SAVED_PW"));
+
+        // Verify password is encrypted with enc:v1: in raw SQLite
+        {
+            let conn = store.lock().unwrap();
+            let raw_pw: String = conn
+                .query_row("SELECT password FROM saved_proxies WHERE id = ?1", params![&created_view.id], |r| r.get(0))
+                .unwrap();
+            assert!(Vault::is_encrypted(&raw_pw) && !raw_pw.contains("SUPER_SECRET_SAVED_PW"));
+        }
+
+        // get_saved_proxy decrypts password internally
+        let full = store.get_saved_proxy(&created_view.id).unwrap().unwrap();
+        assert_eq!(full.spec.password.expose(), "SUPER_SECRET_SAVED_PW");
+
+        // 3. Save proxy check strips direct_ip
+        let mut chk = sample_check("198.51.100.77");
+        chk.direct_ip = Some("203.0.113.55".into());
+        let checked_view = store.save_saved_proxy_check(&created_view.id, &chk).unwrap();
+        assert_eq!(checked_view.last_check.as_ref().unwrap().direct_ip, None);
+        {
+            let conn = store.lock().unwrap();
+            let raw_chk: String = conn
+                .query_row("SELECT last_check_json FROM saved_proxies WHERE id = ?1", params![&created_view.id], |r| r.get(0))
+                .unwrap();
+            assert!(!raw_chk.contains("203.0.113.55"));
+        }
+
+        // 4. Update saved proxy keeping existing password when new password is empty
+        let updated_view = store
+            .update_saved_proxy(
+                &created_view.id,
+                SavedProxyUpdateInput {
+                    name: Some("Нидерланды — обновлённый".into()),
+                    spec: Some(ProxySpec {
+                        scheme: ProxyScheme::Socks5,
+                        host: "198.51.100.88".into(),
+                        port: 1081,
+                        username: "nl_user".into(),
+                        password: RedactedString::default(),
+                        has_password: true,
+                    }),
+                    keep_existing_password: true,
+                    note: Some("Новая заметка".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated_view.name, "Нидерланды — обновлённый");
+        assert!(updated_view.has_password);
+        // Host changed -> last_check invalidated
+        assert!(updated_view.last_check.is_none());
+        let after_update = store.get_saved_proxy(&created_view.id).unwrap().unwrap();
+        assert_eq!(after_update.spec.host, "198.51.100.88");
+        assert_eq!(after_update.spec.port, 1081);
+        assert_eq!(after_update.spec.password.expose(), "SUPER_SECRET_SAVED_PW");
+
+        // 5. Link two profiles to saved proxy & check usage_count + resolve_effective_proxy
+        let p1 = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_lib_01".into()),
+                    name: "Lib Profile 1".into(),
+                    proxy_id: Some(created_view.id.clone()),
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        let p2 = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_lib_02".into()),
+                    name: "Lib Profile 2".into(),
+                    proxy: Some(ProxySpec {
+                        scheme: ProxyScheme::Http,
+                        host: "inline.example.com".into(),
+                        port: 8080,
+                        username: String::new(),
+                        password: RedactedString::default(),
+                        has_password: false,
+                    }),
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(p1.proxy_id.as_deref(), Some(created_view.id.as_str()));
+        assert!(p1.proxy.is_none());
+        assert_eq!(resolve_effective_proxy(&store, &p1).unwrap().unwrap().host, "198.51.100.88");
+        assert_eq!(resolve_effective_proxy(&store, &p2).unwrap().unwrap().host, "inline.example.com");
+
+        // Switch p2 to library proxy via update_profile
+        let p2_updated = store
+            .update_profile(
+                &p2.id,
+                ProfileUpdateInput {
+                    proxy_id: Some(created_view.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p2_updated.proxy_id.as_deref(), Some(created_view.id.as_str()));
+        assert!(p2_updated.proxy.is_none());
+
+        let list = store.list_saved_proxies().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].usage_count, 2);
+
+        // 6. Delete saved proxy -> transactionally unlinks both profiles and reports affected_profiles = 2
+        let del = store.delete_saved_proxy(&created_view.id).unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.affected_profiles, 2);
+        assert!(store.list_saved_proxies().unwrap().is_empty());
+        assert_eq!(store.get_profile(&p1.id).unwrap().unwrap().proxy_id, None);
+        assert_eq!(store.get_profile(&p2.id).unwrap().unwrap().proxy_id, None);
+        assert!(resolve_effective_proxy(&store, &store.get_profile(&p1.id).unwrap().unwrap()).unwrap().is_none());
     }
 }

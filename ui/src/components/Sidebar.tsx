@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Folder, FolderPlus, Layers, Pencil, Pin, PlayCircle, Puzzle, Tag, Trash2, X } from "lucide-react";
+import { Check, Folder, FolderPlus, Globe, Layers, Pencil, Pin, PlayCircle, Puzzle, Tag, Trash2, X } from "lucide-react";
 import type { GroupRecord, NavSection, RuntimeInfo } from "../types";
 import { isMacPlatform } from "../utils/format";
 import { BrandLogo } from "./BrandLogo";
@@ -8,7 +8,7 @@ interface SidebarProps {
   activeSection: NavSection;
   selectedGroup: string | null;
   selectedTag: string | null;
-  counts: { all: number; running: number; keepOpen: number; extensions: number; trash: number };
+  counts: { all: number; running: number; keepOpen: number; proxies: number; extensions: number; trash: number };
   groups: GroupRecord[];
   groupCounts: Record<string, number>;
   tags: Array<{ name: string; count: number }>;
@@ -42,12 +42,13 @@ export function Sidebar({
     { id: "all", label: "Все профили", count: counts.all, icon: Layers },
     { id: "running", label: "Запущенные", count: counts.running, icon: PlayCircle, liveGreen: true },
     { id: "keep_open", label: "Постоянные", count: counts.keepOpen, icon: Pin },
+    { id: "proxies", label: "Прокси", count: counts.proxies, icon: Globe },
     { id: "extensions", label: "Расширения", count: counts.extensions, icon: Puzzle },
     { id: "trash", label: "Корзина", count: counts.trash, icon: Trash2 },
   ];
 
   const ensureProfileSection = () => {
-    if (activeSection === "trash" || activeSection === "extensions") onSelectSection("all");
+    if (activeSection === "trash" || activeSection === "extensions" || activeSection === "proxies") onSelectSection("all");
   };
 
   const renderGroupInput = (withCancel: boolean) => (
