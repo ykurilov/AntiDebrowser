@@ -102,6 +102,7 @@ pub fn regenerate_fingerprint_with_seed(
         ],
         screen_width: device.screen_width,
         screen_height: device.screen_height,
+        screen_override: false,
         avail_width: device.avail_width,
         avail_height: device.avail_height,
         device_pixel_ratio: device.scale_factor,

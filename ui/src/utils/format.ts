@@ -18,6 +18,18 @@ export function isMacPlatform(): boolean {
   return /mac/i.test(platform) || /macintosh|mac os x/i.test(navigator.userAgent ?? "");
 }
 
+export function hostPlatformOs(): PlatformOs {
+  if (typeof navigator === "undefined") return "macos";
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ??
+    navigator.platform ??
+    navigator.userAgent ??
+    "";
+  if (/mac/i.test(platform) || /macintosh|mac os x/i.test(navigator.userAgent ?? "")) return "macos";
+  if (/win/i.test(platform) || /windows/i.test(navigator.userAgent ?? "")) return "windows";
+  return "linux";
+}
+
 export interface AvatarPalette {
   from: string;
   to: string;

@@ -180,6 +180,7 @@ pub fn prepare_profile_preferences(
     languages: &[String],
     disable_browser_signin: bool,
     has_proxy: bool,
+    block_geolocation: bool,
 ) -> io::Result<()> {
     repair_corrupt_prefs(user_data_dir)?;
     clear_stale_profile_state(user_data_dir)?;
@@ -206,6 +207,20 @@ pub fn prepare_profile_preferences(
             .insert("enabled".to_owned(), Value::Bool(false));
         ensure_nested_object(&mut root, "dns_over_https")
             .insert("mode".to_owned(), Value::String("off".to_owned()));
+    }
+    if block_geolocation {
+        let profile_obj = ensure_nested_object(&mut root, "profile");
+        let defaults = ensure_nested_object(profile_obj, "default_content_setting_values");
+        defaults.insert("geolocation".to_owned(), Value::Number(2.into()));
+    } else if let Some(defaults) = root
+        .get_mut("profile")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut("default_content_setting_values"))
+        .and_then(Value::as_object_mut)
+    {
+        if defaults.get("geolocation").and_then(Value::as_i64) == Some(2) {
+            defaults.remove("geolocation");
+        }
     }
     write_file_atomic(&prefs_path, &serialize_prefs(&root)?)
 }
@@ -523,7 +538,7 @@ mod tests {
         fs::write(&secure, secure_raw).unwrap();
         fs::write(&target, br#"{"extensions":{"settings":{"abc":{}}},"intl":{"selected_languages":"fr"},"profile":{"name":"Work","exit_type":"Crashed","exited_cleanly":false}}"#).unwrap();
 
-        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true).unwrap();
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, false).unwrap();
         for name in STALE_LOCK_FILES {
             assert!(fs::symlink_metadata(tmp.path().join(name)).is_err());
         }
@@ -535,8 +550,18 @@ mod tests {
         assert_eq!(parsed["signin"]["allowed_on_next_startup"], false);
         assert_eq!(parsed["dns_prefetching"]["enabled"], false);
         assert_eq!(parsed["dns_over_https"]["mode"], "off");
+        assert!(parsed["profile"].get("default_content_setting_values").is_none());
         assert_eq!((&parsed["profile"]["exit_type"], &parsed["profile"]["exited_cleanly"]), (&serde_json::json!("Normal"), &serde_json::json!(true)));
         assert_eq!(fs::read_to_string(&secure).unwrap(), secure_raw);
+
+        // Blocking real geolocation writes profile.default_content_setting_values.geolocation = 2
+        // and clears it back when block_geolocation becomes false.
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, true).unwrap();
+        let blocked = read_json(&target);
+        assert_eq!(blocked["profile"]["default_content_setting_values"]["geolocation"], serde_json::json!(2));
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, false).unwrap();
+        let unblocked = read_json(&target);
+        assert!(unblocked["profile"]["default_content_setting_values"].get("geolocation").is_none());
     }
 
     #[test]

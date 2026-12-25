@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ProxyCheckAttempt, ProxyCheckResult, ProxyFailureReason, ProxySpec, ProxyStatus};
+use crate::models::{ProxyCheckAttempt, ProxyCheckResult, ProxyFailureReason, ProxyScheme, ProxySpec, ProxyStatus};
 use crate::proxy::geoip::{lookup_exit_geoip, GeoIpCache, GeoIpEndpoints};
 use crate::proxy::ip::{canonical_ip, same_ip};
 use crate::proxy::relay::{ProxyRelayHandle, RelayFailureSnapshot};
+use crate::proxy::socks5::open_socks5_udp_associate;
 use crate::proxy::spec::proxy_identity_key;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +84,20 @@ fn check_result(
     latency_ms: Option<u64>,
     attempts: Vec<ProxyCheckAttempt>,
 ) -> ProxyCheckResult {
-    ProxyCheckResult { status, failure_reason, diagnostic_message, exit_ip, direct_ip, rotating, latency_ms, geo: None, attempts, checked_at: Utc::now().timestamp_millis() }
+    ProxyCheckResult {
+        status,
+        failure_reason,
+        diagnostic_message,
+        exit_ip,
+        direct_ip,
+        rotating,
+        latency_ms,
+        geo: None,
+        attempts,
+        checked_at: Utc::now().timestamp_millis(),
+        udp_supported: None,
+        region_changed_from: None,
+    }
 }
 
 fn simple_error_result(status: ProxyStatus, reason: ProxyFailureReason, direct_ip: Option<String>, attempts: Vec<ProxyCheckAttempt>) -> ProxyCheckResult {
@@ -141,9 +155,15 @@ async fn run_check_with_relay(
     }
 
     let mut result = classify_attempts(direct_ip, attempts);
-    if matches!(result.status, ProxyStatus::Working | ProxyStatus::Unstable) && !options.skip_geoip {
-        let key = proxy_identity_key(proxy);
-        result.geo = lookup_exit_geoip(Some(&relay.local_proxy_url()), Some(&key), geo_cache, &options.geoip_endpoints).await;
+    if matches!(result.status, ProxyStatus::Working | ProxyStatus::Unstable) {
+        if !options.skip_geoip {
+            let key = proxy_identity_key(proxy);
+            result.geo = lookup_exit_geoip(Some(&relay.local_proxy_url()), Some(&key), geo_cache, &options.geoip_endpoints).await;
+        }
+        if proxy.scheme == ProxyScheme::Socks5 {
+            let udp_timeout = options.timeout.min(Duration::from_secs(3));
+            result.udp_supported = Some(open_socks5_udp_associate(proxy, udp_timeout).await.is_ok());
+        }
     }
     result
 }
@@ -461,7 +481,67 @@ mod tests {
         let pp = spawn_mock_http_proxy(|_, _| (http_json("200 OK", r#"{"ip":"198.51.100.77"}"#), Duration::ZERO)).await;
         let opts = ProxyCheckOptions { attempt_count: 3, timeout: Duration::from_secs(2), egress_urls: vec![format!("http://127.0.0.1:{dp}/ip")], geoip_endpoints: GeoIpEndpoints::default(), skip_geoip: true, direct_override: None };
         let real = check_proxy(&http_spec(pp), &opts, None).await;
-        assert_eq!((real.status, real.direct_ip.as_deref(), real.exit_ip.as_deref(), real.rotating), (ProxyStatus::Working, None, Some("198.51.100.77"), false));
+        assert_eq!((real.status, real.direct_ip.as_deref(), real.exit_ip.as_deref(), real.rotating, real.udp_supported), (ProxyStatus::Working, None, Some("198.51.100.77"), false, None));
         assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "check_proxy must never issue a direct non-proxied request");
+    }
+
+    async fn spawn_mock_socks5_with_udp(udp_ok: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    if s.read_exact(&mut greeting).await.is_err() { return; }
+                    if s.write_all(&[0x05, 0x00]).await.is_err() { return; }
+                    let mut req_head = [0u8; 4];
+                    if s.read_exact(&mut req_head).await.is_err() { return; }
+                    let skip = match req_head[3] {
+                        0x01 => 6usize,
+                        0x04 => 18,
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            if s.read_exact(&mut l).await.is_err() { return; }
+                            l[0] as usize + 2
+                        }
+                        _ => return,
+                    };
+                    if s.read_exact(&mut vec![0u8; skip]).await.is_err() { return; }
+                    match req_head[1] {
+                        0x01 => {
+                            let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await;
+                            let mut buf = [0u8; 1024];
+                            let _ = s.read(&mut buf).await;
+                            let resp = http_json("200 OK", r#"{"ip":"198.51.100.88"}"#);
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                        0x03 => {
+                            if udp_ok {
+                                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]).await;
+                            } else {
+                                let _ = s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                            }
+                        }
+                        _ => {
+                            let _ = s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn check_proxy_probes_socks5_udp_associate_support() {
+        let udp_ok_port = spawn_mock_socks5_with_udp(true).await;
+        let ok_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: udp_ok_port, username: String::new(), password: RedactedString::default(), has_password: false };
+        let res_ok = check_proxy(&ok_spec, &base_opts(Some("203.0.113.5")), None).await;
+        assert_eq!((res_ok.status, res_ok.udp_supported), (ProxyStatus::Working, Some(true)));
+
+        let tcp_only_port = spawn_mock_socks5_with_udp(false).await;
+        let tcp_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: tcp_only_port, username: String::new(), password: RedactedString::default(), has_password: false };
+        let res_tcp = check_proxy(&tcp_spec, &base_opts(Some("203.0.113.5")), None).await;
+        assert_eq!((res_tcp.status, res_tcp.udp_supported), (ProxyStatus::Working, Some(false)));
     }
 }

@@ -514,6 +514,7 @@ mod tests {
             status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
             exit_ip: Some("203.0.113.10".into()), direct_ip: Some("192.0.2.1".into()),
             rotating: false, latency_ms: Some(42), geo: None, attempts: vec![], checked_at: 1_700_000_000_000,
+            udp_supported: None, region_changed_from: None,
         };
 
         let profile = mk_profile(&state, ProfileCreateInput {

@@ -1203,7 +1203,13 @@ pub async fn check_proxy_spec(
     let mut result = proxy::check_proxy(&effective_proxy, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
     normalize_proxy_check_geo(&mut result);
     let persisted = if let Some(pid) = pid {
-        persist_proxy_check_if_unchanged(&state, pid, &effective_proxy, &result)?
+        let saved = persist_proxy_check_if_unchanged(&state, pid, &effective_proxy, &result)?;
+        if saved {
+            if let Some(updated_check) = state.store.get_profile(pid)?.and_then(|p| p.last_proxy_check) {
+                result = updated_check;
+            }
+        }
+        saved
     } else {
         false
     };

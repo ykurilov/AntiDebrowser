@@ -239,6 +239,10 @@ pub struct ProxyCheckResult {
     pub geo: Option<GeoIpInfo>,
     pub attempts: Vec<ProxyCheckAttempt>,
     pub checked_at: i64,
+    #[serde(default)]
+    pub udp_supported: Option<bool>,
+    #[serde(default)]
+    pub region_changed_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -288,6 +292,8 @@ pub struct FingerprintConfig {
     pub ua_ch_brands: Vec<UaChBrand>,
     pub screen_width: u32,
     pub screen_height: u32,
+    #[serde(default)]
+    pub screen_override: bool,
     pub avail_width: u32,
     pub avail_height: u32,
     pub device_pixel_ratio: f64,
@@ -798,12 +804,14 @@ mod tests {
                 geo: Some(GeoIpInfo { ip: "198.51.100.7".into(), country_code: Some("DE".into()), country_name: Some("Germany".into()), region: Some("Berlin".into()), city: Some("Berlin".into()), timezone: Some("Europe/Berlin".into()), locale: Some("de-DE".into()), isp: Some("ISP".into()), latitude: Some(52.52), longitude: Some(13.405), source: "geojs".into() }),
                 attempts: vec![ProxyCheckAttempt { ok: true, exit_ip: Some("198.51.100.7".into()), latency_ms: Some(142), failure_reason: None, http_status: Some(200), error_detail: None }],
                 checked_at: 1_760_000_000,
+                udp_supported: None,
+                region_changed_from: None,
             }),
             fingerprint: FingerprintConfig {
                 seed: 123_456_789, platform_os: PlatformOs::MacOs, user_agent: "Mozilla/5.0".into(),
                 ua_ch_platform: "macOS".into(), ua_ch_platform_version: "15.2.0".into(),
                 ua_ch_brands: vec![UaChBrand { brand: "Chromium".into(), version: "136".into() }],
-                screen_width: 1920, screen_height: 1080, avail_width: 1920, avail_height: 1055,
+                screen_width: 1920, screen_height: 1080, screen_override: false, avail_width: 1920, avail_height: 1055,
                 device_pixel_ratio: 2.0, color_depth: 24, webgl_vendor: "Google Inc. (Apple)".into(),
                 webgl_renderer: "ANGLE".into(), canvas_noise: true, audio_noise: true, webgl_noise: false,
                 hardware_concurrency: 8, device_memory: 8, timezone: "Europe/Berlin".into(),
