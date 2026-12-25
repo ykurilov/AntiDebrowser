@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
@@ -40,6 +41,11 @@ const STALE_EVENT_DRAIN: Duration = Duration::from_millis(10);
 const DCL_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ISOLATED_WORLD_NAME: &str = "antidebrowser_internal";
 const HUMAN_CHAR_TYPING_LIMIT: usize = 120;
+
+/// Process-wide monotonic snapshot ref counter so reconnecting `CdpBrowserSession`
+/// or switching profiles never resets refs back to `e1` and never collides with
+/// handles already held in an agent's context.
+static GLOBAL_NEXT_REF_ID: AtomicU64 = AtomicU64::new(1);
 
 macro_rules! with_scoped_focus {
     ($self:expr, $sid:expr, $body:block) => {{
@@ -305,7 +311,7 @@ impl CdpBrowserSession {
             .map_err(|e| CdpSessionError::WebSocket(e.to_string()))?;
 
         let mut st = SessionState::default();
-        st.next_ref_id = 1;
+        st.next_ref_id = GLOBAL_NEXT_REF_ID.load(Ordering::Relaxed).max(1);
         Ok(Self { ws_url: resolved_ws, ws, next_id: 1, st })
     }
 
@@ -654,7 +660,10 @@ impl CdpBrowserSession {
             });
         }
 
-        let start_ref_id = self.st.next_ref_id.max(1);
+        let start_ref_id = GLOBAL_NEXT_REF_ID
+            .load(Ordering::Relaxed)
+            .max(self.st.next_ref_id)
+            .max(1);
         let expr = format!("({SNAPSHOT_JS})({start_ref_id})");
         let val = self.eval_isolated_js(&sid, &expr, DEFAULT_CMD_TIMEOUT).await?;
         let (url, title) = (str_field(&val, "url").to_owned(), str_field(&val, "title").to_owned());
@@ -663,7 +672,9 @@ impl CdpBrowserSession {
             .get("nextRefId")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| start_ref_id.saturating_add(refs_count as u64));
-        self.st.next_ref_id = self.st.next_ref_id.max(returned_next.max(start_ref_id));
+        let next_ref_id = returned_next.max(start_ref_id);
+        self.st.next_ref_id = self.st.next_ref_id.max(next_ref_id);
+        GLOBAL_NEXT_REF_ID.fetch_max(next_ref_id, Ordering::Relaxed);
         let mut text = str_field(&val, "snapshot").to_owned();
         let pending_dialog = self.st.pending_dialogs.get(&target_id).cloned();
         if let Some(ref dialog) = pending_dialog {
@@ -1020,21 +1031,26 @@ impl CdpBrowserSession {
         let spec_json = resolved_target.as_ref().map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
             r#"const spec = {spec}, dir = {dir}, dx = {dx}, dy = {dy};
-            const isScrollable = (node, sx, sy) => {{
+            const isScrollable = (node, sx, sy, allowProgrammatic) => {{
                 if (!node || node.nodeType !== 1) return false;
                 const doc = node.ownerDocument || document;
                 if (node === doc.body || node === doc.documentElement) return false;
                 const win = doc.defaultView || window;
                 const cs = win.getComputedStyle ? win.getComputedStyle(node) : null;
                 if (!cs) return false;
-                const canY = sy !== 0 && (node.scrollHeight > node.clientHeight + 1) && /(auto|scroll|overlay)/.test(cs.overflowY || '');
-                const canX = sx !== 0 && (node.scrollWidth > node.clientWidth + 1) && /(auto|scroll|overlay)/.test(cs.overflowX || '');
+                const ovY = cs.overflowY || '';
+                const ovX = cs.overflowX || '';
+                const re = allowProgrammatic ? /(auto|scroll|overlay|hidden)/ : /(auto|scroll|overlay)/;
+                const canY = sy !== 0 && (node.scrollHeight > node.clientHeight + 1) && ovY !== 'clip' && re.test(ovY);
+                const canX = sx !== 0 && (node.scrollWidth > node.clientWidth + 1) && ovX !== 'clip' && re.test(ovX);
                 return canY || canX;
             }};
             const findScrollContainer = (startEl, sx, sy) => {{
                 let cur = startEl;
+                let isExplicitTarget = true;
                 while (cur) {{
-                    if (isScrollable(cur, sx, sy)) return cur;
+                    if (isScrollable(cur, sx, sy, isExplicitTarget)) return cur;
+                    isExplicitTarget = false;
                     if (cur.parentElement) {{
                         cur = cur.parentElement;
                     }} else {{
@@ -4713,6 +4729,21 @@ mod tests {
         session.disconnect().await;
     }
 
+    fn extract_single_ref_num(snapshot_text: &str) -> u64 {
+        let marker = "[ref=e";
+        let start = snapshot_text
+            .find(marker)
+            .unwrap_or_else(|| panic!("expected {marker} in snapshot: {snapshot_text}"))
+            + marker.len();
+        let digits: String = snapshot_text[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("failed to parse ref id from {snapshot_text}: {e}"))
+    }
+
     #[tokio::test]
     async fn snapshot_ref_counter_is_monotonic_across_tabs_and_navigations() {
         use crate::test_support::{FakeCdp, FakeCdpOptions};
@@ -4723,18 +4754,83 @@ mod tests {
         session.select_tab(None, Some("T1")).await.unwrap();
 
         let s1 = session.snapshot().await.unwrap();
-        assert!(s1.text.contains("[ref=e1]"), "first snapshot should start at e1: {}", s1.text);
+        let id1 = extract_single_ref_num(&s1.text);
+        assert!(id1 >= 1, "first snapshot should have positive ref id: {}", s1.text);
 
         // Navigate (simulates new document / new isolated world)
         session.navigate("https://fake.test/page2", Some(Duration::from_secs(5))).await.unwrap();
         let s2 = session.snapshot().await.unwrap();
-        assert!(s2.text.contains("[ref=e2]"), "snapshot after navigation must continue at e2, not reset to e1: {}", s2.text);
+        let id2 = extract_single_ref_num(&s2.text);
+        assert!(id2 > id1, "snapshot after navigation must advance past e{id1}, got e{id2}: {}", s2.text);
 
         // Open and switch to a new tab (completely separate isolated world)
         session.new_tab(Some("about:blank"), false).await.unwrap();
         let s3 = session.snapshot().await.unwrap();
-        assert!(s3.text.contains("[ref=e3]"), "snapshot on new tab must continue at e3, not reset to e1: {}", s3.text);
+        let id3 = extract_single_ref_num(&s3.text);
+        assert!(id3 > id2, "snapshot on new tab must advance past e{id2}, got e{id3}: {}", s3.text);
 
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_ref_counter_is_monotonic_across_reconnects() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+
+        let mut session1 = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session1.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session1.select_tab(None, Some("T1")).await.unwrap();
+        let s1 = session1.snapshot().await.unwrap();
+        let id1 = extract_single_ref_num(&s1.text);
+        session1.disconnect().await;
+
+        // Reconnect creates a brand-new SessionState; ref counter must not reset back to e1.
+        let mut session2 = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session2.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session2.select_tab(None, Some("T1")).await.unwrap();
+        let s2 = session2.snapshot().await.unwrap();
+        let id2 = extract_single_ref_num(&s2.text);
+        session2.disconnect().await;
+
+        assert!(
+            id2 > id1,
+            "reconnected CdpBrowserSession must continue ref counter past e{id1}, got e{id2}: s1={} s2={}",
+            s1.text,
+            s2.text
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_js_allows_overflow_hidden_only_on_explicit_target_and_blocks_clip() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session.select_tab(None, Some("T1")).await.unwrap();
+
+        session.scroll(Some("down"), Some(120), None, Some("#carousel")).await.unwrap();
+        let scroll_expr = cdp
+            .commands()
+            .into_iter()
+            .filter(|c| c["method"] == "Runtime.evaluate")
+            .filter_map(|c| c.pointer("/params/expression").and_then(Value::as_str).map(str::to_owned))
+            .find(|e| e.contains("findScrollContainer"))
+            .expect("scroll must send Runtime.evaluate with findScrollContainer");
+
+        assert!(
+            scroll_expr.contains("'clip'"),
+            "scroll JS must explicitly exclude overflow: clip on target"
+        );
+        assert!(
+            scroll_expr.contains("hidden"),
+            "scroll JS must allow programmatic scrolling on explicit overflow: hidden target"
+        );
+        assert!(
+            scroll_expr.contains("/(auto|scroll|overlay)/"),
+            "scroll JS must keep strict auto|scroll|overlay check when walking ancestors"
+        );
         session.disconnect().await;
     }
 
