@@ -181,6 +181,92 @@ pub fn compute_persona_digest(
     hex_encode_lower(&Sha256::digest(&payload))
 }
 
+/// Computes legacy `persona_digest` hashes from prior app versions (before `block_agent_access`
+/// and/or `screen_override` were added to the digest input) so upgrading the app does not trigger
+/// a false `needs_restart` on already-running survivor profiles.
+pub fn compute_legacy_persona_digests(
+    fp: &FingerprintConfig,
+    proxy: Option<&ProxySpec>,
+    webrtc: WebRtcPolicy,
+    extensions: &[String],
+) -> Vec<String> {
+    #[derive(Serialize)]
+    struct ProxyDigestInput<'a> {
+        scheme: crate::models::ProxyScheme,
+        host: &'a str,
+        port: u16,
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(Serialize)]
+    struct LegacyNoBlockInput<'a, F: Serialize> {
+        fingerprint: F,
+        proxy: Option<ProxyDigestInput<'a>>,
+        webrtc: WebRtcPolicy,
+        extensions: Vec<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct LegacyWithBlockInput<'a, F: Serialize> {
+        fingerprint: F,
+        proxy: Option<ProxyDigestInput<'a>>,
+        webrtc: WebRtcPolicy,
+        extensions: Vec<&'a str>,
+        block_agent_access: bool,
+    }
+
+    let mut norm_exts: Vec<&str> = extensions.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    norm_exts.sort_unstable();
+    norm_exts.dedup();
+    let make_proxy = || {
+        proxy.map(|p| ProxyDigestInput {
+            scheme: p.scheme,
+            host: &p.host,
+            port: p.port,
+            username: &p.username,
+            password: p.password.expose(),
+        })
+    };
+
+    let mut out = Vec::with_capacity(3);
+
+    // 1. Pre-block_agent_access (with current FingerprintConfig)
+    let p1 = serde_json::to_vec(&LegacyNoBlockInput {
+        fingerprint: fp,
+        proxy: make_proxy(),
+        webrtc,
+        extensions: norm_exts.clone(),
+    })
+    .unwrap_or_default();
+    out.push(hex_encode_lower(&Sha256::digest(&p1)));
+
+    // 2 & 3. Pre-screen_override (FingerprintConfig JSON without "screen_override")
+    if let Ok(mut fp_val) = serde_json::to_value(fp) {
+        if let Some(obj) = fp_val.as_object_mut() {
+            obj.remove("screen_override");
+        }
+        let p2 = serde_json::to_vec(&LegacyNoBlockInput {
+            fingerprint: &fp_val,
+            proxy: make_proxy(),
+            webrtc,
+            extensions: norm_exts.clone(),
+        })
+        .unwrap_or_default();
+        out.push(hex_encode_lower(&Sha256::digest(&p2)));
+
+        let p3 = serde_json::to_vec(&LegacyWithBlockInput {
+            fingerprint: &fp_val,
+            proxy: make_proxy(),
+            webrtc,
+            extensions: norm_exts,
+            block_agent_access: false,
+        })
+        .unwrap_or_default();
+        out.push(hex_encode_lower(&Sha256::digest(&p3)));
+    }
+
+    out
+}
+
 pub fn compute_window_size(screen_width: u32, screen_height: u32) -> (u32, u32) {
     let w = ((f64::from(screen_width) * 0.65).round() as u32).max(800);
     let h = ((f64::from(screen_height) * 0.90).round() as u32).max(480);

@@ -314,23 +314,38 @@ pub async fn open_socks5_udp_associate(
             return Err(Socks5Error::ProtocolError("upstream UDP ASSOCIATE returned port 0".into()));
         }
 
-        // If upstream returned 0.0.0.0 or :: as BND.ADDR, substitute the TCP peer IP.
-        let effective_ip = if bnd_ip.is_unspecified() {
-            stream.peer_addr()?.ip()
-        } else {
-            bnd_ip
-        };
-
-        if !is_loopback_host(&proxy.host) && is_forbidden_relay_target(&effective_ip.to_string()) {
-            return Err(Socks5Error::ProtocolError(format!(
-                "upstream SOCKS5 UDP ASSOCIATE returned forbidden BND.ADDR ({effective_ip})"
-            )));
-        }
+        // If upstream returned unspecified (0.0.0.0 / ::) OR a remote proxy returned a private/loopback/link-local
+        // BND.ADDR (common behind NAT SOCKS5 servers), substitute the established TCP peer IP,
+        // and still validate the resulting IP against forbidden relay targets (closing both NAT #31 and SSRF #32).
+        let effective_ip = resolve_udp_associate_effective_ip(&proxy.host, bnd_ip, stream.peer_addr()?.ip())?;
 
         Ok((stream, SocketAddr::new(effective_ip, bnd_port)))
     })
     .await
     .map_err(|_| Socks5Error::Timeout)?
+}
+
+fn resolve_udp_associate_effective_ip(
+    proxy_host: &str,
+    bnd_ip: IpAddr,
+    peer_ip: IpAddr,
+) -> Result<IpAddr, Socks5Error> {
+    let remote_proxy = !is_loopback_host(proxy_host);
+    let effective_ip = if bnd_ip.is_unspecified()
+        || (remote_proxy && is_forbidden_relay_target(&bnd_ip.to_string()))
+    {
+        peer_ip
+    } else {
+        bnd_ip
+    };
+
+    if remote_proxy && is_forbidden_relay_target(&effective_ip.to_string()) {
+        return Err(Socks5Error::ProtocolError(format!(
+            "upstream SOCKS5 UDP ASSOCIATE returned forbidden BND.ADDR ({effective_ip})"
+        )));
+    }
+
+    Ok(effective_ip)
 }
 
 async fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8], stage: &'static str) -> Result<(), Socks5Error> {
@@ -442,5 +457,44 @@ mod tests {
         let start = std::time::Instant::now();
         let err = open_socks5_tunnel(&make_spec(p, "", ""), "example.com", 80, Duration::from_secs(5)).await.unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(1) && matches!(err, Socks5Error::UnexpectedEof(_) | Socks5Error::Io(_)));
+    }
+
+    #[test]
+    fn audit10_udp_associate_substitutes_nat_bnd_addr_and_blocks_ssrf() {
+        let public_peer: IpAddr = "198.51.100.42".parse().unwrap();
+        let lan_bnd: IpAddr = "10.0.0.15".parse().unwrap();
+        let loopback_bnd: IpAddr = "127.0.0.1".parse().unwrap();
+        let link_local_bnd: IpAddr = "169.254.169.254".parse().unwrap();
+
+        // #31: NAT remote SOCKS5 returning private/loopback/link-local BND.ADDR falls back to TCP peer IP
+        assert_eq!(
+            resolve_udp_associate_effective_ip("198.51.100.42", lan_bnd, public_peer).unwrap(),
+            public_peer
+        );
+        assert_eq!(
+            resolve_udp_associate_effective_ip("proxy.example.com", loopback_bnd, public_peer).unwrap(),
+            public_peer
+        );
+        assert_eq!(
+            resolve_udp_associate_effective_ip("proxy.example.com", link_local_bnd, public_peer).unwrap(),
+            public_peer
+        );
+
+        // #32: If TCP peer IP itself is forbidden for a remote proxy host -> ProtocolError (SSRF blocked)
+        let private_peer: IpAddr = "192.168.1.50".parse().unwrap();
+        assert!(matches!(
+            resolve_udp_associate_effective_ip("proxy.example.com", lan_bnd, private_peer),
+            Err(Socks5Error::ProtocolError(_))
+        ));
+        assert!(matches!(
+            resolve_udp_associate_effective_ip("proxy.example.com", loopback_bnd, loopback_bnd),
+            Err(Socks5Error::ProtocolError(_))
+        ));
+
+        // Loopback proxy host still permits loopback BND.ADDR for local tests/relays
+        assert_eq!(
+            resolve_udp_associate_effective_ip("127.0.0.1", loopback_bnd, loopback_bnd).unwrap(),
+            loopback_bnd
+        );
     }
 }

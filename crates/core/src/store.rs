@@ -19,8 +19,8 @@ use crate::models::{
     CredentialUpdateInput, DeleteSavedProxyResult, DomainPacingRule, ExtensionRecord,
     FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode,
     Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
-    ProxyStatus, RedactedString, SavedProxy, SavedProxyCreateInput, SavedProxyUpdateInput,
-    SavedProxyView, WebRtcPolicy,
+    ProxyStatus, RedactedString, SavedProxy, SavedProxyCreateInput, SavedProxyReveal,
+    SavedProxyUpdateInput, SavedProxyView, WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_existing_profile_dir, resolve_profile_dir, validate_profile_id,
@@ -383,7 +383,7 @@ impl Store {
     /// Updates an active profile in place without changing its `rowid` (`serial`).
     pub fn update_profile(&self, id: &str, patch: ProfileUpdateInput) -> Result<Profile, StoreError> {
         let mut conn = self.lock()?;
-        let mut p = require_profile(&conn, &self.vault, id)?;
+        let (mut p, secret_unreadable, raw_proxy_json) = require_profile_lenient(&conn, &self.vault, id)?;
         if p.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(id.to_owned()));
         }
@@ -400,6 +400,7 @@ impl Store {
 
         let had_any_proxy = p.proxy.is_some() || p.proxy_id.is_some();
         let has_patch_proxy_id = patch.proxy_id.is_some();
+        let mut preserve_raw_proxy = secret_unreadable;
         if patch.clear_proxy_id {
             p.proxy_id = None;
         } else if let Some(raw_pid) = patch.proxy_id {
@@ -414,6 +415,7 @@ impl Store {
                 // Switching to a library proxy clears any inline proxy spec unless explicitly supplied.
                 if patch.proxy.is_none() {
                     p.proxy = None;
+                    preserve_raw_proxy = false;
                 }
             } else {
                 p.proxy_id = None;
@@ -422,17 +424,26 @@ impl Store {
 
         if patch.clear_proxy {
             p.proxy = None;
+            preserve_raw_proxy = false;
             if p.proxy_id.is_none() {
                 p.last_proxy_check = None;
                 if patch.proxy_error.is_none() { p.proxy_error = None; }
             }
         } else if let Some(mut proxy) = patch.proxy {
+            if secret_unreadable && proxy.password.is_empty() && proxy.has_password {
+                return Err(StoreError::Vault(VaultError::Crypto(
+                    "cannot keep unreadable proxy password; enter a new password".to_owned(),
+                )));
+            }
+            preserve_raw_proxy = false;
             if !has_patch_proxy_id {
                 p.proxy_id = None;
             }
             proxy.has_password = !proxy.password.is_empty() || proxy.has_password;
             let new_key = proxy_identity_key(&proxy);
-            if p.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(new_key.as_str()) {
+            if p.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(new_key.as_str())
+                || (secret_unreadable && p.proxy_error.as_deref() == Some(DECRYPT_PASSWORD_ERROR_MSG))
+            {
                 p.last_proxy_check = None;
                 if patch.proxy_error.is_none() { p.proxy_error = None; }
             }
@@ -471,7 +482,11 @@ impl Store {
         if let Some(e) = patch.extensions { p.extensions = clean_string_list(e); }
         p.updated_at = now;
 
-        let proxy_json = serialize_proxy_encrypted(&self.vault, p.proxy.as_ref())?;
+        let proxy_json = if preserve_raw_proxy {
+            raw_proxy_json
+        } else {
+            serialize_proxy_encrypted(&self.vault, p.proxy.as_ref())?
+        };
         let tx = conn.transaction()?;
         if validate_extensions {
             ensure_extensions_exist(&tx, &p.extensions)?;
@@ -509,24 +524,24 @@ impl Store {
 
     pub fn trash_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let mut conn = self.lock()?;
-        require_profile(&conn, &self.vault, id)?;
+        require_profile_lenient(&conn, &self.vault, id)?;
         let now = now_ms();
         let tx = conn.transaction()?;
         tx.execute("UPDATE profiles SET trashed_at = ?2, keep_open = 0, updated_at = ?2 WHERE id = ?1", params![id, now])?;
         clear_default_agent_profile_if_matches(&tx, id)?;
         tx.commit()?;
-        require_profile(&conn, &self.vault, id)
+        Ok(require_profile_lenient(&conn, &self.vault, id)?.0)
     }
 
     pub fn restore_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let existing = require_profile(&conn, &self.vault, id)?;
+        let (existing, _, _) = require_profile_lenient(&conn, &self.vault, id)?;
         let now = now_ms();
         if !existing.group_name.is_empty() {
             ensure_group_exists(&conn, &existing.group_name, now)?;
         }
         conn.execute("UPDATE profiles SET trashed_at = 0, updated_at = ?2 WHERE id = ?1", params![id, now])?;
-        require_profile(&conn, &self.vault, id)
+        Ok(require_profile_lenient(&conn, &self.vault, id)?.0)
     }
 
     pub fn purge_trashed_profile(&self, id: &str, profiles_root: &Path, is_blocked: bool) -> Result<(), StoreError> {
@@ -559,7 +574,7 @@ impl Store {
         }
         let dir = resolve_existing_profile_dir(profiles_root, id)?;
         let mut conn = self.lock()?;
-        let profile = require_profile(&conn, &self.vault, id)?;
+        let (profile, _, _) = require_profile_lenient(&conn, &self.vault, id)?;
         if require_trashed && profile.trashed_at <= 0 {
             return Err(StoreError::NotTrashed(id.to_owned()));
         }
@@ -678,11 +693,11 @@ impl Store {
 
     pub fn set_keep_open(&self, id: &str, keep_open: bool) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        if require_profile(&conn, &self.vault, id)?.trashed_at > 0 {
+        if require_profile_lenient(&conn, &self.vault, id)?.0.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(id.to_owned()));
         }
         conn.execute("UPDATE profiles SET keep_open = ?2, updated_at = ?3 WHERE id = ?1", params![id, i64::from(keep_open), now_ms()])?;
-        require_profile(&conn, &self.vault, id)
+        Ok(require_profile_lenient(&conn, &self.vault, id)?.0)
     }
 
     pub fn list_keep_open_profiles(&self) -> Result<Vec<Profile>, StoreError> {
@@ -986,27 +1001,7 @@ impl Store {
                     error = %err,
                     "failed to decrypt saved proxy password; returning degraded proxy"
                 );
-                proxy.spec.password = RedactedString::default();
-                proxy.spec.has_password = false;
-                if let Some(ref mut chk) = proxy.last_check {
-                    chk.diagnostic_message = DECRYPT_PASSWORD_ERROR_MSG.to_owned();
-                } else {
-                    proxy.last_check = Some(ProxyCheckResult {
-                        status: ProxyStatus::Failed,
-                        failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
-                        diagnostic_message: DECRYPT_PASSWORD_ERROR_MSG.to_owned(),
-                        exit_ip: None,
-                        direct_ip: None,
-                        rotating: false,
-                        latency_ms: None,
-                        geo: None,
-                        attempts: Vec::new(),
-                        checked_at: 0,
-                        udp_supported: None,
-                        region_changed_from: None,
-                        last_known_country_code: None,
-                    });
-                }
+                mark_saved_proxy_unreadable(&mut proxy);
             }
             out.push(proxy.to_view(usage_count));
         }
@@ -1020,11 +1015,27 @@ impl Store {
 
     pub fn get_saved_proxy_view(&self, id: &str) -> Result<Option<SavedProxyView>, StoreError> {
         let conn = self.lock()?;
-        let Some(proxy) = fetch_saved_proxy_by_id(&conn, &self.vault, id)? else {
+        let Some((proxy, _, _)) = fetch_saved_proxy_by_id_lenient(&conn, &self.vault, id)? else {
             return Ok(None);
         };
         let usage = saved_proxy_usage_count(&conn, &proxy.id)?;
         Ok(Some(proxy.to_view(usage)))
+    }
+
+    /// Reads revealable fields (`scheme`, `host`, `port`, `username`, `has_password`) of a saved proxy
+    /// WITHOUT decrypting the password, so the edit modal can still open and replace an unreadable password.
+    pub fn get_saved_proxy_reveal(&self, id: &str) -> Result<Option<SavedProxyReveal>, StoreError> {
+        let conn = self.lock()?;
+        let raw = conn
+            .query_row(
+                "SELECT id, name, scheme, host, port, username, password, note, last_check_json, created_at, updated_at
+                 FROM saved_proxies WHERE id = ?1",
+                params![id],
+                row_to_saved_proxy_raw,
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)?;
+        Ok(raw.map(|sp| sp.to_reveal()))
     }
 
     pub fn create_saved_proxy(&self, input: SavedProxyCreateInput) -> Result<SavedProxyView, StoreError> {
@@ -1064,7 +1075,7 @@ impl Store {
 
     pub fn update_saved_proxy(&self, id: &str, input: SavedProxyUpdateInput) -> Result<SavedProxyView, StoreError> {
         let conn = self.lock()?;
-        let mut existing = fetch_saved_proxy_by_id(&conn, &self.vault, id)?
+        let (mut existing, secret_unreadable, raw_enc_password) = fetch_saved_proxy_by_id_lenient(&conn, &self.vault, id)?
             .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
         let prev_key = proxy_identity_key(&existing.spec);
 
@@ -1074,6 +1085,7 @@ impl Store {
         if let Some(note) = input.note {
             existing.note = note;
         }
+        let mut preserve_raw_password = secret_unreadable;
         if let Some(mut spec) = input.spec {
             spec.host = require_non_empty(&spec.host, "proxy host")?;
             if spec.port == 0 {
@@ -1085,11 +1097,20 @@ impl Store {
                 spec.has_password = false;
             } else {
                 if spec.password.is_empty() && (input.keep_existing_password || spec.has_password) {
+                    if secret_unreadable {
+                        return Err(StoreError::Vault(VaultError::Crypto(
+                            "cannot keep unreadable saved proxy password; enter a new password".to_owned(),
+                        )));
+                    }
                     spec.password = existing.spec.password.clone();
                 }
                 spec.has_password = !spec.password.is_empty();
             }
+            if secret_unreadable {
+                existing.last_check = None;
+            }
             existing.spec = spec;
+            preserve_raw_password = false;
         }
 
         let new_key = proxy_identity_key(&existing.spec);
@@ -1098,7 +1119,9 @@ impl Store {
         }
         existing.updated_at = now_ms();
 
-        let enc_password = if existing.spec.password.is_empty() {
+        let enc_password = if preserve_raw_password {
+            raw_enc_password
+        } else if existing.spec.password.is_empty() {
             String::new()
         } else {
             self.vault.encrypt(existing.spec.password.expose())?
@@ -1151,9 +1174,9 @@ impl Store {
                 p.fingerprint.timezone = sys_tz.clone();
                 p.fingerprint.locale = sys_locale.clone();
                 p.fingerprint.languages = sys_languages.clone();
-                if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
-                    p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
-                }
+            }
+            if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
+                p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &p.fingerprint.timezone);
             }
             tx.execute(
                 "UPDATE profiles SET
@@ -1163,6 +1186,9 @@ impl Store {
                     locale = ?3,
                     timezone = ?4,
                     fingerprint_json = ?5,
+                    fp_expected_json = NULL,
+                    fp_observed_json = NULL,
+                    fp_verdict_json = NULL,
                     updated_at = ?6
                  WHERE id = ?1",
                 params![
@@ -1623,8 +1649,52 @@ fn fetch_profile_by_id(conn: &Connection, vault: &Vault, id: &str) -> Result<Opt
     Ok(opt)
 }
 
+fn fetch_profile_by_id_lenient(
+    conn: &Connection,
+    vault: &Vault,
+    id: &str,
+) -> Result<Option<(Profile, bool, Option<String>)>, StoreError> {
+    let raw = conn
+        .query_row(
+            &format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1"),
+            params![id],
+            |row| Ok((row_to_profile(row)?, row.get::<_, Option<String>>(7)?)),
+        )
+        .optional()
+        .map_err(StoreError::Sqlite)?;
+    let Some((mut p, raw_proxy_json)) = raw else {
+        return Ok(None);
+    };
+    let secret_unreadable = match decrypt_profile_proxy(vault, &mut p) {
+        Ok(()) => false,
+        Err(StoreError::Vault(err)) => {
+            tracing::warn!(
+                profile_id = %p.id,
+                error = %err,
+                "failed to decrypt profile proxy password; returning degraded profile"
+            );
+            if let Some(ref mut px) = p.proxy {
+                px.password = RedactedString::default();
+                px.has_password = false;
+            }
+            p.proxy_error = Some(DECRYPT_PASSWORD_ERROR_MSG.to_owned());
+            true
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Some((p, secret_unreadable, raw_proxy_json)))
+}
+
 fn require_profile(conn: &Connection, vault: &Vault, id: &str) -> Result<Profile, StoreError> {
     fetch_profile_by_id(conn, vault, id)?.ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
+}
+
+fn require_profile_lenient(
+    conn: &Connection,
+    vault: &Vault,
+    id: &str,
+) -> Result<(Profile, bool, Option<String>), StoreError> {
+    fetch_profile_by_id_lenient(conn, vault, id)?.ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
 }
 
 fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
@@ -1703,6 +1773,32 @@ fn decrypt_saved_proxy(vault: &Vault, proxy: &mut SavedProxy) -> Result<(), Stor
     Ok(())
 }
 
+fn mark_saved_proxy_unreadable(proxy: &mut SavedProxy) {
+    proxy.spec.password = RedactedString::default();
+    proxy.spec.has_password = false;
+    if let Some(ref mut chk) = proxy.last_check {
+        chk.status = ProxyStatus::Failed;
+        chk.failure_reason = Some(crate::models::ProxyFailureReason::AuthenticationFailed);
+        chk.diagnostic_message = DECRYPT_PASSWORD_ERROR_MSG.to_owned();
+    } else {
+        proxy.last_check = Some(ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
+            diagnostic_message: DECRYPT_PASSWORD_ERROR_MSG.to_owned(),
+            exit_ip: None,
+            direct_ip: None,
+            rotating: false,
+            latency_ms: None,
+            geo: None,
+            attempts: Vec::new(),
+            checked_at: 0,
+            udp_supported: None,
+            region_changed_from: None,
+            last_known_country_code: None,
+        });
+    }
+}
+
 fn fetch_saved_proxy_by_id(conn: &Connection, vault: &Vault, id: &str) -> Result<Option<SavedProxy>, StoreError> {
     let mut opt = conn
         .query_row(
@@ -1717,6 +1813,40 @@ fn fetch_saved_proxy_by_id(conn: &Connection, vault: &Vault, id: &str) -> Result
         decrypt_saved_proxy(vault, sp)?;
     }
     Ok(opt)
+}
+
+fn fetch_saved_proxy_by_id_lenient(
+    conn: &Connection,
+    vault: &Vault,
+    id: &str,
+) -> Result<Option<(SavedProxy, bool, String)>, StoreError> {
+    let raw = conn
+        .query_row(
+            "SELECT id, name, scheme, host, port, username, password, note, last_check_json, created_at, updated_at
+             FROM saved_proxies WHERE id = ?1",
+            params![id],
+            row_to_saved_proxy_raw,
+        )
+        .optional()
+        .map_err(StoreError::Sqlite)?;
+    let Some(mut sp) = raw else {
+        return Ok(None);
+    };
+    let raw_enc_password = sp.spec.password.expose().to_owned();
+    let secret_unreadable = match decrypt_saved_proxy(vault, &mut sp) {
+        Ok(()) => false,
+        Err(StoreError::Vault(err)) => {
+            tracing::warn!(
+                proxy_id = %sp.id,
+                error = %err,
+                "failed to decrypt saved proxy password; returning degraded proxy"
+            );
+            mark_saved_proxy_unreadable(&mut sp);
+            true
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Some((sp, secret_unreadable, raw_enc_password)))
 }
 
 fn ensure_saved_proxy_exists(conn: &Connection, id: &str) -> Result<(), StoreError> {
@@ -3341,5 +3471,174 @@ mod tests {
         assert_eq!(after_del.last_proxy_check, None);
         assert_eq!(after_del.proxy_error.as_deref(), Some(DELETED_SAVED_PROXY_ERROR_MSG));
         assert_eq!(after_del.fingerprint.timezone, crate::locale::system_timezone());
+    }
+
+    #[test]
+    fn audit10_vault_degraded_recovery_and_delete_saved_proxy_cleanup() {
+        let store = Store::open_in_memory().unwrap();
+        let profiles_root = std::env::temp_dir().join(format!("adb-a10-store-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&profiles_root).unwrap();
+
+        let bad_prof = store.create_profile(ProfileCreateInput {
+            name: "Corrupt Inline".into(),
+            proxy: Some(sample_proxy()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let bad_prof_trash = store.create_profile(ProfileCreateInput {
+            name: "Corrupt For Trash".into(),
+            proxy: Some(sample_proxy()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let bad_sp = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "Corrupt Saved Proxy".into(),
+            spec: sample_proxy(),
+            note: "initial".into(),
+        }).unwrap();
+        // Give saved proxy a Working last_check before corrupting its ciphertext
+        store.save_saved_proxy_check(&bad_sp.id, &sample_check("1.2.3.4")).unwrap();
+
+        {
+            let conn = store.lock().unwrap();
+            let corrupt_proxy_json = serde_json::to_string(&ProxySpec {
+                password: RedactedString::new("enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ..sample_proxy()
+            }).unwrap();
+            conn.execute("UPDATE profiles SET proxy_json = ?2 WHERE id = ?1", params![&bad_prof.id, &corrupt_proxy_json]).unwrap();
+            conn.execute("UPDATE profiles SET proxy_json = ?2 WHERE id = ?1", params![&bad_prof_trash.id, &corrupt_proxy_json]).unwrap();
+            conn.execute("UPDATE saved_proxies SET password = ?2 WHERE id = ?1", params![&bad_sp.id, "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]).unwrap();
+        }
+
+        // #1: list_saved_proxies marks previously Working proxy as Failed when password cannot be decrypted
+        let listed_sp = store.list_saved_proxies().unwrap();
+        let sp_view = listed_sp.iter().find(|p| p.id == bad_sp.id).unwrap();
+        assert_eq!(sp_view.last_check.as_ref().unwrap().status, ProxyStatus::Failed);
+        assert_eq!(sp_view.last_check.as_ref().unwrap().diagnostic_message, DECRYPT_PASSWORD_ERROR_MSG);
+
+        // #9: get_saved_proxy_reveal works without decrypting password
+        let reveal = store.get_saved_proxy_reveal(&bad_sp.id).unwrap().unwrap();
+        assert_eq!(reveal.host, "de-proxy.example.com");
+        assert_eq!(reveal.port, 1080);
+        assert_eq!(reveal.username, "user1");
+        assert!(reveal.has_password);
+
+        // Strict get_profile / get_saved_proxy still return VaultError
+        assert!(matches!(store.get_profile(&bad_prof.id), Err(StoreError::Vault(_))));
+        assert!(matches!(store.get_saved_proxy(&bad_sp.id), Err(StoreError::Vault(_))));
+
+        // #9: update_saved_proxy allows renaming while keeping corrupt ciphertext, rejects keeping unreadable password, allows setting new password
+        let renamed_sp = store.update_saved_proxy(&bad_sp.id, SavedProxyUpdateInput {
+            name: Some("Renamed Corrupt".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(renamed_sp.name, "Renamed Corrupt");
+        assert!(matches!(store.get_saved_proxy(&bad_sp.id), Err(StoreError::Vault(_))));
+
+        let keep_err = store.update_saved_proxy(&bad_sp.id, SavedProxyUpdateInput {
+            spec: Some(ProxySpec {
+                password: RedactedString::default(),
+                has_password: true,
+                ..sample_proxy()
+            }),
+            keep_existing_password: true,
+            ..Default::default()
+        });
+        assert!(matches!(keep_err, Err(StoreError::Vault(_))));
+
+        let fixed_sp = store.update_saved_proxy(&bad_sp.id, SavedProxyUpdateInput {
+            spec: Some(ProxySpec {
+                password: RedactedString::new("new-secret"),
+                has_password: true,
+                ..sample_proxy()
+            }),
+            ..Default::default()
+        }).unwrap();
+        assert!(fixed_sp.has_password);
+        assert_eq!(store.get_saved_proxy(&bad_sp.id).unwrap().unwrap().spec.password.expose(), "new-secret");
+
+        // #9: update_profile allows rename/notes/set_keep_open/trash/restore/purge/clear_proxy/new_password, rejects keeping unreadable password
+        let renamed_p = store.update_profile(&bad_prof.id, ProfileUpdateInput {
+            name: Some("Renamed Profile".into()),
+            notes: Some("Updated note".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(renamed_p.name, "Renamed Profile");
+        assert!(matches!(store.get_profile(&bad_prof.id), Err(StoreError::Vault(_))));
+
+        let kept_open = store.set_keep_open(&bad_prof.id, true).unwrap();
+        assert!(kept_open.keep_open);
+
+        let keep_p_err = store.update_profile(&bad_prof.id, ProfileUpdateInput {
+            proxy: Some(ProxySpec {
+                password: RedactedString::default(),
+                has_password: true,
+                ..sample_proxy()
+            }),
+            ..Default::default()
+        });
+        assert!(matches!(keep_p_err, Err(StoreError::Vault(_))));
+
+        let fixed_p = store.update_profile(&bad_prof.id, ProfileUpdateInput {
+            proxy: Some(ProxySpec {
+                password: RedactedString::new("fixed-pass"),
+                has_password: true,
+                ..sample_proxy()
+            }),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(fixed_p.proxy_error, None);
+        assert_eq!(store.get_profile(&bad_prof.id).unwrap().unwrap().proxy.unwrap().password.expose(), "fixed-pass");
+
+        // trash -> restore -> trash -> purge on unreadable profile
+        let trashed = store.trash_profile(&bad_prof_trash.id).unwrap();
+        assert!(trashed.trashed_at > 0);
+        let restored = store.restore_profile(&bad_prof_trash.id).unwrap();
+        assert_eq!(restored.trashed_at, 0);
+        store.trash_profile(&bad_prof_trash.id).unwrap();
+        store.purge_trashed_profile(&bad_prof_trash.id, &profiles_root, false).unwrap();
+        assert!(store.get_profile(&bad_prof_trash.id).unwrap().is_none());
+
+        // #34: delete_saved_proxy clears fp_expected/fp_observed/fp_verdict and resets auto-geolocation even when timezone_manual == true
+        let mut linked = store.create_profile(ProfileCreateInput {
+            name: "Manual TZ Auto Geo".into(),
+            proxy_id: Some(bad_sp.id.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        linked.fingerprint.timezone = "America/New_York".into();
+        linked.fingerprint.timezone_manual = true;
+        linked.fingerprint.geolocation = Some(crate::models::GeolocationConfig {
+            latitude: 52.52,
+            longitude: 13.405,
+            accuracy: 50.0,
+            manual: false,
+        });
+        store.update_profile(&linked.id, ProfileUpdateInput {
+            fingerprint: Some(linked.fingerprint.clone()),
+            ..Default::default()
+        }).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            let obs_json = serde_json::to_string(&ObservedFingerprint::default()).unwrap();
+            let verdict_json = serde_json::to_string(&FingerprintVerdict {
+                matched: true,
+                mismatches: vec![],
+                checked_at: 123,
+            }).unwrap();
+            conn.execute(
+                "UPDATE profiles SET fp_expected_json = ?2, fp_observed_json = ?3, fp_verdict_json = ?4 WHERE id = ?1",
+                params![&linked.id, &obs_json, &obs_json, &verdict_json],
+            ).unwrap();
+        }
+
+        let del = store.delete_saved_proxy(&bad_sp.id).unwrap();
+        assert!(del.deleted && del.affected_profiles == 1);
+        let after = store.get_profile(&linked.id).unwrap().unwrap();
+        assert_eq!(after.fp_expected, None);
+        assert_eq!(after.fp_observed, None);
+        assert_eq!(after.fp_verdict, None);
+        assert_eq!(after.fingerprint.timezone, "America/New_York");
+        assert_eq!(
+            after.fingerprint.geolocation,
+            geolocation_for_timezone(after.fingerprint.seed, "America/New_York")
+        );
     }
 }

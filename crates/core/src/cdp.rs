@@ -268,6 +268,7 @@ pub fn spawn_geolocation_watcher(
             let mut attached_targets: HashSet<String> = HashSet::new();
 
             // Drain any Target.attachedToTarget events buffered during Target.setAutoAttach.
+            let mut buffered_failed = false;
             let mut buffered = std::mem::take(&mut conn.buffered_events);
             while let Some(ev) = buffered.pop_front() {
                 if handle_geo_watcher_event(
@@ -282,8 +283,19 @@ pub fn spawn_geolocation_watcher(
                 .await
                 .is_err()
                 {
+                    buffered_failed = true;
                     break;
                 }
+            }
+            if buffered_failed {
+                if !cancel_token.is_cancelled() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
+                break;
             }
 
             // Also attach any already-open non-DevTools page targets not yet reported by setAutoAttach.
@@ -406,6 +418,15 @@ async fn handle_geo_watcher_event(
                         .await?;
                     }
                 }
+            } else if let Some(sid) = session_id {
+                // Immediately detach non-page / DevTools targets (workers, service workers, etc.)
+                // so we never accumulate leaked sessions.
+                conn.send_raw_command(
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": sid }),
+                    None,
+                )
+                .await?;
             }
         }
         "Target.detachedFromTarget" => {
@@ -1365,45 +1386,258 @@ async fn fill_credential_in_session(
         .unwrap_or(origin);
 
     let flag = |k: &str| val.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let coords = |k: &str| -> Option<(f64, f64)> {
-        let o = val.get(k)?.as_object()?;
-        let x = o.get("x")?.as_f64()?;
-        let y = o.get("y")?.as_f64()?;
-        if x.is_finite() && y.is_finite() { Some((x, y)) } else { None }
-    };
 
     let mut username_filled = flag("usernameFilled");
     let mut password_filled = flag("passwordFilled");
     let mut submitted = flag("submitted");
+    let has_user = flag("hasUser");
+    let has_pw = flag("hasPw");
+    let needs_submit_probe = flag("needsSubmitProbe");
 
-    // Native CDP input (isTrusted === true) when isolated-world probing returned viewport coordinates.
-    if !username_filled && effective_mode != CredentialFillMode::PasswordOnly && !credential.username.is_empty() {
-        if let Some((x, y)) = coords("userTarget") {
-            cdp_native_focus_clear_and_insert(conn, sid, x, y, &credential.username, deadline).await?;
-            username_filled = true;
+    let needs_native_steps = (!username_filled && has_user && effective_mode != CredentialFillMode::PasswordOnly && !credential.username.is_empty())
+        || (!password_filled && has_pw && effective_mode != CredentialFillMode::UsernameOnly)
+        || (submit && needs_submit_probe && !submitted);
+
+    if needs_native_steps {
+        let focus_emulation_enabled = conn
+            .call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+                Some(sid),
+                deadline,
+            )
+            .await
+            .is_ok();
+
+        let step_res: Result<(), CdpError> = async {
+            // Step 1: Username — scrollIntoView -> rect -> native click -> el.select() -> Backspace -> insertText -> verify.
+            if !username_filled && has_user && effective_mode != CredentialFillMode::PasswordOnly && !credential.username.is_empty() {
+                let u_lit = js_lit(&credential.username)?;
+                let prep_expr = format!(
+                    r#"(() => {{
+  const st = globalThis.__adbCredState;
+  if (!st || !st.userEl) return {{ missing: true }};
+  const rc = st.rectOf(st.userEl);
+  if (rc) return {{ x: rc.x, y: rc.y }};
+  st.setVal(st.userEl, {u_lit});
+  return {{ fallbackFilled: String(st.userEl.value || '').length > 0 }};
+}})()"#
+                );
+                let prep = eval_isolated_json(conn, sid, context_id, &prep_expr, deadline).await?;
+                if prep.get("fallbackFilled").and_then(Value::as_bool).unwrap_or(false) {
+                    username_filled = true;
+                } else if let Some((x, y)) = extract_xy(&prep) {
+                    cdp_native_click(conn, sid, x, y, deadline).await?;
+                    let _ = eval_isolated_json(
+                        conn,
+                        sid,
+                        context_id,
+                        r#"(() => {
+  const st = globalThis.__adbCredState;
+  if (st && st.userEl && typeof st.userEl.select === 'function') { try { st.userEl.select(); } catch (_) {} }
+  return { ok: true };
+})()"#,
+                        deadline,
+                    )
+                    .await?;
+                    cdp_native_backspace_and_insert(conn, sid, &credential.username, deadline).await?;
+                    let verify_expr = format!(
+                        r#"(() => {{
+  const st = globalThis.__adbCredState;
+  if (!st || !st.userEl) return {{ filled: false }};
+  const expected = {u_lit};
+  if (String(st.userEl.value || '') === expected || String(st.userEl.value || '').length > 0) {{
+    return {{ filled: true }};
+  }}
+  st.setVal(st.userEl, expected);
+  return {{ filled: String(st.userEl.value || '').length > 0 }};
+}})()"#
+                    );
+                    let ver = eval_isolated_json(conn, sid, context_id, &verify_expr, deadline).await?;
+                    if !ver.get("filled").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(CdpError::Protocol {
+                            method: "Runtime.evaluate".into(),
+                            message: "username_insert_failed: username field remained empty after native input".into(),
+                        });
+                    }
+                    username_filled = true;
+                }
+            }
+
+            // Step 2: Password — re-verify origin -> scrollIntoView -> rect -> native click -> verify activeElement === pwEl && type === 'password' -> pwEl.select() -> Backspace -> insertText -> verify length.
+            if !password_filled && has_pw && effective_mode != CredentialFillMode::UsernameOnly {
+                let prep_pw = eval_isolated_json(
+                    conn,
+                    sid,
+                    context_id,
+                    r#"(() => {
+  const href = String(window.location.href || '');
+  const st = globalThis.__adbCredState;
+  if (!st || !st.pwEl || !st.pwEl.isConnected || !st.isPwInput(st.pwEl)) {
+    return { href, ok: false };
+  }
+  const rc = st.rectOf(st.pwEl);
+  if (!rc) return { href, ok: true, noRect: true };
+  return { href, ok: true, x: rc.x, y: rc.y };
+})()"#,
+                    deadline,
+                )
+                .await?;
+                let pw_href = prep_pw.get("href").and_then(Value::as_str).unwrap_or("").to_owned();
+                if !origin_matches_pattern(&pw_href, &credential.origin_pattern) {
+                    return Err(CdpError::OriginMismatch {
+                        actual_url: pw_href,
+                        origin_pattern: credential.origin_pattern.clone(),
+                    });
+                }
+                if !prep_pw.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "password_not_found: password input is no longer available or not an <input type=\"password\">".into(),
+                    });
+                }
+                let Some((x, y)) = extract_xy(&prep_pw) else {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "password_not_found: password input has no visible viewport coordinates".into(),
+                    });
+                };
+
+                cdp_native_click(conn, sid, x, y, deadline).await?;
+
+                let focus_check = eval_isolated_json(
+                    conn,
+                    sid,
+                    context_id,
+                    r#"(() => {
+  const st = globalThis.__adbCredState;
+  if (!st || !st.pwEl || !st.isPwInput(st.pwEl)) return { focused: false };
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  const ok = active === st.pwEl && st.isPwInput(st.pwEl);
+  if (ok && typeof st.pwEl.select === 'function') {
+    try { st.pwEl.select(); } catch (_) {}
+  }
+  return { focused: ok };
+})()"#,
+                    deadline,
+                )
+                .await?;
+                if !focus_check.get("focused").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "password_focus_failed: password input did not receive focus after native click".into(),
+                    });
+                }
+
+                let pw_plain = credential.password.expose();
+                cdp_native_backspace_and_insert(conn, sid, pw_plain, deadline).await?;
+
+                let verify_pw = eval_isolated_json(
+                    conn,
+                    sid,
+                    context_id,
+                    r#"(() => {
+  const st = globalThis.__adbCredState;
+  const len = (st && st.pwEl) ? String(st.pwEl.value || '').length : 0;
+  return { len };
+})()"#,
+                    deadline,
+                )
+                .await?;
+                let actual_len = verify_pw.get("len").and_then(Value::as_u64).unwrap_or(0);
+                if !pw_plain.is_empty() && actual_len == 0 {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "password_insert_failed: password field remained empty after native input".into(),
+                    });
+                }
+                password_filled = true;
+            }
+
+            // Step 3: Submit — discover active (!disabled) submit button AFTER filling fields.
+            let filled_now = username_filled || password_filled;
+            if submit && filled_now && !submitted && needs_submit_probe {
+                let sub = eval_isolated_json(
+                    conn,
+                    sid,
+                    context_id,
+                    r#"(() => {
+  const st = globalThis.__adbCredState;
+  if (!st) return { kind: 'none' };
+  const anchor = st.pwEl || st.userEl;
+  const form = st.formOf(st.pwEl) || st.formOf(st.userEl);
+  const btn = (form && st.findFormSubmitBtn(form)) || st.findSpaSubmitBtn(anchor, !form) || null;
+  if (btn && !btn.disabled) {
+    const rc = st.rectOf(btn);
+    if (rc) return { kind: 'button', x: rc.x, y: rc.y };
+    try { btn.click(); return { kind: 'clicked' }; } catch (_) { return { kind: 'none' }; }
+  }
+  const hasDisabled = Boolean((form && st.hasDisabledSubmitBtn(form)) || st.hasDisabledSubmitBtnNear(anchor, !form));
+  if (hasDisabled) {
+    return { kind: 'disabled' };
+  }
+  if (anchor) {
+    try { anchor.focus(); } catch (_) {}
+    return { kind: 'enter' };
+  }
+  return { kind: 'none' };
+})()"#,
+                    deadline,
+                )
+                .await?;
+                match sub.get("kind").and_then(Value::as_str).unwrap_or("none") {
+                    "button" => {
+                        if let Some((x, y)) = extract_xy(&sub) {
+                            cdp_native_click(conn, sid, x, y, deadline).await?;
+                            submitted = true;
+                        }
+                    }
+                    "clicked" => {
+                        submitted = true;
+                    }
+                    "enter" => {
+                        cdp_native_press_enter(conn, sid, deadline).await?;
+                        submitted = true;
+                    }
+                    _ => {
+                        // "disabled" or "none": intentionally do NOT claim submitted = true
+                    }
+                }
+            }
+
+            Ok(())
         }
-    }
-    if !password_filled && effective_mode != CredentialFillMode::UsernameOnly {
-        if let Some((x, y)) = coords("pwTarget") {
-            cdp_native_focus_clear_and_insert(conn, sid, x, y, credential.password.expose(), deadline).await?;
-            password_filled = true;
+        .await;
+
+        let _ = conn
+            .send_command(
+                "Runtime.evaluate",
+                json!({ "expression": "delete globalThis.__adbCredState", "contextId": context_id }),
+                Some(sid),
+                Duration::from_secs(1),
+            )
+            .await;
+        if focus_emulation_enabled {
+            let _ = conn
+                .send_command(
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({ "enabled": false }),
+                    Some(sid),
+                    Duration::from_secs(2),
+                )
+                .await;
         }
+        step_res?;
     }
 
     let filled = username_filled || password_filled;
 
-    if submit && filled && !submitted {
-        if let Some((x, y)) = coords("submitTarget") {
-            cdp_native_click(conn, sid, x, y, deadline).await?;
-            submitted = true;
-        } else if flag("needsEnterKey") {
-            for (kind, text) in [("keyDown", Some("\r")), ("keyUp", None)] {
-                let mut p = json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13 });
-                if let Some(t) = text { p["text"] = Value::String(t.into()); }
-                conn.call("Input.dispatchKeyEvent", p, Some(sid), deadline).await?;
-            }
-            submitted = true;
-        }
+    if submit && filled && !submitted && flag("needsEnterKey") {
+        cdp_native_press_enter(conn, sid, deadline).await?;
+        submitted = true;
     }
 
     let step = val
@@ -1443,6 +1677,61 @@ async fn fill_credential_in_session(
     })
 }
 
+fn extract_xy(val: &Value) -> Option<(f64, f64)> {
+    let x = val.get("x")?.as_f64()?;
+    let y = val.get("y")?.as_f64()?;
+    if x.is_finite() && y.is_finite() { Some((x, y)) } else { None }
+}
+
+async fn eval_isolated_json(
+    conn: &mut CdpConnection,
+    sid: &str,
+    context_id: i64,
+    expression: &str,
+    deadline: Instant,
+) -> Result<Value, CdpError> {
+    let resp = conn
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "contextId": context_id, "returnByValue": true }),
+            Some(sid),
+            deadline,
+        )
+        .await?;
+    if let Some(exc) = resp.get("exceptionDetails") {
+        let msg = exc
+            .pointer("/exception/description")
+            .or_else(|| exc.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("isolated credential step threw");
+        return Err(CdpError::Protocol { method: "Runtime.evaluate".into(), message: msg.into() });
+    }
+    resp.pointer("/result/value")
+        .cloned()
+        .ok_or_else(|| CdpError::InvalidResponse("isolated credential step missing result.value".into()))
+}
+
+async fn cdp_native_press_enter(
+    conn: &mut CdpConnection,
+    sid: &str,
+    deadline: Instant,
+) -> Result<(), CdpError> {
+    for (kind, text) in [("keyDown", Some("\r")), ("keyUp", None)] {
+        let mut p = json!({
+            "type": kind,
+            "key": "Enter",
+            "code": "Enter",
+            "windowsVirtualKeyCode": 13,
+            "nativeVirtualKeyCode": 13,
+        });
+        if let Some(t) = text {
+            p["text"] = Value::String(t.into());
+        }
+        conn.call("Input.dispatchKeyEvent", p, Some(sid), deadline).await?;
+    }
+    Ok(())
+}
+
 async fn cdp_native_click(
     conn: &mut CdpConnection,
     sid: &str,
@@ -1474,43 +1763,12 @@ async fn cdp_native_click(
     Ok(())
 }
 
-async fn cdp_native_focus_clear_and_insert(
+async fn cdp_native_backspace_and_insert(
     conn: &mut CdpConnection,
     sid: &str,
-    x: f64,
-    y: f64,
     text: &str,
     deadline: Instant,
 ) -> Result<(), CdpError> {
-    cdp_native_click(conn, sid, x, y, deadline).await?;
-    // Select all existing text in the focused input using Chromium's cross-platform editing command, then Backspace.
-    conn.call(
-        "Input.dispatchKeyEvent",
-        json!({
-            "type": "keyDown",
-            "key": "a",
-            "code": "KeyA",
-            "windowsVirtualKeyCode": 65,
-            "nativeVirtualKeyCode": 65,
-            "commands": ["selectAll"],
-        }),
-        Some(sid),
-        deadline,
-    )
-    .await?;
-    conn.call(
-        "Input.dispatchKeyEvent",
-        json!({
-            "type": "keyUp",
-            "key": "a",
-            "code": "KeyA",
-            "windowsVirtualKeyCode": 65,
-            "nativeVirtualKeyCode": 65,
-        }),
-        Some(sid),
-        deadline,
-    )
-    .await?;
     conn.call(
         "Input.dispatchKeyEvent",
         json!({
@@ -1618,9 +1876,9 @@ fn build_credential_fill_js(
         CredentialFillMode::PasswordOnly => "null".to_owned(),
         _ => js_lit(&cred.username)?,
     };
-    let p = match mode {
-        CredentialFillMode::UsernameOnly => "null".to_owned(),
-        _ => js_lit(cred.password.expose())?,
+    let has_pw_secret = match mode {
+        CredentialFillMode::UsernameOnly => false,
+        _ => true,
     };
     let (us, ps) = (
         js_lit(&u_sel.map(str::trim).filter(|s| !s.is_empty()))?,
@@ -1628,7 +1886,7 @@ fn build_credential_fill_js(
     );
     let mode_js = js_lit(mode.as_str())?;
     Ok(format!(
-        r#"((originSpec, u, p, uSel, pSel, doSubmit, mode, autoNoPw) => {{
+        r#"((originSpec, u, hasPwSecret, uSel, pSel, doSubmit, mode, autoNoPw) => {{
   try {{
     const href = String(window.location.href || '');
     let parsedUrl;
@@ -1653,6 +1911,12 @@ fn build_credential_fill_js(
       if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
       const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
     }};
+    const isVisEvenDisabled = (el) => {{
+      if (!el || el.hidden || (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden')) return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+    }};
     const isEditable = (el) => Boolean(el && isVis(el) && !el.readOnly);
     const qDeep = (rs, sel) => rs.flatMap((r) => {{ try {{ return Array.from(r.querySelectorAll(sel)); }} catch (_) {{ return []; }} }});
     const pickSel = (rs, sel) => {{ const m = qDeep(rs, sel); return m.find(isVis) || m[0] || null; }};
@@ -1673,12 +1937,13 @@ fn build_credential_fill_js(
     const submitKeywords = ['next', 'continue', 'sign in', 'log in', 'login', 'submit', 'далее', 'продолжить', 'войти'];
     const normBtnText = (el) => String(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/^[^a-zа-яё0-9]+|[^a-zа-яё0-9]+$/gi, '');
     const isOAuthOrNonSubmit = (txt) => /(?:^|[\s\-_/])(?:google|apple|github|facebook|microsoft|vk|yandex|telegram|sso|oauth|passkey|forgot|cancel|back|sign up|create account|отмен|назад|через|with|забыл)/i.test(txt);
-    const isActionBtn = (el) => {{
-      if (!el || el.disabled || !isVis(el)) return false;
+    const isActionBtnText = (el) => {{
       const txt = normBtnText(el);
       if (!txt || txt.length > 48 || isOAuthOrNonSubmit(txt)) return false;
       return submitKeywords.some((kw) => txt === kw || txt.startsWith(kw + ' ') || txt.endsWith(' ' + kw));
     }};
+    const isActionBtn = (el) => Boolean(el && !el.disabled && isVis(el) && isActionBtnText(el));
+    const isDisabledActionBtn = (el) => Boolean(el && el.disabled && isVisEvenDisabled(el) && isActionBtnText(el));
     const findFormSubmitBtn = (form) => {{
       if (!form) return null;
       const explicit = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]')).find((b) => !b.disabled && isVis(b));
@@ -1686,6 +1951,12 @@ fn build_credential_fill_js(
       const labeled = Array.from(form.querySelectorAll('button:not([type]), button[type="button"], input[type="button"], [role="button"]')).find(isActionBtn);
       if (labeled) return labeled;
       return Array.from(form.querySelectorAll('button:not([type])')).find((b) => !b.disabled && isVis(b) && !isOAuthOrNonSubmit(normBtnText(b))) || null;
+    }};
+    const hasDisabledSubmitBtn = (form) => {{
+      if (!form) return false;
+      const explicit = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]')).some((b) => b.disabled && isVisEvenDisabled(b));
+      if (explicit) return true;
+      return Array.from(form.querySelectorAll('button:not([type]), button[type="button"], input[type="button"], [role="button"]')).some(isDisabledActionBtn);
     }};
     const findSpaSubmitBtn = (anchor, allowWholeDoc) => {{
       let cur = anchor && anchor.parentElement;
@@ -1701,6 +1972,14 @@ fn build_credential_fill_js(
       if (!allBtns.length) return null;
       const after = anchor ? allBtns.filter((b) => {{ try {{ return Boolean(anchor.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); }} catch (_) {{ return false; }} }}) : [];
       return after[0] || allBtns[0];
+    }};
+    const hasDisabledSubmitBtnNear = (anchor, allowWholeDoc) => {{
+      let cur = anchor && anchor.parentElement;
+      for (let depth = 0; depth < 6 && cur && cur !== document.body && cur !== document.documentElement; depth++, cur = cur.parentElement) {{
+        if (Array.from(cur.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')).some(isDisabledActionBtn)) return true;
+      }}
+      if (!allowWholeDoc) return false;
+      return qDeep(roots, 'button, input[type="submit"], input[type="button"], [role="button"]').some(isDisabledActionBtn);
     }};
 
     const skip = new Set(['password','hidden','checkbox','radio','submit','button','file','reset','image','search','range','color','date','time','datetime-local','month','week']);
@@ -1746,7 +2025,7 @@ fn build_credential_fill_js(
     }};
     const pickStep1FormInput = () => {{
       for (const form of qDeep(roots, 'form')) {{
-        if (!findFormSubmitBtn(form)) continue;
+        if (!findFormSubmitBtn(form) && !hasDisabledSubmitBtn(form)) continue;
         const texts = Array.from(form.querySelectorAll('input')).filter((el) => {{
           if (!isUserCandidate(el)) return false;
           const t = String(el.type || 'text').toLowerCase();
@@ -1796,43 +2075,37 @@ fn build_credential_fill_js(
       el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
       el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
     }};
-    let usernameFilled = false, passwordFilled = false, submitted = false, needsEnterKey = false;
-    let userTarget = null, pwTarget = null, submitTarget = null;
-    if (userEl && mode !== 'password_only' && u) {{
-      const rc = rectOf(userEl);
-      if (rc) {{ userTarget = rc; }}
-      else {{ setVal(userEl, u); usernameFilled = true; }}
-    }}
-    if (pwEl && mode !== 'username_only' && p !== null) {{
-      if (!isPwInput(pwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
-      const rc = rectOf(pwEl);
-      if (rc) {{ pwTarget = rc; }}
-      else {{ setVal(pwEl, p); passwordFilled = true; }}
-    }}
-    const willFillUser = usernameFilled || Boolean(userTarget);
-    const willFillPw = passwordFilled || Boolean(pwTarget);
-    if (doSubmit && (willFillUser || willFillPw)) {{
-      const anchor = pwEl || userEl;
-      const form = formOf(pwEl) || formOf(userEl);
-      const btn = (form && findFormSubmitBtn(form)) || findSpaSubmitBtn(anchor, !form) || null;
-      if (btn) {{
-        const brc = rectOf(btn);
-        if (brc) {{ submitTarget = brc; }}
-        else {{ btn.click(); submitted = true; }}
-      }}
-      else if (form && typeof form.requestSubmit === 'function') {{
-        if (userTarget || pwTarget) {{ needsEnterKey = true; }}
-        else {{
-          try {{ form.requestSubmit(); submitted = true; }}
-          catch (_) {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
-        }}
-      }}
-      else {{ try {{ anchor?.focus(); }} catch (_) {{}} needsEnterKey = true; }}
-    }}
-    const step = (willFillUser && willFillPw) ? 'both' : (willFillPw ? 'password_only' : (willFillUser ? 'username_only' : null));
-    return {{ usernameFilled, passwordFilled, submitted, needsEnterKey, userTarget, pwTarget, submitTarget, step, actualOrigin: parsedUrl.origin }};
+    // Keep references and helpers inside the isolated world for stepwise native CDP input
+    // (avoids calling scrollIntoView on multiple elements before clicking, and supports post-fill requestSubmit / submit button lookup).
+    const hasUser = Boolean(userEl && mode !== 'password_only' && u);
+    const hasPw = Boolean(pwEl && mode !== 'username_only' && hasPwSecret);
+    globalThis.__adbCredState = {{
+      userEl,
+      pwEl,
+      rectOf,
+      setVal,
+      isPwInput,
+      formOf,
+      findFormSubmitBtn,
+      findSpaSubmitBtn,
+      hasDisabledSubmitBtn,
+      hasDisabledSubmitBtnNear,
+    }};
+    const needsSubmitProbe = Boolean(doSubmit && (hasUser || hasPw));
+    const step = (hasUser && hasPw) ? 'both' : (hasPw ? 'password_only' : (hasUser ? 'username_only' : null));
+    return {{
+      hasUser,
+      hasPw,
+      needsSubmitProbe,
+      usernameFilled: false,
+      passwordFilled: false,
+      submitted: false,
+      needsEnterKey: false,
+      step,
+      actualOrigin: parsedUrl.origin,
+    }};
   }} catch (e) {{ return {{ error: String(e && e.message ? e.message : e) }}; }}
-}})({spec_js}, {u}, {p}, {us}, {ps}, {submit}, {mode_js}, {auto_no_pw})"#
+}})({spec_js}, {u}, {has_pw_secret}, {us}, {ps}, {submit}, {mode_js}, {auto_no_pw})"#
     ))
 }
 
@@ -3392,6 +3665,57 @@ mod tests {
         assert!(sent.iter().all(|m| !m.contains("\"Target.detachFromTarget\"")), "watcher must keep sessions open");
     }
 
+    async fn spawn_stepwise_mock_cdp<F>(
+        target_url: &'static str,
+        live_href: &'static str,
+        mut on_eval: F,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>)
+    where
+        F: FnMut(usize, &str) -> Value + Send + 'static,
+    {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            let mut eval_idx = 0usize;
+            if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    recorded.push(text.to_string());
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let (id, method) = (req["id"].as_u64().unwrap(), req["method"].as_str().unwrap_or(""));
+                    let result = match method {
+                        "Target.getTargets" => json!({ "targetInfos": [{ "targetId": "page-1", "type": "page", "url": target_url }] }),
+                        "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-1" } } }),
+                        "Page.createIsolatedWorld" => json!({ "executionContextId": 42 }),
+                        "Runtime.evaluate" => {
+                            let expr = req.pointer("/params/expression").and_then(Value::as_str).unwrap_or("");
+                            let val = if expr == "String(window.location.href || '')" {
+                                json!(live_href)
+                            } else if expr == CREDENTIAL_PREFLIGHT_JS {
+                                json!({ "href": live_href, "hasVisiblePassword": true })
+                            } else if expr == "delete globalThis.__adbCredState" {
+                                json!(true)
+                            } else {
+                                let v = on_eval(eval_idx, expr);
+                                eval_idx += 1;
+                                v
+                            };
+                            json!({ "result": { "value": val } })
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
+                    if method == "Target.detachFromTarget" { break; }
+                }
+            }
+            let _ = tx.send(recorded);
+        });
+        (port, rx)
+    }
+
     #[tokio::test]
     async fn fill_credential_via_cdp_uses_native_trusted_input_when_coords_available() {
         let cred = CredentialRecord {
@@ -3405,20 +3729,33 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
-        let (port, rx) = spawn_mock_cdp(
+        let (port, rx) = spawn_stepwise_mock_cdp(
             "https://app.example.com/login",
             "https://app.example.com/login",
-            json!({
-                "usernameFilled": false,
-                "passwordFilled": false,
-                "submitted": false,
-                "needsEnterKey": false,
-                "userTarget": { "x": 120.5, "y": 210.0 },
-                "pwTarget": { "x": 120.5, "y": 260.0 },
-                "submitTarget": { "x": 150.0, "y": 320.0 },
-                "step": "both",
-                "actualOrigin": "https://app.example.com"
-            }),
+            |idx, _expr| match idx {
+                0 => json!({
+                    "hasUser": true,
+                    "hasPw": true,
+                    "needsSubmitProbe": true,
+                    "usernameFilled": false,
+                    "passwordFilled": false,
+                    "submitted": false,
+                    "needsEnterKey": false,
+                    "step": "both",
+                    "actualOrigin": "https://app.example.com"
+                }),
+                // Step 1: prepare user rect, select user, verify user
+                1 => json!({ "x": 120.5, "y": 210.0 }),
+                2 => json!({ "ok": true }),
+                3 => json!({ "filled": true }),
+                // Step 2: prepare pw rect (+ href), verify pw focus + select, verify pw len
+                4 => json!({ "href": "https://app.example.com/login", "ok": true, "x": 120.5, "y": 260.0 }),
+                5 => json!({ "focused": true }),
+                6 => json!({ "len": 24 }),
+                // Step 3: post-fill submit button probe
+                7 => json!({ "kind": "button", "x": 150.0, "y": 320.0 }),
+                _ => json!({}),
+            },
         )
         .await;
 
@@ -3439,17 +3776,144 @@ mod tests {
         assert!(!serde_json::to_string(&res).unwrap().contains("NATIVE_TRUSTED_SECRET_42"));
 
         let sent = rx.await.unwrap();
-        let methods: Vec<&str> = sent
-            .iter()
-            .filter_map(|m| serde_json::from_str::<Value>(m).ok())
-            .filter_map(|v| v.get("method").and_then(Value::as_str).map(|s| Box::leak(s.to_owned().into_boxed_str()) as &str))
-            .collect();
-        assert!(methods.contains(&"Input.dispatchMouseEvent"));
-        assert!(methods.contains(&"Input.dispatchKeyEvent"));
-        assert!(methods.contains(&"Input.insertText"));
+        assert!(sent.iter().any(|m| m.contains("\"Emulation.setFocusEmulationEnabled\"") && m.contains("\"enabled\":true")));
+        assert!(sent.iter().any(|m| m.contains("\"Emulation.setFocusEmulationEnabled\"") && m.contains("\"enabled\":false")));
+        assert!(sent.iter().all(|m| !m.contains("\"selectAll\"")), "must use el.select() instead of macOS-only commands:[\"selectAll\"]");
+        assert!(sent.iter().any(|m| m.contains(".select()")));
         assert!(sent.iter().any(|m| m.contains("\"Input.insertText\"") && m.contains("user@example.com")));
         assert!(sent.iter().any(|m| m.contains("\"Input.insertText\"") && m.contains("NATIVE_TRUSTED_SECRET_42")));
         assert!(sent.iter().any(|m| m.contains("\"mousePressed\"") && m.contains("150.0") && m.contains("320.0")));
         assert!(sent.iter().all(|m| !m.contains("\"Runtime.enable\"")));
+    }
+
+    #[tokio::test]
+    async fn audit10_fill_credential_blocks_redirect_and_focus_miss_and_disabled_submit() {
+        let cred = CredentialRecord {
+            id: "c_audit10_001".into(),
+            profile_id: "p_0123456789ab".into(),
+            label: "SecureApp".into(),
+            origin_pattern: "app.example.com".into(),
+            username: "user@example.com".into(),
+            password: crate::models::RedactedString::new("DO_NOT_LEAK_AUDIT10_PW"),
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // 1. Redirect between username and password (#11) -> OriginMismatch, password NEVER sent, focus emulation reset to false (#10)
+        let (p_redir, rx_redir) = spawn_stepwise_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            |idx, _| match idx {
+                0 => json!({ "hasUser": true, "hasPw": true, "needsSubmitProbe": false, "step": "both", "actualOrigin": "https://app.example.com" }),
+                1 => json!({ "x": 100.0, "y": 100.0 }),
+                2 => json!({ "ok": true }),
+                3 => json!({ "filled": true }),
+                4 => json!({ "href": "https://evil-phish.example/steal", "ok": true, "x": 100.0, "y": 150.0 }),
+                _ => json!({}),
+            },
+        ).await;
+        let err_redir = fill_credential_via_cdp(p_redir, Some("page-1"), &cred, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await;
+        assert!(matches!(err_redir, Err(CdpError::OriginMismatch { .. })), "expected OriginMismatch, got {err_redir:?}");
+        let sent_redir = rx_redir.await.unwrap();
+        assert!(sent_redir.iter().all(|m| !m.contains("DO_NOT_LEAK_AUDIT10_PW")));
+        assert!(sent_redir.iter().any(|m| m.contains("\"Emulation.setFocusEmulationEnabled\"") && m.contains("\"enabled\":false")));
+
+        // 2. Focus miss on password input (#2, #11) -> password_focus_failed, password NEVER sent, focus emulation reset to false (#10)
+        let (p_focus, rx_focus) = spawn_stepwise_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            |idx, _| match idx {
+                0 => json!({ "hasUser": false, "hasPw": true, "needsSubmitProbe": false, "step": "password_only", "actualOrigin": "https://app.example.com" }),
+                1 => json!({ "href": "https://app.example.com/login", "ok": true, "x": 100.0, "y": 150.0 }),
+                2 => json!({ "focused": false }),
+                _ => json!({}),
+            },
+        ).await;
+        let err_focus = fill_credential_via_cdp(p_focus, Some("page-1"), &cred, None, None, false, CredentialFillMode::PasswordOnly, Duration::from_secs(5)).await;
+        assert!(matches!(err_focus, Err(CdpError::Protocol { ref message, .. }) if message.contains("password_focus_failed")), "got {err_focus:?}");
+        let sent_focus = rx_focus.await.unwrap();
+        assert!(sent_focus.iter().all(|m| !m.contains("DO_NOT_LEAK_AUDIT10_PW")));
+        assert!(sent_focus.iter().any(|m| m.contains("\"Emulation.setFocusEmulationEnabled\"") && m.contains("\"enabled\":false")));
+
+        // 3. Disabled submit button (#12) -> submitted == false and NO Enter key dispatched
+        let (p_dis, rx_dis) = spawn_stepwise_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            |idx, _| match idx {
+                0 => json!({ "hasUser": false, "hasPw": true, "needsSubmitProbe": true, "step": "password_only", "actualOrigin": "https://app.example.com" }),
+                1 => json!({ "href": "https://app.example.com/login", "ok": true, "x": 100.0, "y": 150.0 }),
+                2 => json!({ "focused": true }),
+                3 => json!({ "len": 22 }),
+                4 => json!({ "kind": "disabled" }),
+                _ => json!({}),
+            },
+        ).await;
+        let res_dis = fill_credential_via_cdp(p_dis, Some("page-1"), &cred, None, None, true, CredentialFillMode::PasswordOnly, Duration::from_secs(5)).await.unwrap();
+        assert!(res_dis.filled && res_dis.password_filled && !res_dis.submitted);
+        let sent_dis = rx_dis.await.unwrap();
+        assert!(sent_dis.iter().all(|m| !m.contains("\"key\":\"Enter\"")), "must not press Enter when submit button is explicitly disabled");
+    }
+
+    #[tokio::test]
+    async fn audit10_geo_watcher_detaches_non_page_targets() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (detached_tx, detached_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            let mut detached_tx = Some(detached_tx);
+            if let Some(mut ws) = accept_single_port_cdp_ws(listener, port).await {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    recorded.push(text.to_string());
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "Target.setAutoAttach" => {
+                            let ev_worker = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": "sess-sw-1",
+                                    "targetInfo": { "targetId": "sw-1", "type": "service_worker", "url": "https://example.com/sw.js" }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ev_worker.to_string().into())).await;
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                        }
+                        "Target.detachFromTarget" => {
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                            if req.pointer("/params/sessionId").and_then(Value::as_str) == Some("sess-sw-1") {
+                                if let Some(tx) = detached_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                        "Target.getTargets" => {
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": { "targetInfos": [] } }).to_string().into())).await;
+                        }
+                        _ => {
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send(recorded);
+        });
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_geolocation_watcher(port, 52.52, 13.405, 35.0, cancel.clone());
+        tokio::time::timeout(Duration::from_secs(5), detached_rx)
+            .await
+            .expect("watcher should immediately detach service_worker targets")
+            .unwrap();
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let sent = tokio::time::timeout(Duration::from_secs(2), done_rx).await.unwrap().unwrap();
+        assert!(sent.iter().any(|m| m.contains("\"Target.detachFromTarget\"") && m.contains("\"sess-sw-1\"")));
+        assert!(sent.iter().all(|m| !(m.contains("\"Emulation.setGeolocationOverride\"") && m.contains("\"sess-sw-1\""))));
     }
 }

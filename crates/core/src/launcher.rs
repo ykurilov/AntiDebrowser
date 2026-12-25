@@ -28,7 +28,8 @@ use crate::cdp::{
 };
 use crate::extensions::resolve_extension_load_dirs;
 use crate::fingerprint::{
-    compute_persona_digest, compute_window_size, evaluate_attestation, generate_stealth_extension,
+    compute_legacy_persona_digests, compute_persona_digest, compute_window_size,
+    evaluate_attestation, generate_stealth_extension,
 };
 use crate::locale;
 use crate::models::{
@@ -45,6 +46,7 @@ use crate::process_macos::{
     verify_launch_owner, ProcessInfo,
 };
 use crate::profile_id::{resolve_profile_dir, ProfileIdError};
+use crate::proxy::geoip::geoip_cache_key;
 use crate::proxy::{
     lookup_exit_geoip, proxy_identity_key, GeoIpCache, GeoIpEndpoints, ProxyRelayHandle,
     RelayStartError,
@@ -682,6 +684,11 @@ impl Launcher {
         std::fs::create_dir_all(&user_data_dir)?;
         let user_data_dir = canonicalize_or_abs(&user_data_dir);
         reap_orphan_holders(&user_data_dir).await?;
+        if let Err(err) = crate::backup::recover_interrupted_restore(&user_data_dir) {
+            return Err(LauncherError::LaunchFailed(format!(
+                "failed to recover interrupted backup restore: {err}"
+            )));
+        }
         finish_pending_cleanup_if_marked(&user_data_dir, &profile.close_cleanup).await?;
 
         // Daily automatic backup while profile files are completely idle (non-fatal on error).
@@ -2206,17 +2213,43 @@ impl Launcher {
             fetch_cdp_version(launch.debug_port, Duration::from_secs(2))
                 .await.map(|v| v.web_socket_debugger_url).unwrap_or_else(|_| launch.ws_url.clone())
         };
-        let _ = self.inner.store.upsert_launch(&LaunchRecord { pid: pi.pid, ws_url: ws_url.clone(), ..launch.clone() });
+        let cur_digest = profile_opt.as_ref().map(|p| self.persona_digest(p));
+        let mut adopted_digest = launch.persona_digest.clone();
+        if let (Some(ref p), Some(ref cur)) = (&profile_opt, &cur_digest) {
+            if adopted_digest != *cur
+                && !p.block_agent_access
+                && !p.fingerprint.screen_override
+                && compute_legacy_persona_digests(
+                    &p.fingerprint,
+                    current_effective_proxy.as_ref(),
+                    p.webrtc_policy,
+                    &p.extensions,
+                )
+                .iter()
+                .any(|legacy| legacy == &adopted_digest)
+            {
+                tracing::info!(
+                    profile_id = %launch.profile_id,
+                    "migrating legacy survivor persona_digest to current format"
+                );
+                adopted_digest = cur.clone();
+            }
+        }
+        let _ = self.inner.store.upsert_launch(&LaunchRecord {
+            pid: pi.pid,
+            ws_url: ws_url.clone(),
+            persona_digest: adopted_digest.clone(),
+            ..launch.clone()
+        });
         self.reserve_explicit_port(launch.debug_port);
 
         let bounds = profile_opt.as_ref().map(|p| (p.fingerprint.avail_width, p.fingerprint.avail_height));
-        let cur_digest = profile_opt.as_ref().map(|p| self.persona_digest(p));
         let launched_fp = serde_json::from_str::<FingerprintConfig>(&launch.persona_json).ok();
         let loaded_exts = launch_loaded_extensions(&launch.persona_json)
             .unwrap_or_else(|| profile_opt.as_ref().map(|p| p.extensions.clone()).unwrap_or_default());
         Some(self.register_running_handle(
             launch.profile_id, pi.pid, launch.debug_port, launch.relay_port, ws_url, launch.started_at,
-            None, PathBuf::from(launch.binary_path), PathBuf::from(launch.user_data_dir), launch.persona_digest,
+            None, PathBuf::from(launch.binary_path), PathBuf::from(launch.user_data_dir), adopted_digest,
             launched_fp, loaded_exts,
             launch.headless, keep_open, false, None, relay, bounds, cur_digest.as_deref(),
         ).await)
@@ -2303,6 +2336,14 @@ impl Launcher {
                     continue;
                 }
                 *profile = fresh;
+                // #20: If linked to a shared saved proxy whose fresh last_check.geo has a newer
+                // country/timezone than the profile's auto-managed fingerprint fields, sync it
+                // directly without an extra network roundtrip.
+                if profile.proxy_id.is_some() {
+                    if let Some(ref geo) = effective_check.as_ref().and_then(|c| c.geo.clone()) {
+                        self.sync_profile_fingerprint_from_geo(profile_id, profile, geo);
+                    }
+                }
                 return Ok((relay, effective_proxy, saved_ip, None));
             }
             let (Some(launch_proxy), Some(rh)) = (effective_proxy, relay.as_ref()) else {
@@ -2310,6 +2351,9 @@ impl Launcher {
             };
 
             let (key, url) = (proxy_identity_key(&launch_proxy), rh.local_proxy_url());
+            let is_rotating = effective_check.as_ref().is_some_and(|c| c.rotating);
+            let cache_key = geoip_cache_key(&key, saved_ip.as_deref());
+            let geo_cache_opt: Option<&GeoIpCache> = if is_rotating { None } else { Some(&self.inner.geo_cache) };
             let shutdown_cancel = self.current_shutdown_token();
             if let Some(err) = self.launch_cancel_error(launch_cancel) {
                 if let Some(r) = relay { r.close(); }
@@ -2327,7 +2371,7 @@ impl Launcher {
                 }
                 res = tokio::time::timeout(
                     geoip_timeout,
-                    lookup_exit_geoip(Some(&url), Some(&key), Some(&self.inner.geo_cache), endpoints),
+                    lookup_exit_geoip(Some(&url), Some(&cache_key), geo_cache_opt, endpoints),
                 ) => res.ok().flatten(),
             };
 
@@ -2378,27 +2422,59 @@ impl Launcher {
         Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into()))
     }
 
+    fn sync_profile_fingerprint_from_geo(&self, profile_id: &str, profile: &mut Profile, geo: &GeoIpInfo) {
+        let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut fp = profile.fingerprint.clone();
+        let mut changed = false;
+        if !fp.timezone_manual {
+            let next_locale = locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
+            let next_languages = locale::languages_for_locale(&next_locale);
+            if fp.timezone != tz || fp.locale != next_locale || fp.languages != next_languages {
+                fp.timezone = tz.into();
+                fp.locale = next_locale;
+                fp.languages = next_languages;
+                changed = true;
+            }
+        }
+        if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+            if let Some((latitude, longitude)) = geo
+                .latitude
+                .zip(geo.longitude)
+                .or_else(|| locale::approx_coordinates_for_timezone(tz))
+            {
+                let next_geo = Some(GeolocationConfig {
+                    latitude,
+                    longitude,
+                    accuracy: 100.0,
+                    manual: false,
+                });
+                if fp.geolocation != next_geo {
+                    fp.geolocation = next_geo;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Ok(u) = self.inner.store.update_profile(
+                profile_id,
+                ProfileUpdateInput {
+                    fingerprint: Some(fp),
+                    ..Default::default()
+                },
+            ) {
+                *profile = u;
+            }
+        }
+    }
+
     fn apply_launch_geoip(&self, profile_id: &str, profile: &mut Profile, launch_proxy: &ProxySpec, mut geo: GeoIpInfo, explicit_sync: bool) {
         geo.locale = Some(
             geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(locale::normalize_chromium_locale)
                 .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
         );
-        if !profile.fingerprint.timezone_manual {
-            if let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let mut fp = profile.fingerprint.clone();
-                fp.timezone = tz.into();
-                fp.locale = locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
-                fp.languages = locale::languages_for_locale(&fp.locale);
-                if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
-                    if let Some((latitude, longitude)) = geo.latitude.zip(geo.longitude).or_else(|| locale::approx_coordinates_for_timezone(tz)) {
-                        fp.geolocation = Some(GeolocationConfig { latitude, longitude, accuracy: 100.0, manual: false });
-                    }
-                }
-                if let Ok(u) = self.inner.store.update_profile(profile_id, ProfileUpdateInput { fingerprint: Some(fp), ..Default::default() }) {
-                    *profile = u;
-                }
-            }
-        }
+        self.sync_profile_fingerprint_from_geo(profile_id, profile, &geo);
         let saved_prev = profile
             .proxy_id
             .as_deref()
@@ -2660,22 +2736,14 @@ impl Launcher {
 
 fn is_fatal_proxy_failure(reason: Option<crate::models::ProxyFailureReason>) -> bool {
     use crate::models::ProxyFailureReason;
-    match reason {
-        Some(ProxyFailureReason::CheckUnavailable | ProxyFailureReason::Intermittent) => false,
+    matches!(
+        reason,
         Some(
             ProxyFailureReason::AuthenticationFailed
             | ProxyFailureReason::PaymentRequired
             | ProxyFailureReason::ForbiddenByProxy
-            | ProxyFailureReason::Timeout
-            | ProxyFailureReason::DnsFailed
-            | ProxyFailureReason::ConnectionRefused
-            | ProxyFailureReason::NetworkUnreachable
-            | ProxyFailureReason::TlsError
-            | ProxyFailureReason::ProxyBypassed
-            | ProxyFailureReason::ConnectionFailed,
         )
-        | None => true,
-    }
+    )
 }
 
 fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
@@ -5717,5 +5785,177 @@ mod tests {
         assert!(out.closed);
         assert!(prof_dir.join("Default/Network/Cookies").is_file(), "stop_profile_skip_cleanup must preserve Cookies");
         assert!(prof_dir.join("Default/History").is_file(), "stop_profile_skip_cleanup must preserve History");
+    }
+
+    #[tokio::test]
+    async fn audit10_quarantine_fatal_only_shared_proxy_geo_sync_rotating_cache_and_legacy_digest() {
+        let tmp = TempDirGuard::new("audit10-launcher");
+        let store = Arc::new(Store::open(&tmp.0.join("store.sqlite")).unwrap());
+        let launcher = Launcher::new(store.clone(), tmp.0.clone());
+
+        // #19: Transient network failures on saved proxy do NOT quarantine launch; fatal auth/payment/forbidden DO.
+        let saved = store.create_saved_proxy(crate::models::SavedProxyCreateInput {
+            name: "Shared EU Proxy".into(),
+            spec: ProxySpec {
+                scheme: ProxyScheme::Http,
+                host: "198.51.100.77".into(),
+                port: 8080,
+                username: "u".into(),
+                password: crate::models::RedactedString::new("p"),
+                has_password: true,
+            },
+            note: String::new(),
+        }).unwrap();
+        let mut linked = store.create_profile(ProfileCreateInput {
+            name: "Linked Transient".into(),
+            proxy_id: Some(saved.id.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+
+        for transient in [
+            crate::models::ProxyFailureReason::Timeout,
+            crate::models::ProxyFailureReason::ConnectionFailed,
+            crate::models::ProxyFailureReason::DnsFailed,
+            crate::models::ProxyFailureReason::NetworkUnreachable,
+            crate::models::ProxyFailureReason::CheckUnavailable,
+        ] {
+            store.save_saved_proxy_check(&saved.id, &ProxyCheckResult {
+                status: ProxyStatus::Failed,
+                failure_reason: Some(transient),
+                diagnostic_message: "transient".into(),
+                exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None,
+                attempts: vec![], checked_at: Utc::now().timestamp_millis(), udp_supported: None,
+                region_changed_from: None, last_known_country_code: None,
+            }).unwrap();
+            assert!(
+                launcher.validate_launchable(&linked).is_ok(),
+                "transient failure {transient:?} must NOT quarantine launch"
+            );
+        }
+        for fatal in [
+            crate::models::ProxyFailureReason::AuthenticationFailed,
+            crate::models::ProxyFailureReason::PaymentRequired,
+            crate::models::ProxyFailureReason::ForbiddenByProxy,
+        ] {
+            store.save_saved_proxy_check(&saved.id, &ProxyCheckResult {
+                status: ProxyStatus::Failed,
+                failure_reason: Some(fatal),
+                diagnostic_message: "fatal".into(),
+                exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None,
+                attempts: vec![], checked_at: Utc::now().timestamp_millis(), udp_supported: None,
+                region_changed_from: None, last_known_country_code: None,
+            }).unwrap();
+            assert!(
+                matches!(launcher.validate_launchable(&linked), Err(LauncherError::ProxyQuarantined { .. })),
+                "fatal failure {fatal:?} MUST quarantine launch"
+            );
+        }
+
+        // #20: Fresh saved_proxy.last_check.geo syncs into profile's auto timezone/locale/geolocation without network roundtrip.
+        store.save_saved_proxy_check(&saved.id, &ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".into(),
+            exit_ip: Some("198.51.100.77".into()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(42),
+            geo: Some(GeoIpInfo {
+                ip: "198.51.100.77".into(),
+                country_code: Some("NL".into()),
+                country_name: Some("Netherlands".into()),
+                region: None,
+                city: Some("Amsterdam".into()),
+                timezone: Some("Europe/Amsterdam".into()),
+                locale: Some("nl-NL".into()),
+                isp: None,
+                latitude: Some(52.3676),
+                longitude: Some(4.9041),
+                source: "test".into(),
+            }),
+            attempts: vec![],
+            checked_at: Utc::now().timestamp_millis(),
+            udp_supported: None,
+            region_changed_from: None,
+            last_known_country_code: None,
+        }).unwrap();
+        linked.fingerprint.timezone = "Europe/Berlin".into();
+        linked.fingerprint.timezone_manual = false;
+        linked.fingerprint.locale = "de-DE".into();
+        linked.fingerprint.geolocation = Some(GeolocationConfig {
+            latitude: 52.52,
+            longitude: 13.405,
+            accuracy: 100.0,
+            manual: false,
+        });
+        linked = store.update_profile(&linked.id, ProfileUpdateInput {
+            fingerprint: Some(linked.fingerprint.clone()),
+            ..Default::default()
+        }).unwrap();
+
+        let linked_id = linked.id.clone();
+        let (relay, _spec, exit_ip, warn) = launcher
+            .start_relay_and_sync_geoip(&linked_id, &mut linked, &LaunchOptions::default())
+            .await
+            .unwrap();
+        if let Some(r) = relay { r.close(); }
+        assert_eq!(exit_ip.as_deref(), Some("198.51.100.77"));
+        assert!(warn.is_none());
+        assert_eq!(linked.fingerprint.timezone, "Europe/Amsterdam");
+        assert_eq!(
+            linked.fingerprint.locale,
+            locale::locale_for_country_or_tz(Some("NL"), Some("Europe/Amsterdam"))
+        );
+        let geo = linked.fingerprint.geolocation.as_ref().unwrap();
+        assert!((geo.latitude - 52.3676).abs() < 0.001 && (geo.longitude - 4.9041).abs() < 0.001);
+
+        // #37: adopt_survivor silently migrates legacy persona_digest (before block_agent_access / screen_override)
+        // so upgrading the app does not raise a false needs_restart.
+        let surv_prof = store.create_profile(ProfileCreateInput {
+            name: "Legacy Survivor".into(),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let legacy_digests = compute_legacy_persona_digests(
+            &surv_prof.fingerprint,
+            None,
+            surv_prof.webrtc_policy,
+            &surv_prof.extensions,
+        );
+        assert!(!legacy_digests.is_empty());
+        let current_digest = launcher.persona_digest(&surv_prof);
+        assert_ne!(legacy_digests[0], current_digest);
+
+        let surv_dir = tmp.0.join("profiles").join(&surv_prof.id);
+        std::fs::create_dir_all(&surv_dir).unwrap();
+        let launch_rec = LaunchRecord {
+            profile_id: surv_prof.id.clone(),
+            pid: std::process::id(),
+            debug_port: 0,
+            relay_port: None,
+            ws_url: String::new(),
+            started_at: 100,
+            binary_path: FAKE_BROWSER_BINARY.into(),
+            binary_sha256: String::new(),
+            user_data_dir: surv_dir.to_string_lossy().into_owned(),
+            persona_digest: legacy_digests[0].clone(),
+            persona_json: serde_json::to_string(&surv_prof.fingerprint).unwrap(),
+            headless: true,
+        };
+        store.upsert_launch(&launch_rec).unwrap();
+        let view = launcher
+            .adopt_survivor(
+                launch_rec,
+                ProcessInfo {
+                    pid: std::process::id(),
+                    exe_path: FAKE_BROWSER_BINARY.into(),
+                    argv: vec![],
+                },
+                Some(surv_prof.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(!view.needs_restart, "legacy persona_digest must be migrated silently without false needs_restart");
+        let updated_launch = store.get_launch(&surv_prof.id).unwrap().unwrap();
+        assert_eq!(updated_launch.persona_digest, current_digest);
     }
 }

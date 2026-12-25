@@ -132,8 +132,34 @@ pub async fn check_proxy(proxy: &ProxySpec, options: &ProxyCheckOptions, geo_cac
     result
 }
 
+/// Validates that `buf` is a SOCKS5 UDP reply (`RSV == 0`, `FRAG == 0`) containing a DNS response
+/// matching transaction ID `0x1234` with the `QR` response bit set (`(flags & 0x80) != 0`),
+/// preventing raw echo servers from falsely passing the UDP probe.
+fn is_valid_socks5_dns_reply(buf: &[u8]) -> bool {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return false;
+    }
+    let header_len = match buf[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => {
+            if buf.len() < 5 {
+                return false;
+            }
+            4 + 1 + buf[4] as usize + 2
+        }
+        _ => return false,
+    };
+    if buf.len() < header_len + 12 {
+        return false;
+    }
+    let dns = &buf[header_len..];
+    dns[0] == 0x12 && dns[1] == 0x34 && (dns[2] & 0x80) != 0
+}
+
 /// Probes real SOCKS5 UDP forwarding by sending a minimal DNS A query for `one.one.one.one`
-/// over the negotiated UDP ASSOCIATE channel and verifying a valid SOCKS5 UDP reply arrives.
+/// over the negotiated UDP ASSOCIATE channel (up to 2 attempts) and verifying a valid DNS response
+/// (`RSV == 0`, `FRAG == 0`, txid `0x1234`, `QR == 1`) arrives.
 async fn probe_socks5_udp(proxy: &ProxySpec, target: SocketAddr, timeout: Duration) -> bool {
     let Ok((_ctrl_tcp, upstream_udp_addr)) = open_socks5_udp_associate(proxy, timeout).await else {
         return false;
@@ -172,14 +198,19 @@ async fn probe_socks5_udp(proxy: &ProxySpec, target: SocketAddr, timeout: Durati
     packet.extend_from_slice(&target.port().to_be_bytes());
     packet.extend_from_slice(DNS_QUERY_ONE);
 
-    if tokio::time::timeout(timeout, sock.send(&packet)).await.is_err() {
-        return false;
-    }
+    let per_attempt = (timeout / 2).max(Duration::from_millis(150));
     let mut recv_buf = [0u8; 2048];
-    match tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await {
-        Ok(Ok(n)) => n >= 10 && recv_buf[0] == 0 && recv_buf[1] == 0 && recv_buf[2] == 0,
-        _ => false,
+    for _attempt in 0..2 {
+        if tokio::time::timeout(per_attempt, sock.send(&packet)).await.is_err() {
+            continue;
+        }
+        if let Ok(Ok(n)) = tokio::time::timeout(per_attempt, sock.recv(&mut recv_buf)).await {
+            if is_valid_socks5_dns_reply(&recv_buf[..n]) {
+                return true;
+            }
+        }
     }
+    false
 }
 
 async fn run_check_with_relay(
@@ -552,7 +583,8 @@ mod tests {
         assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "check_proxy must never issue a direct non-proxied request");
     }
 
-    async fn spawn_mock_socks5_with_udp(udp_associate_ok: bool, udp_echo_reply: bool) -> u16 {
+    async fn spawn_mock_socks5_with_udp(udp_associate_ok: bool, udp_reply_mode: u8) -> u16 {
+        // udp_reply_mode: 0 = blackhole, 1 = valid DNS response (QR=1), 2 = raw echo (QR=0)
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -588,10 +620,15 @@ mod tests {
                                 let udp_port = udp.local_addr().unwrap().port();
                                 let p_bytes = udp_port.to_be_bytes();
                                 let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p_bytes[0], p_bytes[1]]).await;
-                                if udp_echo_reply {
+                                if udp_reply_mode > 0 {
                                     let mut buf = [0u8; 2048];
-                                    if let Ok(Ok((n, src))) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await {
-                                        let _ = udp.send_to(&buf[..n], src).await;
+                                    for _ in 0..2 {
+                                        if let Ok(Ok((n, src))) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await {
+                                            if udp_reply_mode == 1 && n >= 13 {
+                                                buf[12] |= 0x80; // Set DNS QR=1 response bit
+                                            }
+                                            let _ = udp.send_to(&buf[..n], src).await;
+                                        }
                                     }
                                 } else {
                                     // Blackhole UDP packets while keeping TCP control open briefly
@@ -613,18 +650,24 @@ mod tests {
 
     #[tokio::test]
     async fn check_proxy_probes_socks5_udp_associate_support() {
-        let udp_ok_port = spawn_mock_socks5_with_udp(true, true).await;
+        let udp_ok_port = spawn_mock_socks5_with_udp(true, 1).await;
         let ok_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: udp_ok_port, username: String::new(), password: RedactedString::default(), has_password: false };
         let res_ok = check_proxy(&ok_spec, &base_opts(Some("203.0.113.5")), None).await;
         assert_eq!((res_ok.status, res_ok.udp_supported), (ProxyStatus::Working, Some(true)));
 
+        // #30: Raw echo (QR == 0) MUST NOT pass as a valid DNS response -> udp_supported == Some(false)
+        let echo_port = spawn_mock_socks5_with_udp(true, 2).await;
+        let echo_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: echo_port, username: String::new(), password: RedactedString::default(), has_password: false };
+        let res_echo = check_proxy(&echo_spec, &base_opts(Some("203.0.113.5")), None).await;
+        assert_eq!((res_echo.status, res_echo.udp_supported), (ProxyStatus::Working, Some(false)));
+
         // UDP ASSOCIATE returns REP=0x00, but blackholes actual UDP datagrams -> udp_supported MUST be Some(false)!
-        let blackhole_port = spawn_mock_socks5_with_udp(true, false).await;
+        let blackhole_port = spawn_mock_socks5_with_udp(true, 0).await;
         let bh_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: blackhole_port, username: String::new(), password: RedactedString::default(), has_password: false };
         let res_bh = check_proxy(&bh_spec, &base_opts(Some("203.0.113.5")), None).await;
         assert_eq!((res_bh.status, res_bh.udp_supported), (ProxyStatus::Working, Some(false)));
 
-        let tcp_only_port = spawn_mock_socks5_with_udp(false, false).await;
+        let tcp_only_port = spawn_mock_socks5_with_udp(false, 0).await;
         let tcp_spec = ProxySpec { scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: tcp_only_port, username: String::new(), password: RedactedString::default(), has_password: false };
         let res_tcp = check_proxy(&tcp_spec, &base_opts(Some("203.0.113.5")), None).await;
         assert_eq!((res_tcp.status, res_tcp.udp_supported), (ProxyStatus::Working, Some(false)));

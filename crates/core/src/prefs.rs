@@ -212,8 +212,11 @@ pub fn prepare_profile_preferences(
     if block_geolocation {
         let profile_obj = ensure_nested_object(&mut root, "profile");
         let defaults = ensure_nested_object(profile_obj, "default_content_setting_values");
-        defaults.insert("geolocation".to_owned(), Value::Number(2.into()));
-        write_file_atomic(&geo_marker, b"1")?;
+        let already_blocked = defaults.get("geolocation").and_then(Value::as_i64) == Some(2);
+        if !already_blocked {
+            defaults.insert("geolocation".to_owned(), Value::Number(2.into()));
+            write_file_atomic(&geo_marker, b"1")?;
+        }
     } else if geo_marker.is_file() {
         if let Some(defaults) = root
             .get_mut("profile")
@@ -570,10 +573,13 @@ mod tests {
         assert!(unblocked["profile"]["default_content_setting_values"].get("geolocation").is_none());
         assert!(!tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).exists());
 
-        // User-set geolocation = 2 (without AntiDebrowser marker) must NEVER be cleared!
+        // User-set geolocation = 2 (without AntiDebrowser marker) must NEVER be cleared,
+        // even if block_geolocation is toggled true and then false again (#26)!
         let mut manual_prefs = read_json(&target);
         manual_prefs["profile"]["default_content_setting_values"]["geolocation"] = serde_json::json!(2);
         fs::write(&target, serde_json::to_vec(&manual_prefs).unwrap()).unwrap();
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, true).unwrap();
+        assert!(!tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).exists(), "must not create marker when user already set geolocation=2");
         prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, false).unwrap();
         let preserved = read_json(&target);
         assert_eq!(
