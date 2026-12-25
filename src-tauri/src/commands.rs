@@ -393,14 +393,40 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     let pid = profile_id.to_owned();
     let quarantine_paths: Option<(PathBuf, PathBuf)> =
         tokio::task::spawn_blocking(move || -> Result<Option<(PathBuf, PathBuf)>, String> {
-            antidebrowser_core::profile_id::validate_profile_id(&pid)
-                .map_err(|e| format!("Не удалось удалить снимки профиля: {e}"))?;
-            let orig = backups_root.join(&pid);
-            if !orig.exists() {
+            match antidebrowser_core::profile_id::validate_profile_id(&pid) {
+                Ok(()) | Err(antidebrowser_core::profile_id::ProfileIdError::ReservedId(_)) => {}
+                Err(e) => return Err(format!("Не удалось удалить снимки профиля: {e}")),
+            }
+            let mut comps = Path::new(&pid).components();
+            if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+                return Err(format!("Не удалось удалить снимки профиля: некорректный ID '{pid}'"));
+            }
+            if !backups_root.exists() {
                 return Ok(None);
             }
+            let canon_root = std::fs::canonicalize(&backups_root)
+                .map_err(|e| format!("Не удалось удалить снимки профиля: {e}"))?;
+            let orig = canon_root.join(&pid);
+            let meta = match std::fs::symlink_metadata(&orig) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(format!("Не удалось удалить снимки профиля: {err}")),
+            };
+            let resolved = match std::fs::canonicalize(&orig) {
+                Ok(p) => p,
+                Err(_) if meta.file_type().is_symlink() => {
+                    return Err("Не удалось удалить снимки профиля: путь выходит за пределы папки снимков".into());
+                }
+                Err(err) => return Err(format!("Не удалось удалить снимки профиля: {err}")),
+            };
+            if orig.parent() != Some(canon_root.as_path())
+                || !resolved.starts_with(&canon_root)
+                || resolved == canon_root
+            {
+                return Err("Не удалось удалить снимки профиля: путь выходит за пределы папки снимков".into());
+            }
             let quarantine =
-                backups_root.join(format!(".purging-{pid}-{}", uuid::Uuid::new_v4().simple()));
+                canon_root.join(format!(".purging-{pid}-{}", uuid::Uuid::new_v4().simple()));
             std::fs::rename(&orig, &quarantine)
                 .map_err(|e| format!("Не удалось удалить снимки профиля: {e}"))?;
             let probe = quarantine.join(format!(".purge-probe-{}", uuid::Uuid::new_v4().simple()));
@@ -424,10 +450,72 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     }
 
     if let Some((_orig, quarantine)) = quarantine_paths {
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&quarantine))
-            .await
-            .map_err(|e| CommandError::msg(format!("Сбой удаления снимков профиля: {e}")))?
-            .map_err(|e| CommandError::msg(format!("Не удалось удалить снимки профиля: {e}")))?;
+        let remove_res = tokio::task::spawn_blocking({
+            let q = quarantine.clone();
+            move || std::fs::remove_dir_all(&q)
+        })
+        .await;
+        let needs_retry = match remove_res {
+            Ok(Ok(())) => false,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    profile_id = %profile_id,
+                    path = %quarantine.display(),
+                    error = %err,
+                    "Profile purged from DB, but immediate removal of quarantined backups failed; scheduling background retry"
+                );
+                true
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    profile_id = %profile_id,
+                    path = %quarantine.display(),
+                    error = %join_err,
+                    "Profile purged from DB, but backup cleanup task failed; scheduling background retry"
+                );
+                true
+            }
+        };
+        if needs_retry {
+            let pid_log = profile_id.to_owned();
+            tokio::spawn(async move {
+                const RETRY_DELAYS_MS: [u64; 4] = [200, 500, 1500, 3000];
+                for (idx, delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                    if !quarantine.exists() {
+                        return;
+                    }
+                    let q = quarantine.clone();
+                    match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&q)).await {
+                        Ok(Ok(())) => {
+                            tracing::info!(
+                                profile_id = %pid_log,
+                                attempt = idx + 1,
+                                "Background retry removed quarantined profile backups"
+                            );
+                            return;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                profile_id = %pid_log,
+                                attempt = idx + 1,
+                                path = %quarantine.display(),
+                                error = %err,
+                                "Background retry failed to remove quarantined profile backups"
+                            );
+                        }
+                        Err(join_err) => {
+                            tracing::warn!(
+                                profile_id = %pid_log,
+                                attempt = idx + 1,
+                                error = %join_err,
+                                "Background retry task join error while removing quarantined backups"
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -941,24 +1029,57 @@ pub(crate) async fn delete_saved_proxy_impl(
     state: &AppState,
     id: &str,
 ) -> Result<DeleteSavedProxyResult, CommandError> {
-    let profiles = state.store.list_profiles(&ProfileListFilter {
-        include_trashed: true,
-        ..Default::default()
-    })?;
-    let mut linked_profiles: Vec<(String, String)> = profiles
-        .into_iter()
-        .filter(|profile| profile.proxy_id.as_deref() == Some(id))
-        .map(|profile| (profile.id, profile.name))
-        .collect();
-    // Sort by profile_id to guarantee a deterministic lock acquisition order (deadlock-free).
-    linked_profiles.sort_by(|a, b| a.0.cmp(&b.0));
-    linked_profiles.dedup_by(|a, b| a.0 == b.0);
+    const MAX_LOCK_ATTEMPTS: usize = 8;
 
-    let mut guards = Vec::with_capacity(linked_profiles.len());
-    for (pid, _) in &linked_profiles {
-        let lock = state.launcher.get_profile_lock(pid);
-        guards.push(lock.lock_owned().await);
+    let load_linked = || -> Result<Vec<(String, String)>, CommandError> {
+        let profiles = state.store.list_profiles(&ProfileListFilter {
+            include_trashed: true,
+            ..Default::default()
+        })?;
+        let mut linked: Vec<(String, String)> = profiles
+            .into_iter()
+            .filter(|profile| profile.proxy_id.as_deref() == Some(id))
+            .map(|profile| (profile.id, profile.name))
+            .collect();
+        // Sort by profile_id to guarantee a deterministic lock acquisition order (deadlock-free).
+        linked.sort_by(|a, b| a.0.cmp(&b.0));
+        linked.dedup_by(|a, b| a.0 == b.0);
+        Ok(linked)
+    };
+
+    let mut locked_ids: Vec<String> = Vec::new();
+    let mut guards: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+    let mut linked_profiles: Option<Vec<(String, String)>> = None;
+
+    for _attempt in 0..MAX_LOCK_ATTEMPTS {
+        let current = load_linked()?;
+        let current_ids: Vec<String> = current.iter().map(|(pid, _)| pid.clone()).collect();
+        if current_ids == locked_ids {
+            linked_profiles = Some(current);
+            break;
+        }
+        // Drop previous guards before re-acquiring in deterministic sorted order.
+        guards.clear();
+        locked_ids = current_ids;
+        for pid in &locked_ids {
+            let lock = state.launcher.get_profile_lock(pid);
+            guards.push(lock.lock_owned().await);
+        }
     }
+
+    let linked_profiles = match linked_profiles {
+        Some(list) => list,
+        None => {
+            let current = load_linked()?;
+            let current_ids: Vec<String> = current.iter().map(|(pid, _)| pid.clone()).collect();
+            if current_ids != locked_ids {
+                return Err(CommandError::msg(
+                    "Список профилей с этим прокси постоянно меняется. Повторите удаление чуть позже",
+                ));
+            }
+            current
+        }
+    };
 
     let mut running_names = Vec::new();
     for (pid, name) in &linked_profiles {

@@ -13,7 +13,7 @@ import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import type * as T from "./types";
 import { formatBytes, matchesSavedProxyQuery } from "./utils/format";
-import { proxiesEqual } from "./utils/proxy";
+import { proxiesEqual, proxyErrorFromCheck } from "./utils/proxy";
 
 const DEFAULT_SETTINGS: T.AppSettings = {
   theme: "system", active_runtime_id: null, custom_chromium_path: null,
@@ -873,7 +873,7 @@ export function App() {
                   ? {
                       ...p,
                       last_proxy_check: res,
-                      proxy_error: res.status === "failed" ? res.diagnostic_message : null,
+                      proxy_error: proxyErrorFromCheck(res),
                     }
                   : p,
               ),

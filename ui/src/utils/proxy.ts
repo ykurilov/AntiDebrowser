@@ -1,5 +1,24 @@
-import type { ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec } from "../types";
+import type { ProfileUpdateInput, ProxyCheckResult, ProxyFailureReason, ProxyScheme, ProxySpec } from "../types";
 import { formatHostPortSafe } from "./format";
+
+const FATAL_PROXY_FAILURE_REASONS = new Set<ProxyFailureReason>([
+  "authentication_failed",
+  "payment_required",
+  "forbidden_by_proxy",
+  "proxy_bypassed",
+]);
+
+export function isFatalProxyFailure(reason: ProxyFailureReason | null | undefined): boolean {
+  return Boolean(reason && FATAL_PROXY_FAILURE_REASONS.has(reason));
+}
+
+export function proxyErrorFromCheck(result: ProxyCheckResult): string | null {
+  if (result.status !== "failed" || !isFatalProxyFailure(result.failure_reason)) {
+    return null;
+  }
+  const msg = result.diagnostic_message.trim();
+  return msg || "Ошибка проверки прокси";
+}
 
 export const isRedactedSavedProxy = (proxy: ProxySpec | null | undefined): boolean =>
   Boolean(proxy && proxy.has_password && !proxy.password);
@@ -40,11 +59,12 @@ export function proxiesEqual(a: ProxySpec | null, b: ProxySpec | null): boolean 
 export const proxyInputKey = (raw: string, defaultScheme: ProxyScheme): string =>
   `${defaultScheme}\n${raw.trim()}`;
 
-/** Only a hard `failed` check marks the proxy as broken; `unstable`/`unavailable` never block launch. */
+/** Only a fatal `failed` check marks the proxy as broken; transient failures and `unstable`/`unavailable` never block launch. */
 export function proxyCheckPersistence(
   result: ProxyCheckResult,
 ): Pick<ProfileUpdateInput, "last_proxy_check" | "proxy_error" | "clear_proxy_error"> {
-  return result.status === "failed"
-    ? { last_proxy_check: result, proxy_error: result.diagnostic_message }
+  const err = proxyErrorFromCheck(result);
+  return err !== null
+    ? { last_proxy_check: result, proxy_error: err }
     : { last_proxy_check: result, proxy_error: null, clear_proxy_error: true };
 }
