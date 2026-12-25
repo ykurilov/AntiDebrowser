@@ -448,7 +448,7 @@ pub(crate) async fn restore_profile_backup_impl(
     for attempt in 0..MAX_STOP_ATTEMPTS {
         state.launcher.wait_for_cache_clear(profile_id).await;
         if state.launcher.is_profile_busy(profile_id).await {
-            let outcome = state.launcher.stop_profile(profile_id, false).await?;
+            let outcome = state.launcher.stop_profile_skip_cleanup(profile_id, false).await?;
             if outcome.closed {
                 stopped_running_profile = true;
             }
@@ -929,7 +929,13 @@ pub(crate) async fn check_saved_proxy_impl(state: &AppState, id: &str) -> Result
         .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))?;
     let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
     normalize_proxy_check_geo(&mut result);
-    Ok(state.store.save_saved_proxy_check(id, &result)?)
+    if let Some(view) = state.store.save_saved_proxy_check_if_matching(id, &saved.spec, &result)? {
+        return Ok(view);
+    }
+    state
+        .store
+        .get_saved_proxy_view(id)?
+        .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))
 }
 
 pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec<SavedProxyView>, CommandError> {
@@ -950,7 +956,7 @@ pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec
             };
             let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(&geo_cache)).await;
             normalize_proxy_check_geo(&mut result);
-            match store.save_saved_proxy_check(&saved.id, &result) {
+            match store.save_saved_proxy_check_if_matching(&saved.id, &saved.spec, &result) {
                 Ok(_) | Err(StoreError::NotFound(_)) => Ok(()),
                 Err(err) => {
                     tracing::error!(
@@ -1236,12 +1242,19 @@ pub async fn check_proxy_spec(
             .ok_or_else(|| CommandError::msg(format!("Прокси '{saved_id}' не найден")))?;
         let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
         normalize_proxy_check_geo(&mut result);
-        let updated = state.store.save_saved_proxy_check(saved_id, &result)?;
-        let sanitized = updated.last_check.unwrap_or_else(|| {
-            result.direct_ip = None;
-            result
-        });
-        return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+        match state.store.save_saved_proxy_check_if_matching(saved_id, &saved.spec, &result)? {
+            Some(updated) => {
+                let sanitized = updated.last_check.unwrap_or_else(|| {
+                    result.direct_ip = None;
+                    result
+                });
+                return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+            }
+            None => {
+                result.direct_ip = None;
+                return Ok(ProxyCheckCommandResponse { result, persisted: false });
+            }
+        }
     }
 
     let pid = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1280,12 +1293,19 @@ pub async fn check_proxy_spec(
                     .ok_or_else(|| CommandError::msg(format!("Прокси '{linked_id}' не найден")))?;
                 let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
                 normalize_proxy_check_geo(&mut result);
-                let updated = state.store.save_saved_proxy_check(linked_id, &result)?;
-                let sanitized = updated.last_check.unwrap_or_else(|| {
-                    result.direct_ip = None;
-                    result
-                });
-                return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+                match state.store.save_saved_proxy_check_if_matching(linked_id, &saved.spec, &result)? {
+                    Some(updated) => {
+                        let sanitized = updated.last_check.unwrap_or_else(|| {
+                            result.direct_ip = None;
+                            result
+                        });
+                        return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+                    }
+                    None => {
+                        result.direct_ip = None;
+                        return Ok(ProxyCheckCommandResponse { result, persisted: false });
+                    }
+                }
             }
             profile
                 .proxy
