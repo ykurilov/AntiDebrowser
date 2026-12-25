@@ -91,11 +91,12 @@ dependencies = [
 
 [[package]]
 name = "antidebrowser"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "antidebrowser-core",
  "dirs 6.0.0",
  "rand 0.8.8",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
@@ -114,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "antidebrowser-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -156,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "antidebrowser-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "antidebrowser-core",
  "base64 0.22.1",
