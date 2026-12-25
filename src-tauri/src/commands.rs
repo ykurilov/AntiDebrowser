@@ -330,13 +330,27 @@ pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayl
 pub(crate) async fn update_profile_impl(
     state: &AppState,
     profile_id: &str,
-    patch: ProfileUpdateInput,
+    mut patch: ProfileUpdateInput,
 ) -> Result<Profile, CommandError> {
     let _guard = if patch.extensions.is_some() {
         Some(state.launcher.get_profile_lock(profile_id).lock_owned().await)
     } else {
         None
     };
+    if let Some(ref mut incoming) = patch.proxy {
+        if incoming.password.is_empty() && incoming.has_password {
+            if let Some(existing) = state.store.get_profile(profile_id)?.and_then(|p| p.proxy) {
+                if existing.host == incoming.host
+                    && existing.port == incoming.port
+                    && existing.username == incoming.username
+                    && !existing.password.is_empty()
+                {
+                    incoming.password = existing.password;
+                    incoming.has_password = true;
+                }
+            }
+        }
+    }
     Ok(state.store.update_profile(profile_id, patch)?.redacted_for_ui())
 }
 
@@ -360,8 +374,22 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     let _guard = lock.lock().await;
     state.launcher.wait_for_cache_clear(profile_id).await;
     let busy = state.launcher.is_profile_busy(profile_id).await;
+    if busy {
+        return Err(CommandError::from(StoreError::ProfileBusy(profile_id.to_owned())));
+    }
+    let Some(profile) = state.store.get_profile(profile_id)? else {
+        return Err(CommandError::from(StoreError::NotFound(profile_id.to_owned())));
+    };
+    if profile.trashed_at <= 0 {
+        return Err(CommandError::from(StoreError::NotTrashed(profile_id.to_owned())));
+    }
+    let data_dir = state.data_dir.clone();
+    let pid = profile_id.to_owned();
+    tokio::task::spawn_blocking(move || backup::delete_all_profile_backups(&data_dir, &pid))
+        .await
+        .map_err(|e| CommandError::msg(format!("Сбой удаления снимков профиля: {e}")))?
+        .map_err(|e| CommandError::msg(format!("Не удалось удалить снимки профиля: {e}")))?;
     state.store.purge_trashed_profile(profile_id, &state.profiles_root(), busy)?;
-    let _ = backup::delete_all_profile_backups(&state.data_dir, profile_id);
     Ok(())
 }
 
@@ -382,8 +410,16 @@ pub(crate) async fn create_profile_backup_impl(
     profile_id: &str,
     note: Option<String>,
 ) -> Result<ProfileBackupInfo, CommandError> {
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = lock.lock().await;
+    state.launcher.wait_for_cache_clear(profile_id).await;
     if state.store.get_profile(profile_id)?.is_none() {
         return Err(CommandError::msg(format!("Профиль '{profile_id}' не найден")));
+    }
+    if state.launcher.is_profile_busy(profile_id).await {
+        return Err(CommandError::msg(
+            "Сначала закройте профиль, чтобы снимок вкладок и данных сайтов сохранился целиком",
+        ));
     }
     let data_dir = state.data_dir.clone();
     let pid = profile_id.to_owned();
@@ -452,6 +488,9 @@ pub(crate) async fn delete_profile_backup_impl(
     profile_id: &str,
     backup_id: &str,
 ) -> Result<bool, CommandError> {
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = lock.lock().await;
+    state.launcher.wait_for_cache_clear(profile_id).await;
     let data_dir = state.data_dir.clone();
     let pid = profile_id.to_owned();
     let bid = backup_id.to_owned();
@@ -860,10 +899,26 @@ pub(crate) fn update_saved_proxy_impl(
     )?)
 }
 
-pub(crate) fn delete_saved_proxy_impl(
+pub(crate) async fn delete_saved_proxy_impl(
     state: &AppState,
     id: &str,
 ) -> Result<DeleteSavedProxyResult, CommandError> {
+    let profiles = state.store.list_profiles(&ProfileListFilter {
+        include_trashed: true,
+        ..Default::default()
+    })?;
+    let mut running_names = Vec::new();
+    for profile in profiles {
+        if profile.proxy_id.as_deref() == Some(id) && state.launcher.is_profile_busy(&profile.id).await {
+            running_names.push(profile.name);
+        }
+    }
+    if !running_names.is_empty() {
+        return Err(CommandError::msg(format!(
+            "Нельзя удалить прокси, пока запущены профили: {}. Сначала остановите их",
+            running_names.join(", ")
+        )));
+    }
     Ok(state.store.delete_saved_proxy(id)?)
 }
 
@@ -880,22 +935,55 @@ pub(crate) async fn check_saved_proxy_impl(state: &AppState, id: &str) -> Result
 pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec<SavedProxyView>, CommandError> {
     let items = state.store.list_saved_proxies()?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
-    let mut join_set = tokio::task::JoinSet::new();
+    let mut join_set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut total = 0usize;
 
     for item in items {
         let Some(saved) = state.store.get_saved_proxy(&item.id)? else { continue };
+        total += 1;
         let store = Arc::clone(&state.store);
         let geo_cache = state.launcher.geo_cache().clone();
         let sem = Arc::clone(&semaphore);
         join_set.spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return Err(format!("Проверка прокси '{}' отменена", saved.name));
+            };
             let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(&geo_cache)).await;
             normalize_proxy_check_geo(&mut result);
-            let _ = store.save_saved_proxy_check(&saved.id, &result);
+            match store.save_saved_proxy_check(&saved.id, &result) {
+                Ok(_) | Err(StoreError::NotFound(_)) => Ok(()),
+                Err(err) => {
+                    tracing::error!(
+                        proxy_id = %saved.id,
+                        error = %err,
+                        "Failed to persist saved proxy check result"
+                    );
+                    Err(format!("{}: {err}", saved.name))
+                }
+            }
         });
     }
 
-    while join_set.join_next().await.is_some() {}
+    let mut errors = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => errors.push(msg),
+            Err(join_err) => {
+                tracing::error!(error = %join_err, "check_all_saved_proxies task failed");
+                errors.push(format!("Сбой задачи проверки: {join_err}"));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(CommandError::msg(format!(
+            "Не удалось сохранить результаты проверки прокси ({} из {}): {}",
+            errors.len(),
+            total,
+            errors[0]
+        )));
+    }
     Ok(state.store.list_saved_proxies()?)
 }
 
@@ -1165,10 +1253,14 @@ pub async fn check_proxy_spec(
                 .flatten()
                 .and_then(|p| p.proxy)
                 .filter(|s| {
-                    s.scheme == spec.scheme
-                        && s.host == spec.host
+                    s.host == spec.host
                         && s.port == spec.port
                         && s.username == spec.username
+                        && !s.password.is_empty()
+                })
+                .map(|mut s| {
+                    s.scheme = spec.scheme;
+                    s
                 });
             stored.ok_or_else(|| {
                 CommandError::msg("Не удалось найти сохранённый пароль прокси; введите прокси заново")
@@ -1244,11 +1336,11 @@ pub fn update_saved_proxy(
 }
 
 #[tauri::command]
-pub fn delete_saved_proxy(
+pub async fn delete_saved_proxy(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<DeleteSavedProxyResult, CommandError> {
-    delete_saved_proxy_impl(&state, &id)
+    delete_saved_proxy_impl(&state, &id).await
 }
 
 #[tauri::command]

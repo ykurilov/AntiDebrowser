@@ -60,7 +60,7 @@ export function ProxyInput({
 
   const displayValue =
     maskedRedacted && savedProxy
-      ? maskProxyForDisplay(savedProxy)
+      ? maskProxyForDisplay({ ...savedProxy, scheme: defaultScheme ?? savedProxy.scheme })
       : maskedLegacy && savedProxy
         ? maskProxyForDisplay({ ...savedProxy, scheme: schemeFromRaw(value, defaultScheme ?? savedProxy.scheme) })
         : value;

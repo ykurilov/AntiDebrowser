@@ -235,6 +235,21 @@ export function formatBytes(bytes: number): string {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+export function matchesSavedProxyQuery(px: SavedProxyView, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const geo = px.last_check?.geo;
+  return (
+    px.name.toLowerCase().includes(q) ||
+    px.scheme.toLowerCase().includes(q) ||
+    px.note.toLowerCase().includes(q) ||
+    (geo?.country_name?.toLowerCase().includes(q) ?? false) ||
+    (geo?.country_code?.toLowerCase().includes(q) ?? false) ||
+    (geo?.city?.toLowerCase().includes(q) ?? false) ||
+    (geo?.timezone?.toLowerCase().includes(q) ?? false)
+  );
+}
+
 export function languagesForLocale(locale: string): string[] {
   const clean = locale.trim().replace(/_/g, "-");
   if (!clean) return ["en-US", "en"];

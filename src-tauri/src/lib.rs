@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -115,6 +116,14 @@ fn build_main_window(app: &AppHandle, background: bool) -> tauri::Result<()> {
     Ok(())
 }
 
+pub(crate) fn format_startup_error_message(err: &antidebrowser_core::store::StoreError) -> String {
+    format!(
+        "Не удалось открыть базу данных или зашифрованное хранилище AntiDebrowser.\n\n\
+        Проверьте права доступа к папке данных и доступность системной Связки ключей (Keychain), затем перезапустите приложение.\n\n\
+        Подробности: {err}"
+    )
+}
+
 pub fn run() -> i32 {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
@@ -153,7 +162,19 @@ pub fn run() -> i32 {
         ])
         .setup(move |app| {
             let data_dir = default_data_dir();
-            let app_state = AppState::open(data_dir.clone()).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let app_state = match AppState::open(data_dir.clone()) {
+                Ok(state) => state,
+                Err(err) => {
+                    let msg = format_startup_error_message(&err);
+                    tracing::error!(error = %err, "Failed to initialize AntiDebrowser storage/vault");
+                    app.dialog()
+                        .message(msg)
+                        .title("Не удалось запустить AntiDebrowser")
+                        .kind(MessageDialogKind::Error)
+                        .blocking_show();
+                    return Err(Box::new(err) as Box<dyn std::error::Error>);
+                }
+            };
             if let Err(err) = tauri::async_runtime::block_on(app_state.start_local_api(env!("CARGO_PKG_VERSION").to_owned())) {
                 tracing::error!(error = %err, "Failed to start local MCP API");
             }
@@ -1025,10 +1046,146 @@ mod tests {
         );
         assert_eq!(commands::list_saved_proxies_impl(&state).unwrap()[0].usage_count, 1);
 
-        let del = commands::delete_saved_proxy_impl(&state, &created.id).unwrap();
+        let del = commands::delete_saved_proxy_impl(&state, &created.id).await.unwrap();
         assert!(del.deleted);
         assert_eq!(del.affected_profiles, 1);
         assert_eq!(state.store.get_profile(&p.id).unwrap().unwrap().proxy_id, None);
+    }
+
+    #[tokio::test]
+    async fn delete_saved_proxy_rejects_while_linked_profile_is_busy() {
+        let tmp = TempDataDir::new("saved-proxy-busy-delete");
+        let state = tmp.open_state();
+
+        let created = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Busy Proxy".into(),
+                proxy_input: Some("socks5://u:p@198.51.100.33:1080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+
+        let running_profile = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Активный Эфир".into(),
+                proxy_id: Some(created.id.clone()),
+                ..Default::default()
+            },
+        );
+        state.store.upsert_launch(&LaunchRecord {
+            profile_id: running_profile.id.clone(),
+            pid: 99123,
+            debug_port: 9461,
+            relay_port: None,
+            ws_url: "ws://127.0.0.1:9461/devtools/browser/test".into(),
+            started_at: 1_700_000_000_000,
+            binary_path: "/usr/bin/true".into(),
+            binary_sha256: "deadbeef".into(),
+            user_data_dir: state.profiles_root().join(&running_profile.id).to_string_lossy().into_owned(),
+            persona_digest: "abc".into(),
+            persona_json: "{}".into(),
+            headless: false,
+        }).unwrap();
+
+        let err = commands::delete_saved_proxy_impl(&state, &created.id).await.unwrap_err();
+        let msg = err.into_string();
+        assert!(msg.contains("Активный Эфир"), "error must name running profile: {msg}");
+        assert!(state.store.get_saved_proxy(&created.id).unwrap().is_some());
+
+        // Stopping profile allows deletion
+        state.store.delete_launch(&running_profile.id).unwrap();
+        let del = commands::delete_saved_proxy_impl(&state, &created.id).await.unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.affected_profiles, 1);
+    }
+
+    #[tokio::test]
+    async fn create_profile_backup_rejects_running_profile() {
+        let tmp = TempDataDir::new("backup-running-guard");
+        let state = tmp.open_state();
+
+        let p = mk_profile(&state, ProfileCreateInput { name: "Running Backup".into(), ..Default::default() });
+        let def_dir = state.profiles_root().join(&p.id).join("Default");
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::write(def_dir.join("Preferences"), br#"{"ok":true}"#).unwrap();
+
+        state.store.upsert_launch(&LaunchRecord {
+            profile_id: p.id.clone(),
+            pid: 99124,
+            debug_port: 9462,
+            relay_port: None,
+            ws_url: "ws://127.0.0.1:9462/devtools/browser/test".into(),
+            started_at: 1_700_000_000_000,
+            binary_path: "/usr/bin/true".into(),
+            binary_sha256: "deadbeef".into(),
+            user_data_dir: state.profiles_root().join(&p.id).to_string_lossy().into_owned(),
+            persona_digest: "abc".into(),
+            persona_json: "{}".into(),
+            headless: false,
+        }).unwrap();
+
+        let err = commands::create_profile_backup_impl(&state, &p.id, None).await.unwrap_err();
+        assert!(err.into_string().contains("Сначала закройте профиль"));
+
+        // After stopping profile, backup succeeds
+        state.store.delete_launch(&p.id).unwrap();
+        let bk = commands::create_profile_backup_impl(&state, &p.id, Some("После закрытия".into()))
+            .await
+            .unwrap();
+        assert_eq!(bk.note, "После закрытия");
+    }
+
+    #[tokio::test]
+    async fn update_profile_preserves_password_when_switching_inline_proxy_scheme() {
+        let tmp = TempDataDir::new("inline-proxy-scheme-switch");
+        let state = tmp.open_state();
+
+        let initial_proxy = commands::parse_proxy_input("http://user1:SecretPass99@198.51.100.40:8080".into(), None).unwrap();
+        let p = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Inline Scheme".into(),
+                proxy: Some(initial_proxy),
+                ..Default::default()
+            },
+        );
+
+        let mut redacted = p.redacted_for_ui().proxy.unwrap();
+        assert!(redacted.has_password && redacted.password.is_empty());
+        redacted.scheme = ProxyScheme::Socks5;
+
+        let updated = commands::update_profile_impl(
+            &state,
+            &p.id,
+            ProfileUpdateInput { proxy: Some(redacted), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.proxy.as_ref().map(|px| px.scheme), Some(ProxyScheme::Socks5));
+
+        let stored = state.store.get_profile(&p.id).unwrap().unwrap().proxy.unwrap();
+        assert_eq!(stored.scheme, ProxyScheme::Socks5);
+        assert_eq!(stored.password.expose(), "SecretPass99");
+        assert!(stored.has_password);
+    }
+
+    #[test]
+    fn startup_error_message_mentions_keychain_and_database() {
+        let err = antidebrowser_core::store::StoreError::InvalidInput("vault locked".into());
+        let msg = format_startup_error_message(&err);
+        assert!(msg.contains("Связк") || msg.contains("Keychain"));
+        assert!(msg.contains("базу данных"));
+        assert!(msg.contains("vault locked"));
     }
 
     #[tokio::test]
@@ -1077,6 +1234,25 @@ mod tests {
         let backups_dir = state.data_dir.join("backups").join(&p.id);
         assert!(backups_dir.is_dir());
         commands::trash_profile_impl(&state, &p.id).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = std::fs::metadata(&backups_dir).unwrap().permissions().mode();
+            let mut ro_perms = std::fs::metadata(&backups_dir).unwrap().permissions();
+            ro_perms.set_mode(0o500);
+            std::fs::set_permissions(&backups_dir, ro_perms).unwrap();
+
+            let err = commands::purge_profile_impl(&state, &p.id).await.unwrap_err();
+            assert!(err.into_string().contains("Не удалось удалить снимки профиля"));
+            // Profile stays in trash so user can retry after unlocking
+            assert!(state.store.get_profile(&p.id).unwrap().is_some());
+
+            let mut rw_perms = std::fs::metadata(&backups_dir).unwrap().permissions();
+            rw_perms.set_mode(orig_mode);
+            std::fs::set_permissions(&backups_dir, rw_perms).unwrap();
+        }
+
         commands::purge_profile_impl(&state, &p.id).await.unwrap();
         assert!(!backups_dir.exists());
     }

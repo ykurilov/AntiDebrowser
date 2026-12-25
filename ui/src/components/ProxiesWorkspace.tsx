@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import {
   AlertCircle, AlertTriangle, CheckCircle2, Eye, Globe, Loader2, Lock, Pencil, Plus,
   RefreshCw, RotateCcw, Search, ShieldCheck, Trash2, Wifi, X,
@@ -10,14 +10,14 @@ import type {
   SavedProxyView,
   ToastMessage,
 } from "../types";
-import { countryCodeToFlag, formatTimestamp, proxyFailureBadge } from "../utils/format";
+import { countryCodeToFlag, formatTimestamp, matchesSavedProxyQuery, proxyFailureBadge } from "../utils/format";
 import { Callout } from "./ui";
 
 interface ProxiesWorkspaceProps {
   savedProxies: SavedProxyView[];
   searchQuery: string;
   onResetSearch: () => void;
-  onSavedProxiesChanged: (next: SavedProxyView[]) => void;
+  onSavedProxiesChanged: Dispatch<SetStateAction<SavedProxyView[]>>;
   onProfilesNeedRefresh: () => Promise<void>;
   onNotify: (kind: ToastMessage["kind"], title: string, description?: string) => void;
 }
@@ -74,20 +74,8 @@ export function ProxiesWorkspace({
   const [editingProxy, setEditingProxy] = useState<SavedProxyView | null>(null);
 
   const filteredProxies = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return savedProxies;
-    return savedProxies.filter((px) => {
-      const geo = px.last_check?.geo;
-      return (
-        px.name.toLowerCase().includes(q) ||
-        px.scheme.toLowerCase().includes(q) ||
-        px.note.toLowerCase().includes(q) ||
-        (geo?.country_name?.toLowerCase().includes(q) ?? false) ||
-        (geo?.country_code?.toLowerCase().includes(q) ?? false) ||
-        (geo?.city?.toLowerCase().includes(q) ?? false) ||
-        (geo?.timezone?.toLowerCase().includes(q) ?? false)
-      );
-    });
+    if (!searchQuery.trim()) return savedProxies;
+    return savedProxies.filter((px) => matchesSavedProxyQuery(px, searchQuery));
   }, [savedProxies, searchQuery]);
 
   const handleCheckOne = async (proxy: SavedProxyView) => {
@@ -95,7 +83,7 @@ export function ProxiesWorkspace({
     setCheckingIds((prev) => ({ ...prev, [proxy.id]: true }));
     try {
       const updated = await api.checkSavedProxy(proxy.id);
-      onSavedProxiesChanged(savedProxies.map((item) => (item.id === updated.id ? updated : item)));
+      onSavedProxiesChanged((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       const st = savedProxyStatusMeta(updated);
       if (updated.last_check?.region_changed_from) {
         onNotify(
@@ -150,7 +138,7 @@ export function ProxiesWorkspace({
     setDeletingId(proxy.id);
     try {
       const res = await api.deleteSavedProxy(proxy.id);
-      onSavedProxiesChanged(savedProxies.filter((item) => item.id !== proxy.id));
+      onSavedProxiesChanged((prev) => prev.filter((item) => item.id !== proxy.id));
       setConfirmDeleteId(null);
       if (res.affected_profiles > 0) {
         await onProfilesNeedRefresh();
@@ -410,16 +398,16 @@ export function ProxiesWorkspace({
           onClose={() => { setModalMode(null); setEditingProxy(null); }}
           onSaved={(saved, isNew) => {
             if (isNew) {
-              onSavedProxiesChanged([...savedProxies, saved]);
+              onSavedProxiesChanged((prev) => [...prev, saved]);
             } else {
-              onSavedProxiesChanged(savedProxies.map((item) => (item.id === saved.id ? saved : item)));
+              onSavedProxiesChanged((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
             }
             setModalMode(null);
             setEditingProxy(null);
             onNotify("success", isNew ? "Прокси добавлен в библиотеку" : "Прокси обновлён", saved.name);
           }}
           onChecked={(updated) => {
-            onSavedProxiesChanged(savedProxies.map((item) => (item.id === updated.id ? updated : item)));
+            onSavedProxiesChanged((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
             setEditingProxy(updated);
           }}
           onNotify={onNotify}
@@ -453,10 +441,22 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
   const [editPort, setEditPort] = useState("");
   const [editUsername, setEditUsername] = useState("");
   const [editPassword, setEditPassword] = useState("");
+  const [clearExistingPassword, setClearExistingPassword] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const hasUnsavedProxySpecChanges = Boolean(
+    revealed && (
+      editScheme !== revealed.scheme ||
+      editHost.trim() !== revealed.host ||
+      editPort.trim() !== String(revealed.port) ||
+      editUsername.trim() !== revealed.username ||
+      editPassword.length > 0 ||
+      clearExistingPassword
+    ),
+  );
 
   const handleReveal = async () => {
     if (!proxy || revealing) return;
@@ -470,6 +470,7 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
       setEditPort(String(data.port));
       setEditUsername(data.username);
       setEditPassword("");
+      setClearExistingPassword(false);
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -553,6 +554,9 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
           updatePayload.username = editUsername.trim();
           if (editPassword.length > 0) {
             updatePayload.password = editPassword;
+            updatePayload.keep_existing_password = false;
+          } else if (clearExistingPassword) {
+            updatePayload.password = "";
             updatePayload.keep_existing_password = false;
           }
         }
@@ -708,15 +712,45 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-[var(--text-secondary)]">Пароль</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-medium text-[var(--text-secondary)]">Пароль</label>
+                      {revealed.has_password && !clearExistingPassword && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditPassword("");
+                            setClearExistingPassword(true);
+                          }}
+                          className="text-[11px] font-medium text-[var(--danger-text)] hover:underline cursor-pointer"
+                        >
+                          Удалить пароль
+                        </button>
+                      )}
+                      {clearExistingPassword && (
+                        <button
+                          type="button"
+                          onClick={() => setClearExistingPassword(false)}
+                          className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                        >
+                          Оставить прежний
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={editPassword}
-                      onChange={(e) => setEditPassword(e.target.value)}
+                      onChange={(e) => {
+                        setEditPassword(e.target.value);
+                        if (e.target.value.length > 0 && clearExistingPassword) {
+                          setClearExistingPassword(false);
+                        }
+                      }}
                       placeholder={
-                        revealed.has_password
-                          ? "Сохранён — оставьте пустым, чтобы не менять"
-                          : "Без пароля — введите новый при необходимости"
+                        clearExistingPassword
+                          ? "Пароль будет удалён при сохранении"
+                          : revealed.has_password
+                            ? "Сохранён — оставьте пустым, чтобы не менять"
+                            : "Без пароля — введите новый при необходимости"
                       }
                       className="hig-input w-full rounded-[9px] px-2.5 py-1.5 text-[12.5px]"
                     />
@@ -725,24 +759,32 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
               )}
 
               {editStatus && (
-                <div className="pt-2 lg-hairline-t flex items-center justify-between gap-2 text-[11.5px]">
-                  <div className="flex items-center gap-1.5 min-w-0 truncate">
-                    <span>{editStatus.flag}</span>
-                    <span className="font-medium text-[var(--text-primary)]">{editStatus.label}</span>
-                    {editStatus.location && <span className="text-[var(--text-secondary)] truncate">· {editStatus.location}</span>}
-                    {proxy.last_check?.latency_ms != null && (
-                      <span className="text-[var(--text-tertiary)] shrink-0">· {proxy.last_check.latency_ms} мс</span>
-                    )}
+                <div className="pt-2 lg-hairline-t space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <div className="flex items-center gap-1.5 min-w-0 truncate">
+                      <span>{editStatus.flag}</span>
+                      <span className="font-medium text-[var(--text-primary)]">{editStatus.label}</span>
+                      {editStatus.location && <span className="text-[var(--text-secondary)] truncate">· {editStatus.location}</span>}
+                      {proxy.last_check?.latency_ms != null && (
+                        <span className="text-[var(--text-tertiary)] shrink-0">· {proxy.last_check.latency_ms} мс</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={checking || hasUnsavedProxySpecChanges}
+                      title={hasUnsavedProxySpecChanges ? "Сначала сохраните изменения" : "Проверить прокси"}
+                      onClick={() => void handleCheck()}
+                      className="lg-btn !h-7 !px-2.5 !text-[11.5px] shrink-0"
+                    >
+                      {checking ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wifi className="w-3 h-3 text-[var(--accent-text)]" />}
+                      Проверить
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={checking}
-                    onClick={() => void handleCheck()}
-                    className="lg-btn !h-7 !px-2.5 !text-[11.5px] shrink-0"
-                  >
-                    {checking ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wifi className="w-3 h-3 text-[var(--accent-text)]" />}
-                    Проверить
-                  </button>
+                  {hasUnsavedProxySpecChanges && (
+                    <p className="text-[11px] text-[var(--warning-text)]">
+                      Сначала сохраните изменения, чтобы проверить новые параметры прокси.
+                    </p>
+                  )}
                 </div>
               )}
             </div>

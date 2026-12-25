@@ -18,6 +18,7 @@ export interface ProfileBackupInfo {
   has_cookies: boolean;
   has_logins: boolean;
   has_sessions: boolean;
+  skipped_paths?: string[];
 }
 
 export interface RestoreBackupResult {
