@@ -1098,19 +1098,14 @@ impl CdpBrowserSession {
             const parseBool = (v) => {{ const l = String(v || '').trim().toLowerCase(); return ['true','1','yes','on','checked'].includes(l) ? true : ['false','0','no','off','unchecked',''].includes(l) ? false : null; }};
             const getFieldLabel = (node) => {{
                 const aria = normText(node.getAttribute('aria-label')); if (aria) return aria;
-                const rn = node.getRootNode ? node.getRootNode() : document;
-                if (node.id) {{ try {{ const s = `label[for="${{CSS.escape(node.id)}}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) {{ const t = normText(l.innerText || l.textContent); if (t) return t; }} }} catch (_) {{}} }}
+                const doc = node.ownerDocument || document;
+                const rn = node.getRootNode ? node.getRootNode() : doc;
+                if (node.id) {{ try {{ const s = `label[for="${{CSS.escape(node.id)}}"]`, l = (rn?.querySelector?.(s)) || doc.querySelector(s); if (l) {{ const t = normText(l.innerText || l.textContent); if (t) return t; }} }} catch (_) {{}} }}
                 const pl = node.closest ? node.closest('label') : null; if (pl) {{ const t = normText(pl.innerText || pl.textContent); if (t) return t; }}
                 return '';
             }};
             const matchesLabel = (node, want) => {{ const l = getFieldLabel(node), w = normText(want); return Boolean(l && w && l.toLowerCase() === w.toLowerCase()); }};
-            const visibleRect = (node) => {{
-                let r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-                if (!r || (r.width === 0 && r.height === 0)) {{
-                    for (const cr of (node.getClientRects ? node.getClientRects() : [])) if (cr.width > 0 && cr.height > 0) {{ r = cr; break; }}
-                }}
-                return (r && r.width > 0 && r.height > 0) ? {{ left: r.left, top: r.top, width: r.width, height: r.height }} : null;
-            }};
+            const visibleRect = (node) => getViewportRect(node);
             const el = resolveTarget(spec.target);
             if (!el) return {{ found: false, kind: spec.kind || 'unknown' }};
             const tag = el.tagName.toLowerCase(), it = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
@@ -1157,7 +1152,7 @@ impl CdpBrowserSession {
             }}
             globalThis.__adbActiveFillTarget = el;
             const rect = visibleRect(el);
-            const curVal = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+            const curVal = (tag === 'input' || tag === 'textarea' || 'value' in el)
                 ? String(el.value ?? '')
                 : (el.isContentEditable ? String(el.textContent ?? '') : '');
             if (!rect) {{
@@ -1251,11 +1246,14 @@ impl CdpBrowserSession {
                     const el = globalThis.__adbActiveFillTarget || resolveTarget({target_spec});
                     delete globalThis.__adbActiveFillTarget;
                     if (!el) return {{ ok: false, error: 'element lost' }};
-                    const actual = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+                    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+                    const actual = (tag === 'input' || tag === 'textarea' || 'value' in el)
                         ? String(el.value ?? '')
                         : (el.isContentEditable ? String(el.textContent ?? '') : expected);
                     if (actual !== expected) {{
-                        return {{ ok: false, expected, actual, error: `field value mismatch: expected ${{JSON.stringify(expected)}}, got ${{JSON.stringify(actual)}}` }};
+                        const expectedLen = Array.from(expected).length;
+                        const actualLen = Array.from(actual).length;
+                        return {{ ok: false, mismatch: true, expected_len: expectedLen, actual_len: actualLen, error: `field value mismatch (expected_len=${{expectedLen}}, actual_len=${{actualLen}})` }};
                     }}
                     return {{ ok: true }};"#,
                     expected = serde_json::to_string(value)?,
@@ -1263,8 +1261,11 @@ impl CdpBrowserSession {
                 );
                 let verify = self.eval_isolated_dom_js(sid, &verify_body, DEFAULT_CMD_TIMEOUT).await?;
                 let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&verify, "ok") });
-                if let Some(e) = verify.get("expected") { out["expected"] = e.clone(); }
-                if let Some(a) = verify.get("actual") { out["actual"] = a.clone(); }
+                if bool_field(&verify, "mismatch") {
+                    out["mismatch"] = Value::Bool(true);
+                    if let Some(el) = verify.get("expected_len") { out["expected_len"] = el.clone(); }
+                    if let Some(al) = verify.get("actual_len") { out["actual_len"] = al.clone(); }
+                }
                 if let Some(e) = verify.get("error") { out["error"] = e.clone(); }
                 Ok(out)
             }
@@ -1404,11 +1405,8 @@ impl CdpBrowserSession {
             r#"const el = resolveTarget({spec});
             if (!el) return {{ found: false }};
             scrollCenter(el);
-            let rect = el.getBoundingClientRect();
-            if (!rect || (rect.width === 0 && rect.height === 0)) {{
-                for (const r of (el.getClientRects ? el.getClientRects() : [])) if (r.width > 0 && r.height > 0) {{ rect = r; break; }}
-            }}
-            if (!rect || (rect.width === 0 && rect.height === 0)) return {{ found: true, visible: false, tag: el.tagName.toLowerCase() }};
+            const rect = getViewportRect(el);
+            if (!rect) return {{ found: true, visible: false, tag: el.tagName.toLowerCase() }};
             return {{ found: true, visible: true, left: rect.left, top: rect.top, width: rect.width, height: rect.height, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, tag: el.tagName.toLowerCase() }};"#,
             spec = target.to_js_spec(),
         );
@@ -1443,16 +1441,18 @@ impl CdpBrowserSession {
         let spec_json = target.map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
             r#"const spec = {spec_json};
-            const el = spec !== null ? resolveTarget(spec) : document.activeElement;
+            const el = spec !== null ? resolveTarget(spec) : getDeepActiveElement();
             if (!el) return false;
             if (typeof el.focus === 'function') el.focus();
             if ({select_all}) {{
                 if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (_) {{}} }}
                 else if (el.isContentEditable) {{
                     try {{
-                        const r = document.createRange();
+                        const doc = el.ownerDocument || document;
+                        const win = doc.defaultView || window;
+                        const r = doc.createRange();
                         r.selectNodeContents(el);
-                        const s = window.getSelection();
+                        const s = win.getSelection();
                         if (s) {{ s.removeAllRanges(); s.addRange(r); }}
                     }} catch (_) {{}}
                 }}
@@ -1465,16 +1465,18 @@ impl CdpBrowserSession {
 
     async fn focus_and_select_active_fill_target(&mut self, sid: &str, select_all: bool) -> Result<(), CdpSessionError> {
         let body = format!(
-            r#"const el = globalThis.__adbActiveFillTarget || document.activeElement;
+            r#"const el = globalThis.__adbActiveFillTarget || getDeepActiveElement();
             if (!el) return false;
             if (typeof el.focus === 'function') el.focus();
             if ({select_all}) {{
                 if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (_) {{}} }}
                 else if (el.isContentEditable) {{
                     try {{
-                        const r = document.createRange();
+                        const doc = el.ownerDocument || document;
+                        const win = doc.defaultView || window;
+                        const r = doc.createRange();
                         r.selectNodeContents(el);
-                        const s = window.getSelection();
+                        const s = win.getSelection();
                         if (s) {{ s.removeAllRanges(); s.addRange(r); }}
                     }} catch (_) {{}}
                 }}
@@ -1489,9 +1491,10 @@ impl CdpBrowserSession {
         let spec_json = target.map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
             r#"const spec = {spec_json};
-            const el = spec !== null ? resolveTarget(spec) : (globalThis.__adbActiveFillTarget || document.activeElement);
+            const el = spec !== null ? resolveTarget(spec) : (globalThis.__adbActiveFillTarget || getDeepActiveElement());
             if (!el) return false;
-            const cur = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+            const tag = el.tagName ? el.tagName.toLowerCase() : '';
+            const cur = (tag === 'input' || tag === 'textarea' || 'value' in el)
                 ? String(el.value ?? '')
                 : (el.isContentEditable ? String(el.textContent ?? '') : '');
             if (cur.length > 0) {{ setVal(el, ''); fireEv(el); }}
@@ -1589,16 +1592,15 @@ impl CdpBrowserSession {
                     self.dispatch_named_key(sid, "Enter").await?;
                 } else if ch == '\t' {
                     self.dispatch_named_key(sid, "Tab").await?;
-                } else {
+                } else if let Some((d, modifiers)) = resolve_char_key_event(ch) {
                     let s = ch.to_string();
-                    let d = resolve_key_descriptor(&s);
                     self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
                         "type": "rawKeyDown",
                         "key": d.key,
                         "code": d.code,
                         "windowsVirtualKeyCode": d.key_code,
                         "nativeVirtualKeyCode": d.key_code,
-                        "modifiers": 0,
+                        "modifiers": modifiers,
                     })).await?;
                     self.page_cmd(sid, "Input.insertText", json!({ "text": s })).await?;
                     self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
@@ -1607,8 +1609,11 @@ impl CdpBrowserSession {
                         "code": d.code,
                         "windowsVirtualKeyCode": d.key_code,
                         "nativeVirtualKeyCode": d.key_code,
-                        "modifiers": 0,
+                        "modifiers": modifiers,
                     })).await?;
+                } else {
+                    let s = ch.to_string();
+                    self.page_cmd(sid, "Input.insertText", json!({ "text": s })).await?;
                 }
             }
         } else {
@@ -2918,6 +2923,57 @@ fn parse_key_modifiers(spec: &str) -> (i32, &str) {
     (mods, parts.last().copied().unwrap_or(spec))
 }
 
+fn resolve_ascii_char_key(ch: char) -> Option<(String, i32, i32)> {
+    match ch {
+        'a'..='z' => {
+            let up = ch.to_ascii_uppercase();
+            Some((format!("Key{up}"), up as i32, 0))
+        }
+        'A'..='Z' => Some((format!("Key{ch}"), ch as i32, 8)),
+        '0'..='9' => Some((format!("Digit{ch}"), ch as i32, 0)),
+        ' ' => Some(("Space".into(), 32, 0)),
+        '`' => Some(("Backquote".into(), 192, 0)),
+        '-' => Some(("Minus".into(), 189, 0)),
+        '=' => Some(("Equal".into(), 187, 0)),
+        '[' => Some(("BracketLeft".into(), 219, 0)),
+        ']' => Some(("BracketRight".into(), 221, 0)),
+        '\\' => Some(("Backslash".into(), 220, 0)),
+        ';' => Some(("Semicolon".into(), 186, 0)),
+        '\'' => Some(("Quote".into(), 222, 0)),
+        ',' => Some(("Comma".into(), 188, 0)),
+        '.' => Some(("Period".into(), 190, 0)),
+        '/' => Some(("Slash".into(), 191, 0)),
+        '!' => Some(("Digit1".into(), b'1' as i32, 8)),
+        '@' => Some(("Digit2".into(), b'2' as i32, 8)),
+        '#' => Some(("Digit3".into(), b'3' as i32, 8)),
+        '$' => Some(("Digit4".into(), b'4' as i32, 8)),
+        '%' => Some(("Digit5".into(), b'5' as i32, 8)),
+        '^' => Some(("Digit6".into(), b'6' as i32, 8)),
+        '&' => Some(("Digit7".into(), b'7' as i32, 8)),
+        '*' => Some(("Digit8".into(), b'8' as i32, 8)),
+        '(' => Some(("Digit9".into(), b'9' as i32, 8)),
+        ')' => Some(("Digit0".into(), b'0' as i32, 8)),
+        '~' => Some(("Backquote".into(), 192, 8)),
+        '_' => Some(("Minus".into(), 189, 8)),
+        '+' => Some(("Equal".into(), 187, 8)),
+        '{' => Some(("BracketLeft".into(), 219, 8)),
+        '}' => Some(("BracketRight".into(), 221, 8)),
+        '|' => Some(("Backslash".into(), 220, 8)),
+        ':' => Some(("Semicolon".into(), 186, 8)),
+        '"' => Some(("Quote".into(), 222, 8)),
+        '<' => Some(("Comma".into(), 188, 8)),
+        '>' => Some(("Period".into(), 190, 8)),
+        '?' => Some(("Slash".into(), 191, 8)),
+        _ => None,
+    }
+}
+
+fn resolve_char_key_event(ch: char) -> Option<(KeyDescriptor, i32)> {
+    let (code, key_code, modifiers) = resolve_ascii_char_key(ch)?;
+    let s = ch.to_string();
+    Some((KeyDescriptor { key: s.clone(), code, key_code, text: Some(s) }, modifiers))
+}
+
 fn resolve_key_descriptor(key: &str) -> KeyDescriptor {
     let table: &[(&[&str], &str, &str, i32, Option<&str>)] = &[
         (&["Enter", "Return"], "Enter", "Enter", 13, Some("\r")),
@@ -2933,24 +2989,37 @@ fn resolve_key_descriptor(key: &str) -> KeyDescriptor {
         return KeyDescriptor { key: k.into(), code: c.into(), key_code: kc, text: t.map(str::to_owned) };
     }
     if let Some(ch) = key.chars().next().filter(|_| key.chars().count() == 1) {
-        let up = ch.to_ascii_uppercase();
-        let code = if up.is_ascii_alphabetic() { format!("Key{up}") } else if ch.is_ascii_digit() { format!("Digit{ch}") } else { String::new() };
-        return KeyDescriptor { key: key.into(), code, key_code: up as i32, text: Some(key.into()) };
+        if let Some((code, key_code, _)) = resolve_ascii_char_key(ch) {
+            return KeyDescriptor { key: key.into(), code, key_code, text: Some(key.into()) };
+        }
+        return KeyDescriptor { key: key.into(), code: String::new(), key_code: 0, text: Some(key.into()) };
     }
     KeyDescriptor { key: key.into(), code: key.into(), key_code: 0, text: None }
 }
 
-const QUERY_SELECTOR_DEEP_JS: &str = r#"const querySelectorDeep = (sel, root = document) => {
-    if (!root || !sel) return null;
+const QUERY_SELECTOR_DEEP_JS: &str = r#"const querySelectorDeep = (sel, root = document, visited = new Set()) => {
+    if (!root || !sel || visited.has(root)) return null;
+    visited.add(root);
     try { const d = root.querySelector(sel); if (d) return d; } catch (e) { if (e && e.name === 'SyntaxError') throw e; return null; }
-    for (const node of root.querySelectorAll('*')) if (node.shadowRoot) { const f = querySelectorDeep(sel, node.shadowRoot); if (f) return f; }
+    for (const node of root.querySelectorAll('*')) {
+        if (node.shadowRoot) { const f = querySelectorDeep(sel, node.shadowRoot, visited); if (f) return f; }
+        if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+            try { const fdoc = node.contentDocument; if (fdoc) { const f = querySelectorDeep(sel, fdoc, visited); if (f) return f; } } catch (_) {}
+        }
+    }
     return null;
 };"#;
 
-const QUERY_SELECTOR_ALL_DEEP_JS: &str = r#"const querySelectorAllDeep = (sel, root = document, out = []) => {
-    if (!root || !sel) return out;
+const QUERY_SELECTOR_ALL_DEEP_JS: &str = r#"const querySelectorAllDeep = (sel, root = document, out = [], visited = new Set()) => {
+    if (!root || !sel || visited.has(root)) return out;
+    visited.add(root);
     try { for (const d of root.querySelectorAll(sel)) out.push(d); } catch (e) { if (e && e.name === 'SyntaxError') throw e; return out; }
-    for (const node of root.querySelectorAll('*')) if (node.shadowRoot) querySelectorAllDeep(sel, node.shadowRoot, out);
+    for (const node of root.querySelectorAll('*')) {
+        if (node.shadowRoot) querySelectorAllDeep(sel, node.shadowRoot, out, visited);
+        if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+            try { const fdoc = node.contentDocument; if (fdoc) querySelectorAllDeep(sel, fdoc, out, visited); } catch (_) {}
+        }
+    }
     return out;
 };"#;
 
@@ -2967,40 +3036,115 @@ const RESOLVE_TARGET_JS: &str = r#"const resolveTarget = (spec) => {
 };"#;
 
 const JS_DOM_HELPERS: &str = r#"const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
-const scrollCenter = (el) => { try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) { try { el.scrollIntoView(); } catch (_) {} } };
+const getFrameChain = (el) => {
+    const chain = [];
+    let doc = el && el.ownerDocument;
+    let guard = 0;
+    while (doc && doc !== document && guard++ < 16) {
+        let frameEl = null;
+        try { frameEl = doc.defaultView && doc.defaultView.frameElement; } catch (_) { break; }
+        if (!frameEl) break;
+        chain.push(frameEl);
+        doc = frameEl.ownerDocument;
+    }
+    return chain;
+};
+const getViewportRect = (el) => {
+    let r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!r || (r.width === 0 && r.height === 0)) {
+        for (const cr of (el && el.getClientRects ? el.getClientRects() : [])) {
+            if (cr.width > 0 && cr.height > 0) { r = cr; break; }
+        }
+    }
+    if (!r || (r.width === 0 && r.height === 0)) return null;
+    let offX = 0, offY = 0;
+    for (const frameEl of getFrameChain(el)) {
+        const fr = frameEl.getBoundingClientRect();
+        const fwin = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
+        const cs = fwin.getComputedStyle ? fwin.getComputedStyle(frameEl) : null;
+        const padL = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+        const padT = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+        offX += fr.left + (frameEl.clientLeft || 0) + padL;
+        offY += fr.top + (frameEl.clientTop || 0) + padT;
+    }
+    return { left: r.left + offX, top: r.top + offY, width: r.width, height: r.height };
+};
+const getDeepActiveElement = () => {
+    let cur = document.activeElement;
+    let guard = 0;
+    while (cur && guard++ < 16) {
+        if (cur.shadowRoot && cur.shadowRoot.activeElement) { cur = cur.shadowRoot.activeElement; continue; }
+        if (cur.tagName && cur.tagName.toLowerCase() === 'iframe') {
+            try {
+                const fdoc = cur.contentDocument;
+                if (fdoc && fdoc.activeElement && fdoc.activeElement !== cur) { cur = fdoc.activeElement; continue; }
+            } catch (_) {}
+        }
+        break;
+    }
+    return cur;
+};
+const scrollCenter = (el) => {
+    for (const frameEl of getFrameChain(el).reverse()) {
+        try { frameEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+    }
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) { try { el.scrollIntoView(); } catch (_) {} }
+};
 const setVal = (el, v) => {
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-        const s = Object.getOwnPropertyDescriptor((el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement).prototype, 'value')?.set;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'textarea' || tag === 'input') {
+        const ctor = tag === 'textarea' ? win.HTMLTextAreaElement : win.HTMLInputElement;
+        const s = ctor && ctor.prototype ? Object.getOwnPropertyDescriptor(ctor.prototype, 'value')?.set : null;
         if (s) s.call(el, v); else el.value = v;
     } else if (el.isContentEditable) el.textContent = v;
     else if ('value' in el) el.value = v;
 };
-const setChecked = (el, c) => { const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set; if (s) s.call(el, c); else el.checked = c; };
-const fireEv = (el) => { el.dispatchEvent(new Event('input', { bubbles: true, composed: true })); el.dispatchEvent(new Event('change', { bubbles: true, composed: true })); };
+const setChecked = (el, c) => {
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const s = win.HTMLInputElement && win.HTMLInputElement.prototype ? Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'checked')?.set : null;
+    if (s) s.call(el, c); else el.checked = c;
+};
+const fireEv = (el) => {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+};
 const findOpt = (opts, w) => opts.findIndex((o) => o.value === w || normText(o.text) === normText(w) || normText(o.label) === normText(w));"#;
 
 const SNAPSHOT_JS: &str = r#"(() => {
     const MAX_LINES = 220, MAX_TEXT_LEN = 180;
     const refMap = new Map();
     globalThis.__adbRefs = refMap;
+    let nextRefId = (typeof globalThis.__adbNextRefId === 'number' && Number.isFinite(globalThis.__adbNextRefId) && globalThis.__adbNextRefId >= 1)
+        ? Math.floor(globalThis.__adbNextRefId)
+        : 1;
+    let refsAdded = 0;
     const shadowAncestors = new WeakSet();
     const markShadowAncestors = (host) => { for (let c = host; c; c = c.parentElement || (c.getRootNode && c.getRootNode().host) || null) shadowAncestors.add(c); };
+    const scannedDocs = new WeakSet();
     const scanShadowHosts = (root) => {
-        if (!root) return;
-        for (const n of root.querySelectorAll('*')) if (n.shadowRoot) { markShadowAncestors(n); scanShadowHosts(n.shadowRoot); }
+        if (!root || scannedDocs.has(root)) return;
+        scannedDocs.add(root);
+        for (const n of root.querySelectorAll('*')) {
+            if (n.shadowRoot) { markShadowAncestors(n); scanShadowHosts(n.shadowRoot); }
+            if (n.tagName && n.tagName.toLowerCase() === 'iframe') {
+                try { const fdoc = n.contentDocument; if (fdoc) scanShadowHosts(fdoc); } catch (_) {}
+            }
+        }
     };
     scanShadowHosts(document);
 
+    const getWin = (el) => (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
     const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const trunc = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
     const prunesSubtree = (el) => {
         if (!el || el.nodeType !== 1 || el.getAttribute('aria-hidden') === 'true' || el.inert === true) return true;
-        const style = window.getComputedStyle(el);
+        const style = getWin(el).getComputedStyle(el);
         return !style || style.display === 'none' || parseFloat(style.opacity) === 0;
     };
     const isSelfVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
-        const style = window.getComputedStyle(el);
+        const style = getWin(el).getComputedStyle(el);
         if (!style || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
         const rect = el.getBoundingClientRect();
         return (rect.width > 0 && rect.height > 0) || (style.display === 'contents' && el.getClientRects().length > 0);
@@ -3013,13 +3157,14 @@ const SNAPSHOT_JS: &str = r#"(() => {
     };
     const getLabel = (el) => {
         const aria = clean(el.getAttribute('aria-label')); if (aria) return aria;
-        const rn = el.getRootNode ? el.getRootNode() : document;
+        const doc = el.ownerDocument || document;
+        const rn = el.getRootNode ? el.getRootNode() : doc;
         const lb = el.getAttribute('aria-labelledby');
         if (lb) {
-            const p = lb.split(/\s+/).map(id => { const t = (rn?.getElementById?.(id)) || document.getElementById(id); return t ? clean(t.innerText || t.textContent) : ''; }).filter(Boolean);
+            const p = lb.split(/\s+/).map(id => { const t = (rn?.getElementById?.(id)) || doc.getElementById(id); return t ? clean(t.innerText || t.textContent) : ''; }).filter(Boolean);
             if (p.length) return p.join(' ');
         }
-        if (el.id) { try { const s = `label[for="${CSS.escape(el.id)}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) { const t = clean(l.innerText || l.textContent); if (t) return t; } } catch (_) {} }
+        if (el.id) { try { const s = `label[for="${CSS.escape(el.id)}"]`, l = (rn?.querySelector?.(s)) || doc.querySelector(s); if (l) { const t = clean(l.innerText || l.textContent); if (t) return t; } } catch (_) {} }
         const pl = el.closest('label'); if (pl) { const t = clean(pl.innerText || pl.textContent); if (t) return t; }
         const isSecret = isPasswordField(el);
         return clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) || (isSecret ? '' : clean(el.innerText || el.textContent)) || clean(el.getAttribute('name'));
@@ -3041,16 +3186,34 @@ const SNAPSHOT_JS: &str = r#"(() => {
 
     const title = clean(document.title), url = window.location.href || '';
     const lines = [`Page: ${title || '(untitled)'}`, `URL: ${url}`, '---'];
-    let refCounter = 0; const seenTexts = new Set();
+    const seenTexts = new Set();
+    const visitedDocs = new WeakSet();
+    visitedDocs.add(document);
     const walk = (root, inHeading = false) => {
         if (!root || lines.length >= MAX_LINES + 3) return;
         for (const el of (root.children || [])) {
             if (lines.length >= MAX_LINES + 3) break;
             const tag = el.tagName.toLowerCase();
             if (['script','style','noscript','template','svg'].includes(tag) || prunesSubtree(el)) continue;
-            const vis = isSelfVisible(el), role = interactiveRole(el);
+            const vis = isSelfVisible(el);
+            if (tag === 'iframe') {
+                if (vis) {
+                    try {
+                        const fdoc = el.contentDocument;
+                        if (fdoc && fdoc.body && !visitedDocs.has(fdoc)) {
+                            visitedDocs.add(fdoc);
+                            walk(fdoc.body, false);
+                        }
+                    } catch (_) {}
+                }
+                continue;
+            }
+            const role = interactiveRole(el);
             if (role && vis) {
-                const ref = `e${++refCounter}`; refMap.set(ref, el);
+                const ref = `e${nextRefId++}`;
+                refsAdded++;
+                globalThis.__adbNextRefId = nextRefId;
+                refMap.set(ref, el);
                 const label = trunc(getLabel(el), MAX_TEXT_LEN), extras = [];
                 if (tag === 'input' || tag === 'textarea') {
                     const t = (el.getAttribute('type') || 'text').toLowerCase();
@@ -3074,7 +3237,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
                 continue;
             }
             if (!inHeading && vis && !el.shadowRoot && !shadowAncestors.has(el) && ['p','li','span','div','label','td','th','strong','em','pre','code','article','section'].includes(tag)
-                && !el.querySelector('a[href],button,input,textarea,select,[contenteditable],[role="button"],[role="link"],[role="textbox"],[role="tab"],[role="switch"],[role="combobox"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="option"]')) {
+                && !el.querySelector('iframe,a[href],button,input,textarea,select,[contenteditable],[role="button"],[role="link"],[role="textbox"],[role="tab"],[role="switch"],[role="combobox"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="option"]')) {
                 const dt = trunc(clean(el.innerText || el.textContent), MAX_TEXT_LEN);
                 if (dt && !seenTexts.has(dt)) { lines.push(`- text ${JSON.stringify(dt)}`); seenTexts.add(dt); continue; }
             }
@@ -3083,7 +3246,8 @@ const SNAPSHOT_JS: &str = r#"(() => {
         }
     };
     if (document.body) walk(document.body);
-    return { url, title, refsCount: refCounter, snapshot: lines.join('\n') };
+    globalThis.__adbNextRefId = nextRefId;
+    return { url, title, refsCount: refsAdded, snapshot: lines.join('\n') };
 })()"#;
 
 #[cfg(test)]
@@ -4332,6 +4496,102 @@ mod tests {
         assert!(insert_texts.iter().take(3).eq(["H", "i", "!"].iter()), "short text must be typed per char: {insert_texts:?}");
         assert!(insert_texts.iter().any(|s| s.len() >= 12 && s.len() <= 24), "long text must be sent in 12..=24 char chunks");
 
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn snapshot_js_uses_monotonic_ref_counter_and_same_origin_iframe_traversal() {
+        // #31: monotonic ref counter stored in isolated world, map still recreated fresh.
+        assert!(SNAPSHOT_JS.contains("globalThis.__adbNextRefId"), "SNAPSHOT_JS must persist monotonic counter in globalThis.__adbNextRefId");
+        assert!(SNAPSHOT_JS.contains("globalThis.__adbRefs = refMap"), "SNAPSHOT_JS must recreate refMap each snapshot");
+        assert!(!SNAPSHOT_JS.contains("let refCounter = 0"), "SNAPSHOT_JS must not reset ref counter to 0");
+
+        // #33: same-origin iframe traversal & viewport offset accumulation without DOM mutation.
+        assert!(SNAPSHOT_JS.contains("contentDocument"), "SNAPSHOT_JS must traverse same-origin iframe contentDocument");
+        assert!(!SNAPSHOT_JS.contains("setAttribute"), "SNAPSHOT_JS must never mutate DOM attributes");
+        assert!(JS_DOM_HELPERS.contains("frameElement"), "JS_DOM_HELPERS must accumulate parent iframe offsets via frameElement");
+        assert!(JS_DOM_HELPERS.contains("getViewportRect"), "JS_DOM_HELPERS must expose getViewportRect");
+        assert!(QUERY_SELECTOR_DEEP_JS.contains("contentDocument"), "querySelectorDeep must traverse same-origin iframes");
+        assert!(QUERY_SELECTOR_ALL_DEEP_JS.contains("contentDocument"), "querySelectorAllDeep must traverse same-origin iframes");
+    }
+
+    #[tokio::test]
+    async fn fill_form_mismatch_redacts_secret_expected_and_actual_values() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions { text_fill_mismatch: true, ..Default::default() }).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+
+        let secret = "S3cr3tOTP!99";
+        let res = session.fill_form(&[FormFieldInput {
+            ref_id: None,
+            selector: Some("#otp".into()),
+            value: secret.into(),
+            kind: Some("text".into()),
+        }]).await.unwrap();
+        assert_eq!(res["all_succeeded"], false);
+        let item = &res["results"][0];
+        assert_eq!(item["ok"], false);
+        assert_eq!(item["mismatch"], true, "mismatch flag must be set: {item}");
+        assert!(item.get("expected_len").and_then(Value::as_u64).is_some(), "expected_len must be present: {item}");
+        assert!(item.get("actual_len").and_then(Value::as_u64).is_some(), "actual_len must be present: {item}");
+        assert!(item.get("expected").is_none(), "must NOT expose plaintext expected: {item}");
+        assert!(item.get("actual").is_none(), "must NOT expose plaintext actual: {item}");
+        let serialized = res.to_string();
+        assert!(!serialized.contains(secret), "secret value must not appear in fill_form response: {serialized}");
+        assert!(!serialized.contains("12,5"), "mock value must not leak in fill_form response: {serialized}");
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_human_text_sets_shift_modifier_for_ascii_and_uses_insert_text_for_non_ascii() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+
+        session.type_text(None, None, "Ab!@#Привет🚀", false, false).await.unwrap();
+
+        let cmds = cdp.commands();
+        let key_downs: Vec<Value> = cmds.iter()
+            .filter(|c| c["method"] == "Input.dispatchKeyEvent" && c.pointer("/params/type").and_then(Value::as_str) == Some("rawKeyDown"))
+            .cloned()
+            .collect();
+        let key_ups: Vec<Value> = cmds.iter()
+            .filter(|c| c["method"] == "Input.dispatchKeyEvent" && c.pointer("/params/type").and_then(Value::as_str) == Some("keyUp"))
+            .cloned()
+            .collect();
+        let inserted: Vec<String> = cmds.iter()
+            .filter(|c| c["method"] == "Input.insertText")
+            .filter_map(|c| c.pointer("/params/text").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+
+        // All 12 characters must be inserted via Input.insertText.
+        assert_eq!(inserted, vec!["A", "b", "!", "@", "#", "П", "р", "и", "в", "е", "т", "🚀"]);
+
+        // Only the 5 ASCII characters get rawKeyDown/keyUp; non-ASCII must NOT emit fake key events.
+        assert_eq!(key_downs.len(), 5, "non-ASCII chars must not emit rawKeyDown: {key_downs:?}");
+        assert_eq!(key_ups.len(), 5, "non-ASCII chars must not emit keyUp: {key_ups:?}");
+
+        let expected = [
+            ("A", "KeyA", 65, 8),
+            ("b", "KeyB", 66, 0),
+            ("!", "Digit1", 49, 8),
+            ("@", "Digit2", 50, 8),
+            ("#", "Digit3", 51, 8),
+        ];
+        for (idx, (key, code, vk, mods)) in expected.iter().enumerate() {
+            for ev in [&key_downs[idx], &key_ups[idx]] {
+                assert_eq!(ev["params"]["key"], json!(key), "key mismatch at {idx}: {ev}");
+                assert_eq!(ev["params"]["code"], json!(code), "code mismatch at {idx}: {ev}");
+                assert_eq!(ev["params"]["windowsVirtualKeyCode"], json!(vk), "vk mismatch at {idx}: {ev}");
+                assert_eq!(ev["params"]["modifiers"], json!(mods), "modifiers mismatch at {idx}: {ev}");
+            }
+        }
         session.disconnect().await;
     }
 }

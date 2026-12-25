@@ -112,6 +112,35 @@ const BLANK_TARGET_PAGE_HTML: &str = r#"<!doctype html>
   <h1>Blank Target Reached</h1>
 </body></html>"#;
 
+const IFRAME_HOST_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Iframe Host Lab</title></head><body>
+  <h1>Iframe Host Lab</h1>
+  <iframe id="sandboxed-frame" sandbox="" srcdoc="<button>Blocked Sandbox</button>" style="width:120px;height:40px"></iframe>
+  <div style="margin-top:90px;margin-left:70px">
+    <iframe id="same-origin-frame" src="/iframe-child" style="width:420px;height:360px;border:6px solid #333;padding:10px"></iframe>
+  </div>
+</body></html>"#;
+
+const IFRAME_CHILD_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Iframe Child</title></head><body>
+  <button id="frame-btn" type="button" style="width:160px;height:40px">Frame Button</button>
+  <input id="frame-input" type="text" placeholder="Frame Input" style="display:block;margin-top:12px;width:220px;height:28px" />
+  <input id="frame-num" type="number" placeholder="Frame Number" style="display:block;margin-top:12px;width:220px;height:28px" />
+  <label for="frame-select">Frame Choice</label>
+  <select id="frame-select" style="display:block;margin-top:12px"><option value="one">One</option><option value="two">Two</option></select>
+  <label for="frame-file">Frame Upload</label>
+  <input id="frame-file" type="file" style="display:block;margin-top:12px" />
+  <script>
+    window.__frameState = { hovered: false, clicked: false, clickTrusted: false, keydowns: [] };
+    var btn = document.getElementById('frame-btn');
+    btn.addEventListener('mouseover', function () { window.__frameState.hovered = true; });
+    btn.addEventListener('click', function (e) { window.__frameState.clicked = true; window.__frameState.clickTrusted = Boolean(e.isTrusted); });
+    document.getElementById('frame-input').addEventListener('keydown', function (e) {
+      window.__frameState.keydowns.push({ key: e.key, code: e.code, shiftKey: Boolean(e.shiftKey) });
+    });
+  </script>
+</body></html>"#;
+
 struct McpStdioClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -156,10 +185,14 @@ impl McpStdioClient {
         resp
     }
 
-    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+    async fn call_raw(&mut self, name: &str, arguments: Value) -> Value {
         let resp = self.rpc("tools/call", json!({ "name": name, "arguments": arguments })).await;
         assert!(resp.get("error").is_none(), "JSON-RPC error for '{name}': {resp}");
-        let result = resp["result"].clone();
+        resp["result"].clone()
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.call_raw(name, arguments).await;
         assert_eq!(result["isError"], false, "tool '{name}' failed: {result}");
         result
     }
@@ -189,6 +222,14 @@ fn extract_ref(snapshot: &str, needle: &str) -> String {
         .unwrap_or_else(|| panic!("snapshot missing ref for '{needle}':\n{snapshot}"))
 }
 
+fn extract_all_refs(snapshot: &str) -> std::collections::HashSet<String> {
+    snapshot
+        .lines()
+        .filter_map(|l| l.split("[ref=").nth(1)?.split(']').next())
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -208,6 +249,10 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
                             MODAL_SHADOW_PAGE_HTML
                         } else if req_head.starts_with("GET /blank-target") {
                             BLANK_TARGET_PAGE_HTML
+                        } else if req_head.starts_with("GET /iframe-host") {
+                            IFRAME_HOST_PAGE_HTML
+                        } else if req_head.starts_with("GET /iframe-child") {
+                            IFRAME_CHILD_PAGE_HTML
                         } else {
                             TEST_PAGE_HTML
                         };
@@ -365,6 +410,80 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert_eq!((shot["content"][0]["type"].as_str(), shot["content"][0]["mimeType"].as_str()), (Some("image"), Some("image/png")));
     let png = BASE64_STANDARD.decode(shot["content"][0]["data"].as_str().unwrap()).unwrap();
     assert!(png.len() > 100 && png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 3c. #31 Monotonic refs across snapshots: second snapshot produces disjoint refs and old ref fails as stale.
+    let snap2 = mcp.call("browser_snapshot", json!({})).await;
+    let snap2_text = tool_text(&snap2);
+    let refs1 = extract_all_refs(snap_text);
+    let refs2 = extract_all_refs(snap2_text);
+    assert!(!refs1.is_empty() && !refs2.is_empty());
+    assert!(refs1.is_disjoint(&refs2), "monotonic refs must not overlap across snapshots: refs1={refs1:?}, refs2={refs2:?}");
+    let stale_ref = extract_ref(snap_text, "Greet");
+    let stale_click = mcp.call_raw("browser_click", json!({ "ref": stale_ref })).await;
+    assert_eq!(stale_click["isError"], true, "clicking stale ref from previous snapshot must fail: {stale_click}");
+
+    // 3d. #33 Same-origin iframe (hover/click/type/select/upload/fill_form), #41 mismatch redaction, #42 Shift & Cyrillic.
+    assert_eq!(mcp.call_json("browser_navigate", json!({ "url": format!("http://127.0.0.1:{site_port}/iframe-host") })).await["title"], "Iframe Host Lab");
+    let fsnap = mcp.call("browser_snapshot", json!({})).await;
+    let ftext = tool_text(&fsnap);
+    assert!(ftext.contains("Frame Button"), "snapshot must include same-origin iframe elements:\n{ftext}");
+    assert!(!ftext.contains("Blocked Sandbox"), "sandboxed cross-origin iframe must be skipped safely:\n{ftext}");
+
+    assert_eq!(mcp.call_json("browser_hover", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["hovered"], true);
+    assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["clicked"], true);
+    assert_eq!(mcp.call_json("browser_type", json!({ "ref": extract_ref(ftext, "Frame Input"), "text": "Hi!Привет", "clear": true })).await["typed"], true);
+    assert_eq!(mcp.call_json("browser_select_option", json!({ "ref": extract_ref(ftext, "Frame Choice"), "values": ["two"] })).await["selected"], true);
+
+    let iframe_upload = std::env::temp_dir().join(format!("antidebrowser-iframe-upload-{}.txt", Uuid::new_v4()));
+    fs::write(&iframe_upload, b"iframe upload").unwrap();
+    let iframe_up_res = mcp.call_json("browser_file_upload", json!({
+        "ref": extract_ref(ftext, "Frame Upload"),
+        "paths": [iframe_upload.to_string_lossy()]
+    })).await;
+    let _ = fs::remove_file(&iframe_upload);
+    assert_eq!(iframe_up_res["uploaded"], true, "iframe file_upload by ref failed: {iframe_up_res}");
+
+    let secret_bad_num = "S3cr3t!Pass";
+    let mismatch_res = mcp.call_json("browser_fill_form", json!({
+        "fields": [{ "ref": extract_ref(ftext, "Frame Number"), "value": secret_bad_num, "kind": "text" }]
+    })).await;
+    assert_eq!(mismatch_res["all_succeeded"], false, "number input mismatch must fail: {mismatch_res}");
+    assert_eq!(mismatch_res["results"][0]["mismatch"], true, "mismatch flag required: {mismatch_res}");
+    assert_eq!(mismatch_res["results"][0]["expected_len"], secret_bad_num.chars().count());
+    assert_eq!(mismatch_res["results"][0]["actual_len"], 2, "number input keeps only digits '33': {mismatch_res}");
+    assert!(mismatch_res["results"][0].get("expected").is_none(), "must not expose expected: {mismatch_res}");
+    assert!(mismatch_res["results"][0].get("actual").is_none(), "must not expose actual: {mismatch_res}");
+    assert!(!mismatch_res.to_string().contains(secret_bad_num), "secret value leaked in fill_form error: {mismatch_res}");
+
+    let feval = mcp.call_json("browser_evaluate", json!({
+        "expression": concat!(
+            "(() => {",
+            " const fr = document.getElementById('same-origin-frame');",
+            " const fdoc = fr.contentDocument;",
+            " return {",
+            "  state: fr.contentWindow.__frameState,",
+            "  inputVal: fdoc.getElementById('frame-input').value,",
+            "  selectVal: fdoc.getElementById('frame-select').value,",
+            "  uploadedFile: fdoc.getElementById('frame-file').files[0] ? fdoc.getElementById('frame-file').files[0].name : null,",
+            "  mainRefs: document.querySelectorAll('[data-adb", "-ref]').length,",
+            "  frameRefs: fdoc.querySelectorAll('[data-adb", "-ref]').length",
+            " };",
+            "})()"
+        )
+    })).await;
+    let fv = &feval["value"];
+    assert_eq!(fv["state"]["hovered"], true, "iframe hover failed: {fv}");
+    assert_eq!(fv["state"]["clicked"], true, "iframe click failed: {fv}");
+    assert_eq!(fv["state"]["clickTrusted"], true, "iframe click must be trusted: {fv}");
+    assert_eq!(fv["inputVal"], "Hi!Привет", "iframe type_text with Shift + Cyrillic failed: {fv}");
+    assert_eq!(fv["selectVal"], "two", "iframe select_option failed: {fv}");
+    assert!(fv["uploadedFile"].as_str().unwrap_or("").starts_with("antidebrowser-iframe-upload-"), "iframe file_upload failed: {fv}");
+    assert_eq!(fv["mainRefs"], 0);
+    assert_eq!(fv["frameRefs"], 0);
+    let keydowns = fv["state"]["keydowns"].as_array().expect("keydowns array");
+    assert!(keydowns.iter().any(|k| k["key"] == "H" && k["code"] == "KeyH" && k["shiftKey"] == true), "expected Shift+H keydown: {keydowns:?}");
+    assert!(keydowns.iter().any(|k| k["key"] == "!" && k["code"] == "Digit1" && k["shiftKey"] == true), "expected Shift+! keydown: {keydowns:?}");
+    assert!(keydowns.iter().any(|k| k["key"] == "i" && k["code"] == "KeyI" && k["shiftKey"] == false), "expected unshifted i keydown: {keydowns:?}");
 
     // 4. Modal (0x0 wrapper), display:contents, visibility override, and open Shadow DOM
     assert_eq!(mcp.call_json("browser_navigate", json!({ "url": format!("http://127.0.0.1:{site_port}/modal-shadow") })).await["title"], "Modal and Shadow DOM Lab");
