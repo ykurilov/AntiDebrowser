@@ -73,6 +73,104 @@ pub struct ProxySummary {
     pub display: String,
 }
 
+/// Internal saved proxy record in the shared library. Intentionally NOT `Serialize`
+/// so real host/port/username/password cannot accidentally leak across IPC boundaries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedProxy {
+    pub id: String,
+    pub name: String,
+    pub spec: ProxySpec,
+    pub note: String,
+    pub last_check: Option<ProxyCheckResult>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl SavedProxy {
+    pub fn masked_endpoint(&self) -> String {
+        format!("{}://•••", self.spec.scheme)
+    }
+
+    pub fn to_view(&self, usage_count: usize) -> SavedProxyView {
+        SavedProxyView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            scheme: self.spec.scheme,
+            masked_endpoint: self.masked_endpoint(),
+            has_auth: self.spec.has_auth(),
+            has_password: !self.spec.password.is_empty() || self.spec.has_password,
+            note: self.note.clone(),
+            last_check: self.last_check.clone(),
+            usage_count,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    pub fn to_reveal(&self) -> SavedProxyReveal {
+        SavedProxyReveal {
+            id: self.id.clone(),
+            scheme: self.spec.scheme,
+            host: self.spec.host.clone(),
+            port: self.spec.port,
+            username: self.spec.username.clone(),
+            has_password: !self.spec.password.is_empty() || self.spec.has_password,
+        }
+    }
+}
+
+/// Safe UI projection of a saved proxy for lists and selectors:
+/// strictly WITHOUT `host`, `port`, `username`, or `password`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedProxyView {
+    pub id: String,
+    pub name: String,
+    pub scheme: ProxyScheme,
+    pub masked_endpoint: String,
+    pub has_auth: bool,
+    pub has_password: bool,
+    pub note: String,
+    pub last_check: Option<ProxyCheckResult>,
+    pub usage_count: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Explicit reveal payload for editing a saved proxy:
+/// includes `host`, `port`, `username`, and `has_password`, strictly WITHOUT `password`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProxyReveal {
+    pub id: String,
+    pub scheme: ProxyScheme,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProxyCreateInput {
+    pub name: String,
+    pub spec: ProxySpec,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedProxyUpdateInput {
+    pub name: Option<String>,
+    pub spec: Option<ProxySpec>,
+    pub keep_existing_password: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSavedProxyResult {
+    pub deleted: bool,
+    pub affected_profiles: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyStatus { Working, Unstable, Failed, Unavailable }
@@ -277,6 +375,7 @@ pub struct Profile {
     pub group_name: String,
     pub tags: Vec<String>,
     pub notes: String,
+    #[serde(default)] pub proxy_id: Option<String>,
     pub proxy: Option<ProxySpec>,
     pub proxy_error: Option<String>,
     pub last_proxy_check: Option<ProxyCheckResult>,
@@ -315,6 +414,7 @@ pub struct ProfileCreateInput {
     #[serde(default)] pub group_name: String,
     #[serde(default)] pub tags: Vec<String>,
     #[serde(default)] pub notes: String,
+    #[serde(default)] pub proxy_id: Option<String>,
     #[serde(default)] pub proxy: Option<ProxySpec>,
     #[serde(default)] pub platform_os: Option<PlatformOs>,
     #[serde(default)] pub fingerprint: Option<FingerprintConfig>,
@@ -335,6 +435,8 @@ pub struct ProfileUpdateInput {
     pub group_name: Option<String>,
     pub tags: Option<Vec<String>>,
     pub notes: Option<String>,
+    pub proxy_id: Option<String>,
+    pub clear_proxy_id: bool,
     pub proxy: Option<ProxySpec>,
     pub clear_proxy: bool,
     pub proxy_error: Option<String>,
@@ -686,6 +788,7 @@ mod tests {
             id: "prof_01".into(), serial: 1, custom_no: Some("A-100".into()),
             name: "Main Workspace".into(), group_name: "Clients".into(),
             tags: vec!["google".into(), "warm".into()], notes: "Test notes".into(),
+            proxy_id: Some("px_0123456789ab".into()),
             proxy: Some(ProxySpec { scheme: ProxyScheme::Socks5, host: "198.51.100.7".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass:with:colons"), has_password: true }),
             proxy_error: None,
             last_proxy_check: Some(ProxyCheckResult {
@@ -726,6 +829,47 @@ mod tests {
         let redacted_json = serde_json::to_string(&redacted).unwrap();
         assert!(!redacted_json.contains("pass:with:colons"));
         assert!(redacted_json.contains("\"has_password\":true"));
+        assert_eq!(redacted.proxy_id.as_deref(), Some("px_0123456789ab"));
+
+        let saved_proxy = SavedProxy {
+            id: "px_abcdef012345".into(),
+            name: "Нидерланды — основной".into(),
+            spec: ProxySpec {
+                scheme: ProxyScheme::Socks5,
+                host: "198.51.100.42".into(),
+                port: 1080,
+                username: "secret_user_nl".into(),
+                password: RedactedString::new("ultra_secret_pw"),
+                has_password: true,
+            },
+            note: "Для эфиров".into(),
+            last_check: None,
+            created_at: 100,
+            updated_at: 200,
+        };
+        assert!(!format!("{saved_proxy:?}").contains("ultra_secret_pw"));
+        let view = saved_proxy.to_view(3);
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains("198.51.100.42"));
+        assert!(!view_json.contains("1080"));
+        assert!(!view_json.contains("secret_user_nl"));
+        assert!(!view_json.contains("ultra_secret_pw"));
+        assert!(!view_json.contains("\"host\""));
+        assert!(!view_json.contains("\"port\""));
+        assert!(!view_json.contains("\"username\""));
+        assert!(!view_json.contains("\"password\""));
+        assert_eq!(view.masked_endpoint, "socks5://•••");
+        assert_eq!(view.usage_count, 3);
+        assert!(view.has_auth && view.has_password);
+
+        let reveal = saved_proxy.to_reveal();
+        let reveal_json = serde_json::to_string(&reveal).unwrap();
+        assert!(reveal_json.contains("198.51.100.42"));
+        assert!(reveal_json.contains("1080"));
+        assert!(reveal_json.contains("secret_user_nl"));
+        assert!(!reveal_json.contains("ultra_secret_pw"));
+        assert!(!reveal_json.contains("\"password\""));
+        assert!(reveal.has_password);
 
         let settings = AppSettings { theme: ThemePreference::Dark, active_runtime_id: Some("cft-136".into()), data_dir: "/tmp/app".into(), default_agent_profile_id: Some("p_abc".into()), ..Default::default() };
         assert_eq!(serde_json::from_str::<AppSettings>(&serde_json::to_string(&settings).unwrap()).unwrap(), settings);

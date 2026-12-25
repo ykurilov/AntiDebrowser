@@ -29,6 +29,7 @@ export const api = {
       profiles: (raw.profiles as T.Profile[] | undefined) ?? [],
       groups: (raw.groups as T.GroupRecord[] | undefined) ?? [],
       extensions: (raw.extensions as T.ExtensionRecord[] | undefined) ?? [],
+      saved_proxies: (raw.saved_proxies as T.SavedProxyView[] | undefined) ?? [],
       runtimes: ((raw.runtimes ?? raw.chromium_runtimes) as T.RuntimeInfo[] | undefined) ?? [],
       runtime_views: runtime_views ?? (await invoke<T.ProfileRuntimeView[]>("get_runtime_views")),
       settings: (raw.settings as T.AppSettings | undefined) ?? (await invoke<T.AppSettings>("get_settings")),
@@ -108,8 +109,27 @@ export const api = {
 
   parseProxyInput: (raw: string, defaultScheme: T.ProxyScheme = "socks5") =>
     call<T.ProxySpec>("parse_proxy_input", { raw, defaultScheme }, () => mockApi.parseProxyInput(raw, defaultScheme)),
-  checkProxySpec: (proxy: T.ProxySpec | null, profileId?: string | null) =>
-    call<T.ProxyCheckCommandResponse>("check_proxy_spec", { proxy, profileId: profileId ?? null }, () => mockApi.checkProxySpec(proxy, profileId)),
+  checkProxySpec: (proxy: T.ProxySpec | null, profileId?: string | null, savedProxyId?: string | null) =>
+    call<T.ProxyCheckCommandResponse>(
+      "check_proxy_spec",
+      { proxy, profileId: profileId ?? null, savedProxyId: savedProxyId ?? null },
+      () => mockApi.checkProxySpec(proxy, profileId, savedProxyId),
+    ),
+
+  listSavedProxies: () =>
+    call<T.SavedProxyView[]>("list_saved_proxies", undefined, () => mockApi.listSavedProxies()),
+  revealSavedProxy: (id: string) =>
+    call<T.SavedProxyReveal>("reveal_saved_proxy", { id }, () => mockApi.revealSavedProxy(id)),
+  createSavedProxy: (input: T.SavedProxyCreateInput) =>
+    call<T.SavedProxyView>("create_saved_proxy", { input }, () => mockApi.createSavedProxy(input)),
+  updateSavedProxy: (id: string, input: T.SavedProxyUpdateInput) =>
+    call<T.SavedProxyView>("update_saved_proxy", { id, input }, () => mockApi.updateSavedProxy(id, input)),
+  deleteSavedProxy: (id: string) =>
+    call<T.DeleteSavedProxyResult>("delete_saved_proxy", { id }, () => mockApi.deleteSavedProxy(id)),
+  checkSavedProxy: (id: string) =>
+    call<T.SavedProxyView>("check_saved_proxy", { id }, () => mockApi.checkSavedProxy(id)),
+  checkAllSavedProxies: () =>
+    call<T.SavedProxyView[]>("check_all_saved_proxies", undefined, () => mockApi.checkAllSavedProxies()),
 
   async checkLocaleTimezoneMismatch(locale: string, timezone: string): Promise<string | null> {
     if (!isTauriRuntime()) return mockApi.checkLocaleTimezoneMismatch(locale, timezone);

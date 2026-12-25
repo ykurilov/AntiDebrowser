@@ -16,7 +16,8 @@ use url::Url;
 
 pub use commands::{
     BootstrapPayload, FingerprintAttestationPayload, McpStatusPayload, PingResponse,
-    ProxyCheckCommandResponse, UpdateCheckResult, UpdaterProgressEvent, UpdaterStage,
+    ProxyCheckCommandResponse, SavedProxyCreateCommandInput, SavedProxyUpdateCommandInput,
+    UpdateCheckResult, UpdaterProgressEvent, UpdaterStage,
 };
 pub use mcp_installer::McpClientInstallStatus;
 use state::{default_data_dir, AppState};
@@ -134,6 +135,9 @@ pub fn run() -> i32 {
             commands::clone_profile, commands::set_keep_open, commands::start_profile, commands::stop_profile,
             commands::focus_profile, commands::get_runtime_views, commands::generate_fingerprint_preview,
             commands::capture_profile_fingerprint, commands::parse_proxy_input, commands::check_proxy_spec,
+            commands::list_saved_proxies, commands::reveal_saved_proxy, commands::create_saved_proxy,
+            commands::update_saved_proxy, commands::delete_saved_proxy, commands::check_saved_proxy,
+            commands::check_all_saved_proxies,
             commands::check_locale_timezone_mismatch, commands::list_groups, commands::create_group,
             commands::rename_group, commands::delete_group, commands::list_extensions, commands::install_extension,
             commands::install_extension_from_webstore, commands::delete_extension, commands::list_runtimes,
@@ -963,5 +967,64 @@ mod tests {
         assert_eq!(state.store.list_extensions().unwrap().len(), 2);
         assert!(PathBuf::from(&alpha_v2.load_dir).join("alpha_v2.js").is_file());
         assert!(PathBuf::from(&beta_v2.load_dir).join("beta_v2.js").is_file());
+    }
+
+    #[tokio::test]
+    async fn saved_proxy_commands_redact_secrets_and_include_in_bootstrap() {
+        let tmp = TempDataDir::new("saved-proxies-ipc");
+        let state = tmp.open_state();
+
+        let created = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Нидерланды — эфир".into(),
+                proxy_input: Some("socks5://air_user:TOP_SECRET_AIR_PW@198.51.100.25:1080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: "Основной".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.masked_endpoint, "socks5://•••");
+        assert!(created.has_auth && created.has_password);
+
+        // Bootstrap includes saved_proxies without host/port/username/password
+        let boot = commands::get_bootstrap_impl(&state).await.unwrap();
+        assert_eq!(boot.saved_proxies.len(), 1);
+        let boot_json = serde_json::to_string(&boot).unwrap();
+        assert!(!boot_json.contains("198.51.100.25"));
+        assert!(!boot_json.contains("air_user"));
+        assert!(!boot_json.contains("TOP_SECRET_AIR_PW"));
+
+        // Explicit reveal returns host/port/username but NEVER password
+        let reveal = commands::reveal_saved_proxy_impl(&state, &created.id).unwrap();
+        let reveal_json = serde_json::to_string(&reveal).unwrap();
+        assert_eq!(reveal.host, "198.51.100.25");
+        assert_eq!(reveal.port, 1080);
+        assert_eq!(reveal.username, "air_user");
+        assert!(reveal.has_password);
+        assert!(!reveal_json.contains("TOP_SECRET_AIR_PW"));
+        assert!(!reveal_json.contains("\"password\""));
+
+        // Link profile and delete saved proxy
+        let p = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Stream Profile".into(),
+                proxy_id: Some(created.id.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(commands::list_saved_proxies_impl(&state).unwrap()[0].usage_count, 1);
+
+        let del = commands::delete_saved_proxy_impl(&state, &created.id).unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.affected_profiles, 1);
+        assert_eq!(state.store.get_profile(&p.id).unwrap().unwrap().proxy_id, None);
     }
 }

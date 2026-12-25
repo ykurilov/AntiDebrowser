@@ -54,7 +54,7 @@ use crate::session_restore::{
     read_pending_restore, read_saved_session_with_pending, remove_pending_restore,
     write_pending_restore, SavedSession,
 };
-use crate::store::{Store, StoreError};
+use crate::store::{resolve_effective_proxy, Store, StoreError};
 
 pub const DEBUG_PORT_MIN: u16 = 9333;
 pub const DEBUG_PORT_MAX: u16 = 9999;
@@ -151,14 +151,23 @@ fn has_non_empty(opt: Option<&str>) -> bool {
 
 /// Decides whether launching `profile` should perform an exit GeoIP lookup before starting Chromium.
 pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> bool {
-    let Some(ref proxy) = profile.proxy else { return false };
+    should_auto_sync_geoip_with_proxy(profile, profile.proxy.as_ref(), profile.last_proxy_check.as_ref(), options)
+}
+
+fn should_auto_sync_geoip_with_proxy(
+    profile: &Profile,
+    effective_proxy: Option<&ProxySpec>,
+    effective_check: Option<&ProxyCheckResult>,
+    options: &LaunchOptions,
+) -> bool {
+    let Some(proxy) = effective_proxy else { return false };
     if options.sync_geoip { return true; }
     if is_loopback_proxy_host(&proxy.host) { return false; }
-    let check = profile.last_proxy_check.as_ref();
-    if check.is_some_and(|c| c.rotating) || !has_non_empty(check.and_then(|c| c.exit_ip.as_deref())) {
+    if effective_check.is_some_and(|c| c.rotating) || !has_non_empty(effective_check.and_then(|c| c.exit_ip.as_deref())) {
         return true;
     }
-    !profile.fingerprint.timezone_manual && !has_non_empty(check.and_then(|c| c.geo.as_ref()).and_then(|g| g.timezone.as_deref()))
+    !profile.fingerprint.timezone_manual
+        && !has_non_empty(effective_check.and_then(|c| c.geo.as_ref()).and_then(|g| g.timezone.as_deref()))
 }
 
 fn should_background_launch(options: &LaunchOptions, effective_headless: bool) -> bool {
@@ -712,8 +721,24 @@ impl Launcher {
                     self.release_debug_port(debug_port);
                     return Err(LauncherError::LaunchFailed("Настройка защиты профиля от ИИ-агентов изменилась во время запуска; повторите запуск".into()));
                 }
-                let proxy_changed = fresh.proxy.as_ref().map(proxy_identity_key)
-                    != profile.proxy.as_ref().map(proxy_identity_key);
+                let current_proxy = match resolve_effective_proxy(&self.inner.store, &profile) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(r) = relay { r.close(); }
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::Store(err));
+                    }
+                };
+                let fresh_proxy = match resolve_effective_proxy(&self.inner.store, &fresh) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(r) = relay { r.close(); }
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::Store(err));
+                    }
+                };
+                let proxy_changed = fresh_proxy.as_ref().map(proxy_identity_key)
+                    != current_proxy.as_ref().map(proxy_identity_key);
                 let fp_or_webrtc_changed = fresh.fingerprint != profile.fingerprint
                     || fresh.webrtc_policy != profile.webrtc_policy;
                 if proxy_changed || fp_or_webrtc_changed {
@@ -796,13 +821,19 @@ impl Launcher {
         let binary_sha256 = runtime.sha256.clone().or_else(|| compute_file_sha256(&spec.program).ok()).unwrap_or_default();
         let loaded_extension_ids = profile.extensions.clone();
         let launched_fingerprint = profile.fingerprint.clone();
-        let persona_digest = current_persona_digest(&profile);
+        let effective_launch_proxy = resolve_effective_proxy(&self.inner.store, &profile)?;
+        let persona_digest = compute_persona_digest(
+            &profile.fingerprint,
+            effective_launch_proxy.as_ref(),
+            profile.webrtc_policy,
+            &profile.extensions,
+        );
         let provisional = LaunchRecord {
             profile_id: profile_id.into(), pid: 0, debug_port, relay_port, ws_url: String::new(), started_at,
             binary_path: spec.program.to_string_lossy().into_owned(), binary_sha256,
             user_data_dir: user_data_dir.to_string_lossy().into_owned(),
             persona_digest: persona_digest.clone(),
-            persona_json: launch_persona_json_with_extensions(&profile.fingerprint, profile.proxy.as_ref(), &loaded_extension_ids),
+            persona_json: launch_persona_json_with_extensions(&profile.fingerprint, effective_launch_proxy.as_ref(), &loaded_extension_ids),
             headless: effective_headless,
         };
         if let Err(err) = self.inner.store.upsert_launch(&provisional) {
@@ -1671,7 +1702,7 @@ impl Launcher {
             ws_url: format!("ws://127.0.0.1:{debug_port}/devtools/browser/test"), started_at,
             launch_request_id: None,
             binary_path: PathBuf::from("/bin/bash"), user_data_dir: self.profiles_root().join(&profile.id),
-            persona_digest: current_persona_digest(profile),
+            persona_digest: self.persona_digest(profile),
             launched_fingerprint: Some(profile.fingerprint.clone()),
             loaded_extension_ids: profile.extensions.clone(),
             headless: false, keep_open: profile.keep_open,
@@ -1693,7 +1724,7 @@ impl Launcher {
             ws_url: "ws://127.0.0.1:9556/devtools/browser/test".into(), started_at,
             launch_request_id,
             binary_path: PathBuf::from("/bin/bash"), user_data_dir: self.profiles_root().join(&profile.id),
-            persona_digest: current_persona_digest(profile),
+            persona_digest: self.persona_digest(profile),
             launched_fingerprint: Some(profile.fingerprint.clone()),
             loaded_extension_ids: profile.extensions.clone(),
             headless: false, keep_open: profile.keep_open,
@@ -1982,7 +2013,7 @@ impl Launcher {
         match liveness {
             OwnerCheck::Alive => {
                 handle.keep_open = profile.keep_open;
-                let view = handle.to_view(Some(&current_persona_digest(profile)));
+                let view = handle.to_view(Some(&self.persona_digest(profile)));
                 attach_outcome(profile, view, handle.headless, options).map(Some)
             }
             OwnerCheck::Unknown => Err(LauncherError::LaunchFailed(OWNER_STATE_UNKNOWN_MESSAGE.into())),
@@ -2021,7 +2052,10 @@ impl Launcher {
 
     async fn adopt_survivor(&self, launch: LaunchRecord, pi: ProcessInfo, profile_opt: Option<Profile>) -> Option<ProfileRuntimeView> {
         let keep_open = profile_opt.as_ref().is_some_and(|p| p.keep_open);
-        let active_proxy = resolve_survivor_proxy(&launch.persona_json, profile_opt.as_ref().and_then(|p| p.proxy.as_ref()));
+        let current_effective_proxy = profile_opt
+            .as_ref()
+            .and_then(|p| resolve_effective_proxy(&self.inner.store, p).ok().flatten());
+        let active_proxy = resolve_survivor_proxy(&launch.persona_json, current_effective_proxy.as_ref());
 
         let mut relay_restore_failed = false;
         let relay = match (launch.relay_port, active_proxy) {
@@ -2069,7 +2103,7 @@ impl Launcher {
         self.reserve_explicit_port(launch.debug_port);
 
         let bounds = profile_opt.as_ref().map(|p| (p.fingerprint.avail_width, p.fingerprint.avail_height));
-        let cur_digest = profile_opt.as_ref().map(current_persona_digest);
+        let cur_digest = profile_opt.as_ref().map(|p| self.persona_digest(p));
         let launched_fp = serde_json::from_str::<FingerprintConfig>(&launch.persona_json).ok();
         let loaded_exts = launch_loaded_extensions(&launch.persona_json)
             .unwrap_or_else(|| profile_opt.as_ref().map(|p| p.extensions.clone()).unwrap_or_default());
@@ -2120,13 +2154,19 @@ impl Launcher {
             validate_launchable(&latest)?;
             *profile = latest;
 
-            let initial_proxy_key = profile.proxy.as_ref().map(proxy_identity_key);
-            let relay = match profile.proxy {
+            let effective_proxy = resolve_effective_proxy(&self.inner.store, profile)?;
+            let effective_check = if let Some(ref spid) = profile.proxy_id {
+                self.inner.store.get_saved_proxy(spid)?.and_then(|sp| sp.last_check)
+            } else {
+                profile.last_proxy_check.clone()
+            };
+            let initial_proxy_key = effective_proxy.as_ref().map(proxy_identity_key);
+            let relay = match effective_proxy {
                 Some(ref spec) => Some(ProxyRelayHandle::start(spec.clone(), 0).await?),
                 None => None,
             };
-            let saved_ip = profile.last_proxy_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
-            if !should_auto_sync_geoip(profile, options) {
+            let saved_ip = effective_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
+            if !should_auto_sync_geoip_with_proxy(profile, effective_proxy.as_ref(), effective_check.as_ref(), options) {
                 let fresh = match self.inner.store.get_profile(profile_id) {
                     Ok(Some(p)) => p,
                     Ok(None) => {
@@ -2142,7 +2182,14 @@ impl Launcher {
                     if let Some(r) = relay { r.close(); }
                     return Err(err);
                 }
-                if fresh.proxy.as_ref().map(proxy_identity_key) != initial_proxy_key {
+                let fresh_proxy = match resolve_effective_proxy(&self.inner.store, &fresh) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(r) = relay { r.close(); }
+                        return Err(LauncherError::Store(err));
+                    }
+                };
+                if fresh_proxy.as_ref().map(proxy_identity_key) != initial_proxy_key {
                     if let Some(r) = relay { r.close(); }
                     if attempt > 0 { return Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into())); }
                     *profile = fresh;
@@ -2151,7 +2198,7 @@ impl Launcher {
                 *profile = fresh;
                 return Ok((relay, saved_ip, None));
             }
-            let (Some(launch_proxy), Some(rh)) = (profile.proxy.clone(), relay.as_ref()) else {
+            let (Some(launch_proxy), Some(rh)) = (effective_proxy, relay.as_ref()) else {
                 return Ok((relay, saved_ip, None));
             };
 
@@ -2197,7 +2244,14 @@ impl Launcher {
                 if let Some(r) = relay { r.close(); }
                 return Err(err);
             }
-            if fresh.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(key.as_str()) {
+            let fresh_proxy = match resolve_effective_proxy(&self.inner.store, &fresh) {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(r) = relay { r.close(); }
+                    return Err(LauncherError::Store(err));
+                }
+            };
+            if fresh_proxy.as_ref().map(proxy_identity_key).as_deref() != Some(key.as_str()) {
                 if let Some(r) = relay { r.close(); }
                 if attempt > 0 { return Err(LauncherError::LaunchFailed(PROXY_CHANGED_DURING_LAUNCH_MESSAGE.into())); }
                 *profile = fresh;
@@ -2207,7 +2261,7 @@ impl Launcher {
 
             let Some(geo) = geo_opt else {
                 tracing::warn!(profile_id, "Auto-GeoIP lookup failed or timed out during launch");
-                let fresh_saved_ip = profile.last_proxy_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
+                let fresh_saved_ip = effective_check.as_ref().and_then(|c| c.exit_ip.clone()).filter(|ip| !ip.trim().is_empty());
                 return Ok((relay, fresh_saved_ip, geoip_fallback_warning(true, false)));
             };
             let exit_ip = geo.ip.clone();
@@ -2250,14 +2304,22 @@ impl Launcher {
             rotating, latency_ms: prev.and_then(|c| c.latency_ms), geo: Some(geo),
             attempts: Vec::new(), checked_at: Utc::now().timestamp_millis(),
         };
-        if let Ok(true) = self.inner.store.save_proxy_check_if_matching(profile_id, launch_proxy, &check) {
+        if let Some(ref spid) = profile.proxy_id {
+            let _ = self.inner.store.save_saved_proxy_check(spid, &check);
+        } else if let Ok(true) = self.inner.store.save_proxy_check_if_matching(profile_id, launch_proxy, &check) {
             if let Ok(Some(u)) = self.inner.store.get_profile(profile_id) { *profile = u; }
         }
     }
 
+    fn persona_digest(&self, profile: &Profile) -> String {
+        let effective = resolve_effective_proxy(&self.inner.store, profile).ok().flatten();
+        compute_persona_digest(&profile.fingerprint, effective.as_ref(), profile.webrtc_policy, &profile.extensions)
+    }
+
     fn view_with_current_profile(&self, profile_id: &str, handle: &RunningProfileHandle) -> ProfileRuntimeView {
         let profile = self.inner.store.get_profile(profile_id).ok().flatten();
-        let mut view = handle.to_view(profile.as_ref().map(current_persona_digest).as_deref());
+        let digest = profile.as_ref().map(|p| self.persona_digest(p));
+        let mut view = handle.to_view(digest.as_deref());
         if let Some(p) = profile { view.keep_open = p.keep_open; }
         view
     }
@@ -2439,7 +2501,7 @@ fn validate_launchable(profile: &Profile) -> Result<(), LauncherError> {
 fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
     match profile.webrtc_policy {
         WebRtcPolicy::Disabled => WebRtcPolicy::Disabled,
-        _ if profile.proxy.is_some() => WebRtcPolicy::DisableNonProxiedUdp,
+        _ if profile.proxy.is_some() || profile.proxy_id.is_some() => WebRtcPolicy::DisableNonProxiedUdp,
         other => other,
     }
 }
@@ -2452,6 +2514,7 @@ fn host_logical_cores() -> u32 {
     std::thread::available_parallelism().map_or(8, |n| n.get() as u32)
 }
 
+#[cfg(test)]
 fn current_persona_digest(profile: &Profile) -> String {
     compute_persona_digest(&profile.fingerprint, profile.proxy.as_ref(), profile.webrtc_policy, &profile.extensions)
 }
@@ -5243,5 +5306,81 @@ mod tests {
         let stop_out = launcher.stop_profile(&prof.id, false).await.unwrap();
         assert!(stop_out.closed);
         assert!(launcher.runtime_view(&prof.id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_proxy_resolves_for_relay_digest_webrtc_and_redacted_persona_json() {
+        let tmp = TempDirGuard::new("saved-proxy-launcher");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let launcher = Launcher::new(store.clone(), tmp.path().to_path_buf());
+
+        let saved = store
+            .create_saved_proxy(crate::models::SavedProxyCreateInput {
+                name: "NL Studio".into(),
+                spec: ProxySpec {
+                    scheme: ProxyScheme::Http,
+                    host: "127.0.0.1".into(),
+                    port: 18080,
+                    username: "studio_u".into(),
+                    password: crate::models::RedactedString::new("ULTRA_SECRET_LIB_PW"),
+                    has_password: true,
+                },
+                note: String::new(),
+            })
+            .unwrap();
+
+        let mut prof = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_saved_px01".into()),
+                    name: "Studio Profile".into(),
+                    proxy_id: Some(saved.id.clone()),
+                    webrtc_policy: Some(WebRtcPolicy::DefaultPublicInterfaceOnly),
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+
+        // 1. WebRTC enforces DisableNonProxiedUdp even when proxy is only referenced via proxy_id
+        assert_eq!(effective_webrtc_policy(&prof), WebRtcPolicy::DisableNonProxiedUdp);
+
+        // 2. Launcher starts local relay for saved proxy referenced by proxy_id
+        let prof_id = prof.id.clone();
+        let (relay, _ip, _warn) = launcher
+            .start_relay_and_sync_geoip(&prof_id, &mut prof, &LaunchOptions::default())
+            .await
+            .unwrap();
+        let relay = relay.expect("relay must start for profile with saved proxy_id");
+        assert!(relay.port() > 0);
+        relay.close();
+
+        // 3. Persona JSON never contains saved proxy password
+        let effective = resolve_effective_proxy(&store, &prof).unwrap();
+        let persona_json = launch_persona_json_with_extensions(&prof.fingerprint, effective.as_ref(), &prof.extensions);
+        assert!(!persona_json.contains("ULTRA_SECRET_LIB_PW"));
+
+        // 4. Updating saved proxy host/port changes persona_digest (triggers needs_restart)
+        let digest_before = launcher.persona_digest(&prof);
+        store
+            .update_saved_proxy(
+                &saved.id,
+                crate::models::SavedProxyUpdateInput {
+                    spec: Some(ProxySpec {
+                        scheme: ProxyScheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: 18081,
+                        username: "studio_u".into(),
+                        password: crate::models::RedactedString::default(),
+                        has_password: true,
+                    }),
+                    keep_existing_password: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let digest_after = launcher.persona_digest(&prof);
+        assert_ne!(digest_before, digest_after);
     }
 }

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antidebrowser_core::extensions::{
@@ -14,9 +15,11 @@ use antidebrowser_core::local_api::runtime_descriptor_path;
 use antidebrowser_core::locale;
 use antidebrowser_core::models::{
     AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialSummary,
-    CredentialUpdateInput, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
-    ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput, ProfileRuntimeView,
-    ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, RuntimeInfo,
+    CredentialUpdateInput, DeleteSavedProxyResult, ExtensionRecord, FingerprintConfig,
+    FingerprintVerdict, GroupRecord, ObservedFingerprint, PlatformOs, Profile, ProfileCreateInput,
+    ProfileRuntimeView, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
+    RedactedString, RuntimeInfo, SavedProxyCreateInput, SavedProxyReveal, SavedProxyUpdateInput,
+    SavedProxyView,
 };
 use antidebrowser_core::process_macos::canonicalize_or_abs;
 use antidebrowser_core::proxy::{self, ProxyCheckOptions, ProxyParseError};
@@ -26,7 +29,7 @@ use antidebrowser_core::runtime::{
 };
 use antidebrowser_core::store::{ProfileListFilter, StoreError};
 use antidebrowser_core::{health_check, CoreHealth};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -154,10 +157,50 @@ pub struct BootstrapPayload {
     pub runtime_views: Vec<ProfileRuntimeView>,
     pub groups: Vec<GroupRecord>,
     pub extensions: Vec<ExtensionRecord>,
+    pub saved_proxies: Vec<SavedProxyView>,
     pub runtimes: Vec<RuntimeInfo>,
     pub active_runtime: Option<RuntimeInfo>,
     pub settings: AppSettings,
     pub core: CoreHealth,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SavedProxyCreateCommandInput {
+    pub name: String,
+    #[serde(default)]
+    pub proxy_input: Option<String>,
+    #[serde(default)]
+    pub default_scheme: Option<ProxyScheme>,
+    #[serde(default)]
+    pub spec: Option<ProxySpec>,
+    #[serde(default)]
+    pub scheme: Option<ProxyScheme>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SavedProxyUpdateCommandInput {
+    pub name: Option<String>,
+    pub proxy_input: Option<String>,
+    pub default_scheme: Option<ProxyScheme>,
+    pub spec: Option<ProxySpec>,
+    pub scheme: Option<ProxyScheme>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub keep_existing_password: Option<bool>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -255,6 +298,7 @@ pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayl
     let runtime_views = state.launcher.runtime_views().await;
     let groups = state.store.list_groups()?;
     let extensions = list_extensions_reconciled(state)?;
+    let saved_proxies = state.store.list_saved_proxies()?;
     let settings = state.store.get_settings(&state.data_dir_str())?;
     let runtimes = scan_runtimes(state.data_dir.clone(), settings.custom_chromium_path.clone()).await?;
     let active_runtime = settings
@@ -262,7 +306,7 @@ pub(crate) async fn get_bootstrap_impl(state: &AppState) -> Result<BootstrapPayl
         .and_then(|id| runtimes.iter().find(|r| r.id == id))
         .or_else(|| runtimes.first())
         .cloned();
-    Ok(BootstrapPayload { profiles, runtime_views, groups, extensions, runtimes, active_runtime, settings, core: health_check() })
+    Ok(BootstrapPayload { profiles, runtime_views, groups, extensions, saved_proxies, runtimes, active_runtime, settings, core: health_check() })
 }
 
 pub(crate) async fn update_profile_impl(
@@ -594,6 +638,152 @@ pub(crate) fn persist_proxy_check_if_unchanged(
     Ok(state.store.save_proxy_check_if_matching(profile_id, checked_proxy, result)?)
 }
 
+fn normalize_proxy_check_geo(result: &mut ProxyCheckResult) {
+    if let Some(ref mut geo) = result.geo {
+        geo.locale = Some(
+            geo.locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(locale::normalize_chromium_locale)
+                .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
+        );
+    }
+}
+
+fn resolve_saved_proxy_create_spec(input: &SavedProxyCreateCommandInput) -> Result<ProxySpec, CommandError> {
+    if let Some(ref spec) = input.spec {
+        return Ok(spec.clone());
+    }
+    if let Some(raw) = input.proxy_input.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(proxy::parse_proxy(raw, input.default_scheme)?);
+    }
+    if let Some(host) = input.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let port = input.port.filter(|&p| p > 0).ok_or_else(|| CommandError::msg("Укажите корректный порт прокси (1–65535)"))?;
+        let username = input.username.clone().unwrap_or_default();
+        let password_str = input.password.clone().unwrap_or_default();
+        if !password_str.is_empty() && username.trim().is_empty() {
+            return Err(CommandError::from(ProxyParseError::PasswordWithoutUsername));
+        }
+        return Ok(ProxySpec {
+            scheme: input.scheme.or(input.default_scheme).unwrap_or(ProxyScheme::Socks5),
+            host: host.to_owned(),
+            port,
+            username,
+            has_password: !password_str.is_empty(),
+            password: RedactedString::new(password_str),
+        });
+    }
+    Err(CommandError::msg("Введите адрес прокси"))
+}
+
+fn resolve_saved_proxy_update_spec(input: &SavedProxyUpdateCommandInput) -> Result<Option<ProxySpec>, CommandError> {
+    if let Some(ref spec) = input.spec {
+        return Ok(Some(spec.clone()));
+    }
+    if let Some(raw) = input.proxy_input.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(proxy::parse_proxy(raw, input.default_scheme)?));
+    }
+    if let Some(host) = input.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let port = input.port.filter(|&p| p > 0).ok_or_else(|| CommandError::msg("Укажите корректный порт прокси (1–65535)"))?;
+        let username = input.username.clone().unwrap_or_default();
+        let password_str = input.password.clone().unwrap_or_default();
+        if !password_str.is_empty() && username.trim().is_empty() {
+            return Err(CommandError::from(ProxyParseError::PasswordWithoutUsername));
+        }
+        return Ok(Some(ProxySpec {
+            scheme: input.scheme.or(input.default_scheme).unwrap_or(ProxyScheme::Socks5),
+            host: host.to_owned(),
+            port,
+            username,
+            has_password: !password_str.is_empty(),
+            password: RedactedString::new(password_str),
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) fn list_saved_proxies_impl(state: &AppState) -> Result<Vec<SavedProxyView>, CommandError> {
+    Ok(state.store.list_saved_proxies()?)
+}
+
+pub(crate) fn reveal_saved_proxy_impl(state: &AppState, id: &str) -> Result<SavedProxyReveal, CommandError> {
+    let saved = state
+        .store
+        .get_saved_proxy(id)?
+        .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))?;
+    Ok(saved.to_reveal())
+}
+
+pub(crate) fn create_saved_proxy_impl(
+    state: &AppState,
+    input: SavedProxyCreateCommandInput,
+) -> Result<SavedProxyView, CommandError> {
+    let spec = resolve_saved_proxy_create_spec(&input)?;
+    Ok(state.store.create_saved_proxy(SavedProxyCreateInput {
+        name: input.name,
+        spec,
+        note: input.note,
+    })?)
+}
+
+pub(crate) fn update_saved_proxy_impl(
+    state: &AppState,
+    id: &str,
+    input: SavedProxyUpdateCommandInput,
+) -> Result<SavedProxyView, CommandError> {
+    let spec = resolve_saved_proxy_update_spec(&input)?;
+    let keep_existing_password = input.keep_existing_password.unwrap_or(true);
+    Ok(state.store.update_saved_proxy(
+        id,
+        SavedProxyUpdateInput {
+            name: input.name,
+            spec,
+            keep_existing_password,
+            note: input.note,
+        },
+    )?)
+}
+
+pub(crate) fn delete_saved_proxy_impl(
+    state: &AppState,
+    id: &str,
+) -> Result<DeleteSavedProxyResult, CommandError> {
+    Ok(state.store.delete_saved_proxy(id)?)
+}
+
+pub(crate) async fn check_saved_proxy_impl(state: &AppState, id: &str) -> Result<SavedProxyView, CommandError> {
+    let saved = state
+        .store
+        .get_saved_proxy(id)?
+        .ok_or_else(|| CommandError::msg(format!("Прокси '{id}' не найден")))?;
+    let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
+    normalize_proxy_check_geo(&mut result);
+    Ok(state.store.save_saved_proxy_check(id, &result)?)
+}
+
+pub(crate) async fn check_all_saved_proxies_impl(state: &AppState) -> Result<Vec<SavedProxyView>, CommandError> {
+    let items = state.store.list_saved_proxies()?;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for item in items {
+        let Some(saved) = state.store.get_saved_proxy(&item.id)? else { continue };
+        let store = Arc::clone(&state.store);
+        let geo_cache = state.launcher.geo_cache().clone();
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(&geo_cache)).await;
+            normalize_proxy_check_geo(&mut result);
+            let _ = store.save_saved_proxy_check(&saved.id, &result);
+        });
+    }
+
+    while join_set.join_next().await.is_some() {}
+    Ok(state.store.list_saved_proxies()?)
+}
+
 pub(crate) fn save_settings_impl(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, CommandError> {
     let default_dir = state.data_dir_str();
     if settings.data_dir.trim().is_empty() {
@@ -813,7 +1003,24 @@ pub async fn check_proxy_spec(
     state: State<'_, AppState>,
     proxy: Option<ProxySpec>,
     profile_id: Option<String>,
+    saved_proxy_id: Option<String>,
 ) -> Result<ProxyCheckCommandResponse, CommandError> {
+    let spid = saved_proxy_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(saved_id) = spid {
+        let saved = state
+            .store
+            .get_saved_proxy(saved_id)?
+            .ok_or_else(|| CommandError::msg(format!("Прокси '{saved_id}' не найден")))?;
+        let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
+        normalize_proxy_check_geo(&mut result);
+        let updated = state.store.save_saved_proxy_check(saved_id, &result)?;
+        let sanitized = updated.last_check.unwrap_or_else(|| {
+            result.direct_ip = None;
+            result
+        });
+        return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+    }
+
     let pid = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let effective_proxy = match proxy {
         Some(spec) if spec.password.is_empty() && spec.has_password => {
@@ -835,27 +1042,87 @@ pub async fn check_proxy_spec(
         Some(spec) => spec,
         None => {
             let id = pid.ok_or_else(|| CommandError::msg("Укажите адрес прокси или профиль для проверки"))?;
-            state
+            let profile = state
                 .store
                 .get_profile(id)?
-                .and_then(|p| p.proxy)
+                .ok_or_else(|| CommandError::msg(format!("Профиль '{id}' не найден")))?;
+            if let Some(ref linked_id) = profile.proxy_id {
+                let saved = state
+                    .store
+                    .get_saved_proxy(linked_id)?
+                    .ok_or_else(|| CommandError::msg(format!("Прокси '{linked_id}' не найден")))?;
+                let mut result = proxy::check_proxy(&saved.spec, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
+                normalize_proxy_check_geo(&mut result);
+                let updated = state.store.save_saved_proxy_check(linked_id, &result)?;
+                let sanitized = updated.last_check.unwrap_or_else(|| {
+                    result.direct_ip = None;
+                    result
+                });
+                return Ok(ProxyCheckCommandResponse { result: sanitized, persisted: true });
+            }
+            profile
+                .proxy
                 .ok_or_else(|| CommandError::msg(format!("У профиля '{id}' не настроен прокси")))?
         }
     };
     let mut result = proxy::check_proxy(&effective_proxy, &ProxyCheckOptions::default(), Some(state.launcher.geo_cache())).await;
-    if let Some(ref mut geo) = result.geo {
-        geo.locale = Some(
-            geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .map(locale::normalize_chromium_locale)
-                .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
-        );
-    }
+    normalize_proxy_check_geo(&mut result);
     let persisted = if let Some(pid) = pid {
         persist_proxy_check_if_unchanged(&state, pid, &effective_proxy, &result)?
     } else {
         false
     };
     Ok(ProxyCheckCommandResponse { result, persisted })
+}
+
+#[tauri::command]
+pub fn list_saved_proxies(state: State<'_, AppState>) -> Result<Vec<SavedProxyView>, CommandError> {
+    list_saved_proxies_impl(&state)
+}
+
+#[tauri::command]
+pub fn reveal_saved_proxy(state: State<'_, AppState>, id: String) -> Result<SavedProxyReveal, CommandError> {
+    reveal_saved_proxy_impl(&state, &id)
+}
+
+#[tauri::command]
+pub fn create_saved_proxy(
+    state: State<'_, AppState>,
+    input: SavedProxyCreateCommandInput,
+) -> Result<SavedProxyView, CommandError> {
+    create_saved_proxy_impl(&state, input)
+}
+
+#[tauri::command]
+pub fn update_saved_proxy(
+    state: State<'_, AppState>,
+    id: String,
+    input: SavedProxyUpdateCommandInput,
+) -> Result<SavedProxyView, CommandError> {
+    update_saved_proxy_impl(&state, &id, input)
+}
+
+#[tauri::command]
+pub fn delete_saved_proxy(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DeleteSavedProxyResult, CommandError> {
+    delete_saved_proxy_impl(&state, &id)
+}
+
+#[tauri::command]
+pub async fn check_saved_proxy(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SavedProxyView, CommandError> {
+    check_saved_proxy_impl(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn check_all_saved_proxies(
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedProxyView>, CommandError> {
+    check_all_saved_proxies_impl(&state).await
 }
 
 #[tauri::command]

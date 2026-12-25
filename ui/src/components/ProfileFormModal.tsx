@@ -23,6 +23,7 @@ export interface ProfileFormModalProps {
   dataDir?: string;
   groups: T.GroupRecord[];
   extensions: T.ExtensionRecord[];
+  savedProxies?: T.SavedProxyView[];
   defaultGroupName?: string;
   defaultWebRtcPolicy: T.WebRtcPolicy;
   defaultAgentProfileId?: string | null;
@@ -36,6 +37,8 @@ export interface ProfileFormModalProps {
   ) => Promise<void>;
   onProfileReplaced?: (profile: T.Profile) => void;
   onProxyCheckPersisted?: (profileId: string, checkedProxy: T.ProxySpec, result: T.ProxyCheckResult) => void;
+  onSavedProxyCreated?: (saved: T.SavedProxyView) => void;
+  onSavedProxyUpdated?: (saved: T.SavedProxyView) => void;
   onOpenExtensionsWorkspace?: () => void;
   onNotify?: (kind: T.ToastMessage["kind"], title: string, description?: string) => void;
 }
@@ -85,9 +88,10 @@ const arraysEqual = (a: string[], b: string[]) => a.length === b.length && a.eve
 const screenStr = (raw: string | null | undefined, w: number, h: number) => (raw ? raw.replace(/x/gi, "×") : `${w}×${h}`);
 
 export function ProfileFormModal({
-  editingProfile = null, runtime, activeRuntime = null, dataDir = "", groups, extensions,
+  editingProfile = null, runtime, activeRuntime = null, dataDir = "", groups, extensions, savedProxies = [],
   defaultGroupName = "", defaultWebRtcPolicy, defaultAgentProfileId = null, onSetDefaultAgentProfile,
-  onClose, onCreate, onUpdate, onProfileReplaced, onProxyCheckPersisted, onOpenExtensionsWorkspace, onNotify,
+  onClose, onCreate, onUpdate, onProfileReplaced, onProxyCheckPersisted,
+  onSavedProxyCreated, onSavedProxyUpdated, onOpenExtensionsWorkspace, onNotify,
 }: ProfileFormModalProps) {
   const isEdit = Boolean(editingProfile);
   const isMac = isMacPlatform();
@@ -102,6 +106,17 @@ export function ProfileFormModal({
   const [notes, setNotes] = useState(() => editingProfile?.notes ?? "");
   const [selectedExts, setSelectedExts] = useState<string[]>(() => (editingProfile ? [...editingProfile.extensions] : []));
 
+  const initialProxyMode: "none" | "library" | "manual" = editingProfile?.proxy_id
+    ? "library"
+    : editingProfile?.proxy
+      ? "manual"
+      : "none";
+  const [proxyMode, setProxyMode] = useState<"none" | "library" | "manual">(() => initialProxyMode);
+  const [selectedSavedProxyId, setSelectedSavedProxyId] = useState<string>(() => editingProfile?.proxy_id ?? "");
+  const [saveToLibOpen, setSaveToLibOpen] = useState(false);
+  const [saveToLibName, setSaveToLibName] = useState("");
+  const [savingToLib, setSavingToLib] = useState(false);
+
   const initialProxyRaw = useRef(serializeProxyForInput(editingProfile?.proxy ?? null));
   const [proxyRaw, setProxyRaw] = useState(() => initialProxyRaw.current);
   const [proxyCleared, setProxyCleared] = useState(false);
@@ -110,7 +125,13 @@ export function ProfileFormModal({
   const [proxyParseErr, setProxyParseErr] = useState<string | null>(null);
   const [showParsedPwd, setShowParsedPwd] = useState(false);
   const [checkingProxy, setCheckingProxy] = useState(false);
-  const [proxyResult, setProxyResult] = useState<T.ProxyCheckResult | null>(() => editingProfile?.last_proxy_check ?? null);
+  const [proxyResult, setProxyResult] = useState<T.ProxyCheckResult | null>(() => {
+    if (editingProfile?.proxy_id) {
+      const sp = savedProxies.find((x) => x.id === editingProfile.proxy_id);
+      return sp?.last_check ?? editingProfile.last_proxy_check ?? null;
+    }
+    return editingProfile?.last_proxy_check ?? null;
+  });
   const [proxyCheckedInModal, setProxyCheckedInModal] = useState(false);
   const [webrtcPolicy, setWebrtcPolicy] = useState<T.WebRtcPolicy>(() => editingProfile?.webrtc_policy ?? defaultWebRtcPolicy);
 
@@ -163,6 +184,7 @@ export function ProfileFormModal({
     group_name: string;
     tags: string[];
     notes: string;
+    proxy_id: string | null;
     proxy: T.ProxySpec | null;
     fingerprint: T.FingerprintConfig;
     webrtc_policy: T.WebRtcPolicy;
@@ -179,6 +201,7 @@ export function ProfileFormModal({
     group_name: p.group_name,
     tags: [...p.tags],
     notes: p.notes.trim(),
+    proxy_id: p.proxy_id ?? null,
     proxy: p.proxy ? { ...p.proxy } : null,
     fingerprint: structuredClone(p.fingerprint),
     webrtc_policy: p.webrtc_policy,
@@ -338,9 +361,85 @@ export function ProfileFormModal({
   };
 
   const handleClearProxy = () => {
+    setProxyMode("none");
+    setSelectedSavedProxyId("");
     setProxyCleared(true);
     setProxyRaw(""); parseSeqRef.current += 1; parsedKeyRef.current = null;
     setParsedProxy(null); setProxyParseErr(null); invalidateProxyCheck();
+  };
+
+  const handleSelectProxyMode = (nextMode: "none" | "library" | "manual") => {
+    if (nextMode === proxyMode) return;
+    setProxyMode(nextMode);
+    setProxyParseErr(null);
+    setSaveToLibOpen(false);
+    if (nextMode === "none") {
+      invalidateProxyCheck();
+    } else if (nextMode === "library") {
+      const targetId = selectedSavedProxyId || savedProxies[0]?.id || "";
+      setSelectedSavedProxyId(targetId);
+      const found = savedProxies.find((x) => x.id === targetId);
+      setProxyResult(found?.last_check ?? null);
+      setProxyCheckedInModal(false);
+    } else {
+      setProxyResult(editingProfile?.proxy ? editingProfile.last_proxy_check : null);
+      setProxyCheckedInModal(false);
+    }
+  };
+
+  const handleCheckSavedProxy = async () => {
+    if (!selectedSavedProxyId || checkingProxy) return;
+    const seq = ++checkSeqRef.current;
+    setCheckingProxy(true);
+    setProxyParseErr(null);
+    try {
+      const { persisted: _persisted, ...res } = await api.checkProxySpec(null, editingProfile?.id ?? null, selectedSavedProxyId);
+      if (seq !== checkSeqRef.current || !mountedRef.current) return;
+      setProxyResult(res);
+      setProxyCheckedInModal(true);
+      const existing = savedProxies.find((x) => x.id === selectedSavedProxyId);
+      if (existing) {
+        onSavedProxyUpdated?.({ ...existing, last_check: res, updated_at: Date.now() });
+      }
+    } catch (err) {
+      if (seq === checkSeqRef.current && mountedRef.current) setProxyParseErr(formatError(err));
+    } finally {
+      if (seq === checkSeqRef.current && mountedRef.current) setCheckingProxy(false);
+    }
+  };
+
+  const handleSaveManualToLibrary = async () => {
+    const cleanLibName = saveToLibName.trim();
+    if (!cleanLibName) {
+      setProxyParseErr("Введите название прокси для библиотеки");
+      return;
+    }
+    setSavingToLib(true);
+    setProxyParseErr(null);
+    try {
+      const spec = await resolveProxy();
+      if (!spec) {
+        setProxyParseErr("Сначала введите корректный адрес прокси");
+        setSavingToLib(false);
+        return;
+      }
+      const created = await api.createSavedProxy({
+        name: cleanLibName,
+        spec,
+        note: "",
+      });
+      if (!mountedRef.current) return;
+      onSavedProxyCreated?.(created);
+      setSelectedSavedProxyId(created.id);
+      setProxyMode("library");
+      setSaveToLibOpen(false);
+      setSaveToLibName("");
+      onNotify?.("success", "Прокси сохранён в библиотеку", created.name);
+    } catch (err) {
+      if (mountedRef.current) setProxyParseErr(formatError(err));
+    } finally {
+      if (mountedRef.current) setSavingToLib(false);
+    }
   };
 
   const handleCheckProxy = async () => {
@@ -568,11 +667,17 @@ export function ProfileFormModal({
 
     setConfirmOpenExtensions(false);
     setConfirmCloseModal(false);
+    if (proxyMode === "library" && !selectedSavedProxyId) {
+      setSubmitError("Выберите прокси из библиотеки или переключите режим на «Без прокси»");
+      setActiveTab("proxy");
+      return;
+    }
     setSubmitting(true); setSubmitError(null);
     try {
-      const proxyToSave = await resolveProxy();
+      const proxyToSave = proxyMode === "manual" ? await resolveProxy() : null;
+      const savedProxyIdToSave = proxyMode === "library" ? selectedSavedProxyId : null;
       const checkedResult =
-        proxyToSave && proxyCheckedInModal && proxyResult && checkedKeyRef.current === proxyInputKey(proxyRaw, defaultScheme)
+        proxyMode === "manual" && proxyToSave && proxyCheckedInModal && proxyResult && checkedKeyRef.current === proxyInputKey(proxyRaw, defaultScheme)
           ? proxyResult : null;
       const pendingTag = tagInput.trim().replace(/^#/, "");
       const finalTags = pendingTag && !tags.includes(pendingTag) ? [...tags, pendingTag] : tags;
@@ -591,14 +696,32 @@ export function ProfileFormModal({
         if (!arraysEqual(selectedExts, base.extensions)) patch.extensions = selectedExts;
 
         let proxyChanged = false;
-        if (!proxyToSave) {
+        if (proxyMode === "none") {
           if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
+          if (base.proxy_id !== null) { patch.clear_proxy_id = true; patch.clear_proxy_error = true; proxyChanged = true; }
+        } else if (proxyMode === "library") {
+          if (savedProxyIdToSave !== base.proxy_id || base.proxy !== null) {
+            patch.proxy_id = savedProxyIdToSave;
+            patch.clear_proxy = true;
+            patch.clear_proxy_error = true;
+            proxyChanged = true;
+          }
         } else {
-          proxyChanged = !proxiesEqual(proxyToSave, base.proxy);
-          if (proxyChanged) {
-            patch.proxy = proxyToSave;
-            if (checkedResult) Object.assign(patch, proxyCheckPersistence(checkedResult));
-            else patch.clear_proxy_error = true;
+          if (base.proxy_id !== null) {
+            patch.clear_proxy_id = true;
+            patch.clear_proxy_error = true;
+            proxyChanged = true;
+          }
+          if (!proxyToSave) {
+            if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
+          } else {
+            const manualChanged = !proxiesEqual(proxyToSave, base.proxy);
+            if (manualChanged || base.proxy_id !== null) {
+              patch.proxy = proxyToSave;
+              proxyChanged = true;
+              if (checkedResult) Object.assign(patch, proxyCheckPersistence(checkedResult));
+              else patch.clear_proxy_error = true;
+            }
           }
         }
         const fpChanged = Boolean(fingerprint && JSON.stringify(fingerprint) !== JSON.stringify(base.fingerprint));
@@ -627,6 +750,7 @@ export function ProfileFormModal({
               group_name: groupName,
               tags: [...finalTags],
               notes: notes.trim(),
+              proxy_id: savedProxyIdToSave,
               proxy: proxyToSave ? { ...proxyToSave } : null,
               fingerprint: fingerprint ? structuredClone(fingerprint) : base.fingerprint,
               webrtc_policy: webrtcPolicy,
@@ -645,6 +769,7 @@ export function ProfileFormModal({
         if (!createdId) {
           const created = await onCreate({
             name: cleanName, group_name: groupName, tags: finalTags, notes: notes.trim(),
+            proxy_id: savedProxyIdToSave,
             proxy: proxyToSave, last_proxy_check: checkedResult, platform_os: platformOs, fingerprint,
             webrtc_policy: webrtcPolicy, keep_open: keepOpen, block_agent_access: blockAgentAccess,
             close_cleanup: closeCleanup, extensions: selectedExts,
@@ -730,7 +855,8 @@ export function ProfileFormModal({
     : "";
 
   const formSnapshot = JSON.stringify({
-    name, groupName, platformOs, tags, tagInput, notes, selectedExts, proxyRaw, proxyCleared, defaultScheme,
+    name, groupName, platformOs, tags, tagInput, notes, selectedExts,
+    proxyMode, selectedSavedProxyId, proxyRaw, proxyCleared, defaultScheme,
     webrtcPolicy, keepOpen, blockAgentAccess, isDefaultAgent, closeCleanup,
   });
   const initSnapRef = useRef<string | null>(null);
@@ -1039,86 +1165,212 @@ export function ProfileFormModal({
       {/* TAB 2: ПРОКСИ */}
       {activeTab === "proxy" && (
         <>
-          <div className="lg-section-group p-3.5 space-y-2.5">
+          <div className="lg-section-group p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]"><Globe className="w-3.5 h-3.5 text-[var(--accent-text)]" />Адрес прокси</label>
-              <div className="lg-segmented inline-flex items-center h-[24px]">
-                {(["socks5", "http", "https"] as T.ProxyScheme[]).map((s) => (
-                  <button key={s} type="button" onClick={() => handleSelectScheme(s)} data-active={defaultScheme === s ? "true" : "false"} className="lg-segmented-item h-full px-2.5 text-[10.5px] uppercase">{s}</button>
+              <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <Globe className="w-3.5 h-3.5 text-[var(--accent-text)]" />Режим прокси
+              </label>
+              <div className="lg-segmented inline-flex items-center h-[28px]">
+                {([
+                  { id: "none", label: "Без прокси" },
+                  { id: "library", label: "Из библиотеки" },
+                  { id: "manual", label: "Свой вручную" },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={fieldsLocked}
+                    onClick={() => handleSelectProxyMode(opt.id)}
+                    data-active={proxyMode === opt.id ? "true" : "false"}
+                    className="lg-segmented-item h-full px-2.5 text-[11.5px]"
+                  >
+                    {opt.label}
+                  </button>
                 ))}
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <ProxyInput
-                value={proxyRaw}
-                onChange={(next) => { setProxyRaw(next); if (next.trim()) setProxyCleared(false); invalidateProxyCheck(); }}
-                savedProxy={baselineProxy}
-                keepingSavedProxy={keepingSavedProxy}
-                defaultScheme={defaultScheme}
-                resetKey={instanceKey}
-                disabled={fieldsLocked}
-                placeholder="host:port:user:pass или socks5://user:pass@host:port"
-                className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
-              />
-              <button type="button" disabled={fieldsLocked || (!proxyRaw.trim() && !keepingSavedProxy) || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
-                {checkingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />}Проверить
-              </button>
-            </div>
+            {proxyMode === "none" && (
+              <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                Профиль выходит в интернет напрямую через ваше текущее подключение (без прокси).
+              </p>
+            )}
 
-            <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
-              Поддерживает HTTP, HTTPS, SOCKS5, IPv6 и авто-разбор учётных данных. Пароль никогда не передаётся в аргументы Chromium.
-            </p>
-
-            {proxyParseErr && <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">{proxyParseErr}</Callout>}
-
-            {parsedProxy && (
-              <div className="lg-card-muted rounded-[11px] p-3 space-y-2 text-[12px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.03em] text-[var(--text-tertiary)]">Распознанные параметры</span>
-                  <span className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold uppercase bg-[var(--accent-soft)] text-[var(--accent-text)]">{parsedProxy.scheme}</span>
-                </div>
-                <div className="grid grid-cols-2 gap-y-1.5 text-[12px] tabular-nums">
-                  <span className="text-[var(--text-tertiary)]">Хост</span>
-                  <span className="text-right font-mono-tabular text-[var(--text-primary)] truncate">{parsedProxy.host}</span>
-                  <span className="text-[var(--text-tertiary)]">Порт</span>
-                  <span className="text-right font-mono-tabular text-[var(--text-primary)]">{parsedProxy.port}</span>
-                  <span className="text-[var(--text-tertiary)]">Авторизация</span>
-                  <span className="text-right text-[var(--text-primary)] flex items-center justify-end gap-1.5">
-                    {parsedProxy.username || parsedProxy.password || parsedProxy.has_password ? (
-                      <>
-                        <span className="font-mono-tabular truncate max-w-[180px]">
-                          {parsedProxy.username || "—"} :{" "}
-                          {parsedProxy.password
-                            ? (showParsedPwd ? parsedProxy.password : "••••••")
-                            : parsedProxy.has_password
-                              ? "••••••"
-                              : "—"}
-                        </span>
-                        {parsedProxy.password && (
-                          <button type="button" onClick={() => setShowParsedPwd((v) => !v)} className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer" title={showParsedPwd ? "Скрыть пароль" : "Показать пароль"}>
-                            {showParsedPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <span className="text-[var(--text-tertiary)]">Без пароля</span>
-                    )}
-                  </span>
-                </div>
+            {proxyMode === "library" && (
+              <div className="space-y-2.5">
+                {savedProxies.length === 0 ? (
+                  <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                    Библиотека прокси пуста. Добавьте прокси в разделе «Прокси» или переключитесь на «Свой вручную».
+                  </Callout>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={selectedSavedProxyId}
+                        disabled={fieldsLocked}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedSavedProxyId(nextId);
+                          const found = savedProxies.find((x) => x.id === nextId);
+                          setProxyResult(found?.last_check ?? null);
+                          setProxyParseErr(null);
+                        }}
+                        className="hig-input flex-1 min-w-0 rounded-[10px] px-3 py-2 text-[12.5px]"
+                      >
+                        <option value="">Выберите прокси из библиотеки…</option>
+                        {savedProxies.map((px) => {
+                          const flag = px.last_check?.geo?.country_code ? countryCodeToFlag(px.last_check.geo.country_code) : "🔌";
+                          const country = px.last_check?.geo?.country_name || px.last_check?.geo?.country_code || "";
+                          const stLabel = !px.last_check
+                            ? "не проверен"
+                            : px.last_check.status === "working"
+                              ? (px.last_check.rotating ? "ротация" : "OK")
+                              : proxyFailureBadge(px.last_check.failure_reason).short;
+                          return (
+                            <option key={px.id} value={px.id}>
+                              {flag} {px.name}{country ? ` · ${country}` : ""} ({stLabel})
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={fieldsLocked || !selectedSavedProxyId || checkingProxy}
+                        onClick={() => void handleCheckSavedProxy()}
+                        className="lg-btn shrink-0"
+                      >
+                        {checkingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                        Проверить
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+                      IP, порт и учётные данные берутся из зашифрованного хранилища при запуске и никогда не отображаются на экране.
+                    </p>
+                  </>
+                )}
+                {proxyParseErr && <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">{proxyParseErr}</Callout>}
               </div>
             )}
 
-            {(proxyRaw.trim() || parsedProxy) && (
-              <button type="button" onClick={handleClearProxy} className="lg-btn-danger w-full">
-                <Trash2 className="w-3.5 h-3.5" />Убрать прокси (переключить на прямой IP)
-              </button>
+            {proxyMode === "manual" && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">Протокол по умолчанию</span>
+                  <div className="lg-segmented inline-flex items-center h-[24px]">
+                    {(["socks5", "http", "https"] as T.ProxyScheme[]).map((s) => (
+                      <button key={s} type="button" onClick={() => handleSelectScheme(s)} data-active={defaultScheme === s ? "true" : "false"} className="lg-segmented-item h-full px-2.5 text-[10.5px] uppercase">{s}</button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <ProxyInput
+                    value={proxyRaw}
+                    onChange={(next) => { setProxyRaw(next); if (next.trim()) setProxyCleared(false); invalidateProxyCheck(); }}
+                    savedProxy={baselineProxy}
+                    keepingSavedProxy={keepingSavedProxy}
+                    defaultScheme={defaultScheme}
+                    resetKey={instanceKey}
+                    disabled={fieldsLocked}
+                    placeholder="host:port:user:pass или socks5://user:pass@host:port"
+                    className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
+                  />
+                  <button type="button" disabled={fieldsLocked || (!proxyRaw.trim() && !keepingSavedProxy) || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
+                    {checkingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-[var(--accent-text)]" />}Проверить
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+                  Поддерживает HTTP, HTTPS, SOCKS5, IPv6 и авто-разбор учётных данных. Пароль никогда не передаётся в аргументы Chromium.
+                </p>
+
+                {proxyParseErr && <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">{proxyParseErr}</Callout>}
+
+                {parsedProxy && (
+                  <div className="lg-card-muted rounded-[11px] p-3 space-y-2 text-[12px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10.5px] font-semibold uppercase tracking-[0.03em] text-[var(--text-tertiary)]">Распознанные параметры</span>
+                      <span className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold uppercase bg-[var(--accent-soft)] text-[var(--accent-text)]">{parsedProxy.scheme}</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-y-1.5 text-[12px] tabular-nums">
+                      <span className="text-[var(--text-tertiary)]">Хост</span>
+                      <span className="text-right font-mono-tabular text-[var(--text-primary)] truncate">{parsedProxy.host}</span>
+                      <span className="text-[var(--text-tertiary)]">Порт</span>
+                      <span className="text-right font-mono-tabular text-[var(--text-primary)]">{parsedProxy.port}</span>
+                      <span className="text-[var(--text-tertiary)]">Авторизация</span>
+                      <span className="text-right text-[var(--text-primary)] flex items-center justify-end gap-1.5">
+                        {parsedProxy.username || parsedProxy.password || parsedProxy.has_password ? (
+                          <>
+                            <span className="font-mono-tabular truncate max-w-[180px]">
+                              {parsedProxy.username || "—"} :{" "}
+                              {parsedProxy.password
+                                ? (showParsedPwd ? parsedProxy.password : "••••••")
+                                : parsedProxy.has_password
+                                  ? "••••••"
+                                  : "—"}
+                            </span>
+                            {parsedProxy.password && (
+                              <button type="button" onClick={() => setShowParsedPwd((v) => !v)} className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer" title={showParsedPwd ? "Скрыть пароль" : "Показать пароль"}>
+                                {showParsedPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[var(--text-tertiary)]">Без пароля</span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {parsedProxy && !isRedactedSavedProxy(parsedProxy) && !fieldsLocked && (
+                  saveToLibOpen ? (
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={saveToLibName}
+                        onChange={(e) => setSaveToLibName(e.target.value)}
+                        placeholder="Название прокси в библиотеке…"
+                        className="hig-input flex-1 min-w-0 rounded-[9px] px-2.5 py-1.5 text-[12px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingToLib}
+                        onClick={() => void handleSaveManualToLibrary()}
+                        className="lg-btn-tinted shrink-0"
+                      >
+                        {savingToLib ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                        Сохранить
+                      </button>
+                      <button type="button" onClick={() => setSaveToLibOpen(false)} className="lg-btn-icon shrink-0" aria-label="Отмена">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => { setSaveToLibOpen(true); setSaveToLibName(name.trim() ? `${name.trim()} — прокси` : ""); }}
+                      className="lg-btn w-full"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      Сохранить в библиотеку
+                    </button>
+                  )
+                )}
+
+                {(proxyRaw.trim() || parsedProxy) && (
+                  <button type="button" onClick={handleClearProxy} className="lg-btn-danger w-full">
+                    <Trash2 className="w-3.5 h-3.5" />Убрать прокси (переключить на прямой IP)
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
-          {proxyResult && (
+          {proxyMode !== "none" && proxyResult && (
             <ModalProxyDiagnosticCard
               result={proxyResult}
+              hideIp={proxyMode === "library"}
               geoApplied={geoApplied}
               disabledApplyGeo={fieldsLocked || loadingFp || !fingerprint}
               onApplyGeo={handleApplyGeo}
@@ -1530,9 +1782,9 @@ export function ProfileFormModal({
 }
 
 function ModalProxyDiagnosticCard({
-  result, geoApplied, disabledApplyGeo = false, onApplyGeo,
+  result, hideIp = false, geoApplied, disabledApplyGeo = false, onApplyGeo,
 }: {
-  result: T.ProxyCheckResult; geoApplied: boolean; disabledApplyGeo?: boolean; onApplyGeo: () => void;
+  result: T.ProxyCheckResult; hideIp?: boolean; geoApplied: boolean; disabledApplyGeo?: boolean; onApplyGeo: () => void;
 }) {
   if (result.status === "working") {
     return (
@@ -1542,10 +1794,12 @@ function ModalProxyDiagnosticCard({
           {result.rotating && <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--bg-card)] text-[var(--accent-text)]">Ротация IP</span>}
         </div>
         <div className="rounded-[10px] p-3 space-y-1.5 text-[12px] tabular-nums bg-[var(--bg-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[var(--text-tertiary)]">Выходной IP</span>
-            <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">{countryCodeToFlag(result.geo?.country_code)} {result.exit_ip ?? "—"}</span>
-          </div>
+          {!hideIp && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--text-tertiary)]">Выходной IP</span>
+              <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">{countryCodeToFlag(result.geo?.country_code)} {result.exit_ip ?? "—"}</span>
+            </div>
+          )}
           {result.geo && (
             <>
               <div className="flex items-center justify-between gap-2">

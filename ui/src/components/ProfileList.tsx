@@ -2,7 +2,7 @@ import {
   AlertTriangle, AppWindow, Copy, Loader2, Pencil, Pin, Play, Plus, RefreshCw,
   RotateCcw, ShieldCheck, ShieldOff, Square, Star, Trash2,
 } from "lucide-react";
-import type { CloseCleanupPolicy, Profile, ProfileRuntimeView, ViewMode } from "../types";
+import type { CloseCleanupPolicy, Profile, ProfileRuntimeView, SavedProxyView, ViewMode } from "../types";
 import { formatSerial, getProxyCapsule, platformLabel } from "../utils/format";
 import { ConfirmPurgeButton } from "./ConfirmPurgeButton";
 import { ProfileAvatar } from "./ui";
@@ -24,6 +24,7 @@ function getCloseCleanupBadge(policy?: CloseCleanupPolicy | null) {
 
 interface ProfileListProps {
   profiles: Profile[];
+  savedProxiesById?: Record<string, SavedProxyView>;
   runtimeById: Record<string, ProfileRuntimeView>;
   defaultAgentProfileId?: string | null;
   viewMode: ViewMode;
@@ -42,7 +43,7 @@ interface ProfileListProps {
 }
 
 export function ProfileList({
-  profiles, runtimeById, defaultAgentProfileId = null, viewMode, isTrashView, hasActiveFilters,
+  profiles, savedProxiesById = {}, runtimeById, defaultAgentProfileId = null, viewMode, isTrashView, hasActiveFilters,
   onStartProfile, onStopProfile, onFocusProfile, onEditProfile, onCloneProfile,
   onTrashProfile, onRestoreProfile, onPurgeProfile, onResetFilters, onCreateProfile,
 }: ProfileListProps) {
@@ -88,7 +89,7 @@ export function ProfileList({
       rt,
       isRunning: state === "running",
       isBusy: state === "starting" || state === "stopping",
-      proxy: getProxyCapsule(profile),
+      proxy: getProxyCapsule(profile, profile.proxy_id ? savedProxiesById[profile.proxy_id] : null),
       cleanupBadge: getCloseCleanupBadge(profile.close_cleanup),
       isDefaultAgent: !isTrashView && defaultAgentProfileId === profile.id && !profile.block_agent_access,
     };
