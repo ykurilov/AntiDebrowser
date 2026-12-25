@@ -3,6 +3,7 @@
 pub mod cdp;
 pub mod credentials;
 pub use credentials::origin_matches_pattern;
+pub mod device_catalog;
 pub mod extensions;
 pub mod fingerprint;
 pub mod launcher;
