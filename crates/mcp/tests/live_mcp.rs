@@ -124,6 +124,12 @@ const IFRAME_HOST_PAGE_HTML: &str = r#"<!doctype html>
   <div style="margin-top:30px;margin-left:40px;height:140px">
     <iframe id="scaled-frame" src="/iframe-scaled" style="width:420px;height:220px;border:8px solid #555;padding:12px;transform:scale(0.5);transform-origin:0 0"></iframe>
   </div>
+  <div id="hidden-carousel" style="width:160px;height:80px;overflow:hidden"><div style="width:500px;height:400px">Hidden Carousel Content</div></div>
+  <div id="clip-box" style="width:160px;height:80px;overflow:clip"><div style="height:400px">Clipped Content</div></div>
+  <div id="outer-scroller" style="width:200px;height:100px;overflow-y:auto">
+    <div id="hidden-wrapper" style="overflow:hidden;height:60px"><div style="height:300px"><button id="nested-in-hidden-btn" type="button">Nested Hidden Btn</button></div></div>
+    <div style="height:400px">Outer Spacer</div>
+  </div>
 </body></html>"#;
 
 const IFRAME_SCALED_PAGE_HTML: &str = r#"<!doctype html>
@@ -495,6 +501,47 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert!(frame_scroll_y["value"].as_f64().unwrap_or(0.0) > 0.0, "iframe window did not scroll: {frame_scroll_y} / {fscroll}");
     // Reset iframe scroll back to top before clicking Frame Button.
     let _ = mcp.call_json("browser_scroll", json!({ "ref": extract_ref(ftext, "Frame Button"), "direction": "up", "amount": 500 })).await;
+
+    // #25: explicit target with overflow: hidden scrolls programmatically (Y & X),
+    // overflow: clip is NOT scrolled, and ancestor walk still skips overflow: hidden wrappers.
+    let hidden_y = mcp.call_json("browser_scroll", json!({
+        "selector": "#hidden-carousel",
+        "direction": "down",
+        "amount": 120
+    })).await;
+    assert_eq!(hidden_y["mode"], json!("container"), "explicit overflow:hidden target must scroll as container: {hidden_y}");
+    assert!(hidden_y["scroll_y"].as_f64().unwrap_or(0.0) > 0.0, "overflow:hidden container did not scroll Y: {hidden_y}");
+
+    let hidden_x = mcp.call_json("browser_scroll", json!({
+        "selector": "#hidden-carousel",
+        "direction": "right",
+        "amount": 100
+    })).await;
+    assert_eq!(hidden_x["mode"], json!("container"), "explicit overflow:hidden target must scroll X as container: {hidden_x}");
+    assert!(hidden_x["scroll_x"].as_f64().unwrap_or(0.0) > 0.0, "overflow:hidden container did not scroll X: {hidden_x}");
+
+    let clip_scroll = mcp.call_json("browser_scroll", json!({
+        "selector": "#clip-box",
+        "direction": "down",
+        "amount": 120
+    })).await;
+    assert_ne!(clip_scroll["mode"], json!("container"), "overflow:clip target must not be treated as scroll container: {clip_scroll}");
+    let clip_top = mcp.call_json("browser_evaluate", json!({
+        "expression": "document.getElementById('clip-box').scrollTop"
+    })).await;
+    assert_eq!(clip_top["value"].as_f64().unwrap_or(-1.0), 0.0, "overflow:clip container must stay at scrollTop=0: {clip_top}");
+
+    let ancestor_scroll = mcp.call_json("browser_scroll", json!({
+        "selector": "#nested-in-hidden-btn",
+        "direction": "down",
+        "amount": 120
+    })).await;
+    assert_eq!(ancestor_scroll["mode"], json!("container"), "ancestor walk must find outer auto scroller: {ancestor_scroll}");
+    let ancestor_tops = mcp.call_json("browser_evaluate", json!({
+        "expression": "({ wrapper: document.getElementById('hidden-wrapper').scrollTop, outer: document.getElementById('outer-scroller').scrollTop })"
+    })).await;
+    assert_eq!(ancestor_tops["value"]["wrapper"].as_f64().unwrap_or(-1.0), 0.0, "ancestor walk must NOT scroll overflow:hidden wrapper: {ancestor_tops}");
+    assert!(ancestor_tops["value"]["outer"].as_f64().unwrap_or(0.0) > 0.0, "ancestor walk must scroll outer overflow-y:auto container: {ancestor_tops}");
 
     assert_eq!(mcp.call_json("browser_hover", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["hovered"], true);
     assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["clicked"], true);
