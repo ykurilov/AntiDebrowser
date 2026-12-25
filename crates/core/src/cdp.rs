@@ -186,6 +186,52 @@ enum RestoreMode {
     ManualExistingWindow { stabilize_max: Duration },
 }
 
+/// Applies `Emulation.setGeolocationOverride` across all open non-DevTools page targets
+/// on `debug_port` so `navigator.geolocation` returns profile coordinates even on patched
+/// Chromium runtimes where no JS injection is loaded.
+pub async fn apply_geolocation_override_via_cdp(
+    debug_port: u16,
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    timeout: Duration,
+) -> Result<usize, CdpError> {
+    let deadline = Instant::now() + timeout;
+    let mut conn = CdpConnection::connect_port(debug_port, timeout.min(Duration::from_secs(2)), deadline).await?;
+    let targets = conn.call("Target.getTargets", json!({}), None, deadline).await?;
+    let pages = list_non_devtools_pages(&targets);
+    let safe_accuracy = if accuracy.is_finite() && accuracy > 0.0 { accuracy } else { 35.0 };
+    let mut applied = 0usize;
+    for (target_id, _) in pages {
+        let Ok(attached) = conn
+            .call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None, deadline)
+            .await
+        else {
+            continue;
+        };
+        let Some(sid) = attached.get("sessionId").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let set_res = conn
+            .call(
+                "Emulation.setGeolocationOverride",
+                json!({
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "accuracy": safe_accuracy,
+                }),
+                Some(&sid),
+                deadline,
+            )
+            .await;
+        if set_res.is_ok() {
+            applied += 1;
+        }
+        let _ = conn.call("Target.detachFromTarget", json!({ "sessionId": sid }), None, deadline).await;
+    }
+    Ok(applied)
+}
+
 /// Ensures a Chromium instance launched with `--no-startup-window` has background page windows
 /// without stealing OS focus, restoring `saved_session` tabs (up to batch limits, returning any
 /// overflow/interrupted remainder in `pending`) or falling back to a single `about:blank` window.
@@ -1374,7 +1420,6 @@ fn build_credential_fill_js(
     if (userEl && mode !== 'password_only' && u) {{ setVal(userEl, u); usernameFilled = true; }}
     if (pwEl && mode !== 'username_only' && p !== null) {{
       if (!isPwInput(pwEl)) return {{ status: 'password_not_found', error: 'password_not_found: target element is not an <input type="password">' }};
-      pwEl.setAttribute('data-adb-secret-filled', '1');
       setVal(pwEl, p);
       passwordFilled = true;
     }}
@@ -1781,6 +1826,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_geolocation_override_via_cdp_applies_to_open_pages() {
+        let (port, rx) = spawn_mock_cdp("https://example.com/", "https://example.com/", json!({})).await;
+        let applied = apply_geolocation_override_via_cdp(port, 52.52, 13.405, 35.0, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(applied, 1);
+        let sent = rx.await.unwrap();
+        assert!(sent.iter().any(|m| m.contains("\"Emulation.setGeolocationOverride\"") && m.contains("52.52") && m.contains("13.405") && m.contains("35.0")));
+        assert!(sent.iter().any(|m| m.contains("\"Target.detachFromTarget\"")));
+    }
+
+    #[tokio::test]
     async fn audit2_atomic_origin_check_strict_password_input_and_secret_marker() {
         let cred = CredentialRecord {
             id: "c_0123456789ab".into(), profile_id: "p_0123456789ab".into(), label: "Suno".into(),
@@ -1789,7 +1844,7 @@ mod tests {
         };
         let js = build_credential_fill_js(&cred, None, Some("#pw"), false, CredentialFillMode::Both, false).unwrap();
         assert!(js.contains("origin_mismatch"), "JS must include atomic origin check");
-        assert!(js.contains("data-adb-secret-filled"), "JS must mark filled password field");
+        assert!(!js.contains("data-adb-secret-filled"), "JS must NOT leave data-adb-secret-filled DOM marker on page");
         assert!(js.contains("password_not_found"), "JS must reject non-password elements");
         assert!(js.contains("\"host\":\"suno.com\"") && js.contains("\"requiredScheme\":\"https\"") && js.contains("\"requiredPort\":8443"));
         assert!(js.find("origin_mismatch").unwrap() < js.find("setVal").unwrap(), "origin check must run before filling");

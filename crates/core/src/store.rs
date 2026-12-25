@@ -640,8 +640,8 @@ impl Store {
 
     pub fn save_proxy_check(&self, id: &str, result: &ProxyCheckResult) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        require_profile(&conn, &self.vault, id)?;
-        let sanitized = sanitize_proxy_check_for_storage(result);
+        let existing = require_profile(&conn, &self.vault, id)?;
+        let sanitized = prepare_proxy_check_for_storage(existing.last_proxy_check.as_ref(), result);
         let proxy_error = proxy_error_from_check(&sanitized);
         conn.execute(
             "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
@@ -669,7 +669,7 @@ impl Store {
         if profile.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(expected_key.as_str()) {
             return Ok(false);
         }
-        let sanitized = sanitize_proxy_check_for_storage(result);
+        let sanitized = prepare_proxy_check_for_storage(profile.last_proxy_check.as_ref(), result);
         let proxy_error = proxy_error_from_check(&sanitized);
         conn.execute(
             "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
@@ -1065,7 +1065,7 @@ impl Store {
         let conn = self.lock()?;
         let mut existing = fetch_saved_proxy_by_id(&conn, &self.vault, id)?
             .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
-        let sanitized = sanitize_proxy_check_for_storage(result);
+        let sanitized = prepare_proxy_check_for_storage(existing.last_check.as_ref(), result);
         let now = now_ms();
         conn.execute(
             "UPDATE saved_proxies SET last_check_json = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1356,6 +1356,29 @@ fn decrypt_profile_proxy(vault: &Vault, profile: &mut Profile) -> Result<(), Sto
 fn sanitize_proxy_check_for_storage(check: &ProxyCheckResult) -> ProxyCheckResult {
     let mut sanitized = check.clone();
     sanitized.direct_ip = None;
+    sanitized
+}
+
+fn normalized_country_code(check: &ProxyCheckResult) -> Option<String> {
+    check
+        .geo
+        .as_ref()
+        .and_then(|g| g.country_code.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn prepare_proxy_check_for_storage(
+    prev: Option<&ProxyCheckResult>,
+    next: &ProxyCheckResult,
+) -> ProxyCheckResult {
+    let mut sanitized = sanitize_proxy_check_for_storage(next);
+    let prev_cc = prev.and_then(normalized_country_code);
+    let next_cc = normalized_country_code(&sanitized);
+    sanitized.region_changed_from = match (prev_cc, next_cc) {
+        (Some(old_cc), Some(new_cc)) if old_cc != new_cc => Some(old_cc),
+        _ => None,
+    };
     sanitized
 }
 
@@ -2011,7 +2034,7 @@ mod tests {
         ProxySpec { scheme: ProxyScheme::Socks5, host: "de-proxy.example.com".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass1"), has_password: true }
     }
     fn sample_check(exit_ip: &str) -> ProxyCheckResult {
-        ProxyCheckResult { status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(), exit_ip: Some(exit_ip.into()), direct_ip: None, rotating: false, latency_ms: Some(70), geo: None, attempts: vec![], checked_at: 1_700_000_000_000 }
+        ProxyCheckResult { status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(), exit_ip: Some(exit_ip.into()), direct_ip: None, rotating: false, latency_ms: Some(70), geo: None, attempts: vec![], checked_at: 1_700_000_000_000, udp_supported: None, region_changed_from: None }
     }
 
     #[test]
@@ -2341,6 +2364,7 @@ mod tests {
             failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
             diagnostic_message: "Auth failed 407".into(),
             exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None, attempts: vec![], checked_at: 100,
+            udp_supported: None, region_changed_from: None,
         };
         let created = store.create_profile(ProfileCreateInput {
             name: "BadProxy".into(), proxy: Some(sample_proxy()), last_proxy_check: Some(failed_check.clone()), ..Default::default()
@@ -2987,5 +3011,50 @@ mod tests {
         assert_eq!(store.get_profile(&p1.id).unwrap().unwrap().proxy_id, None);
         assert_eq!(store.get_profile(&p2.id).unwrap().unwrap().proxy_id, None);
         assert!(resolve_effective_proxy(&store, &store.get_profile(&p1.id).unwrap().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn region_changed_from_tracks_country_change_and_clears_on_same_country() {
+        let store = Store::open_in_memory().unwrap();
+        let make_geo_check = |ip: &str, cc: &str| ProxyCheckResult {
+            geo: Some(crate::models::GeoIpInfo {
+                ip: ip.into(),
+                country_code: Some(cc.into()),
+                country_name: Some(cc.into()),
+                region: None,
+                city: None,
+                timezone: Some("Europe/Berlin".into()),
+                locale: Some("de".into()),
+                isp: None,
+                latitude: None,
+                longitude: None,
+                source: "test".into(),
+            }),
+            ..sample_check(ip)
+        };
+
+        // 1. Saved proxy: first check DE -> None; second check NL -> Some("DE"); third check NL -> None
+        let saved = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "EU Proxy".into(),
+            spec: sample_proxy(),
+            note: String::new(),
+        }).unwrap();
+        let c1 = store.save_saved_proxy_check(&saved.id, &make_geo_check("1.1.1.1", "de")).unwrap();
+        assert_eq!(c1.last_check.as_ref().unwrap().region_changed_from, None);
+        let c2 = store.save_saved_proxy_check(&saved.id, &make_geo_check("2.2.2.2", "nl")).unwrap();
+        assert_eq!(c2.last_check.as_ref().unwrap().region_changed_from.as_deref(), Some("DE"));
+        let c3 = store.save_saved_proxy_check(&saved.id, &make_geo_check("2.2.2.3", "NL")).unwrap();
+        assert_eq!(c3.last_check.as_ref().unwrap().region_changed_from, None);
+
+        // 2. Inline profile proxy via save_proxy_check_if_matching
+        let prof = store.create_profile(ProfileCreateInput {
+            name: "Inline Geo".into(),
+            proxy: Some(sample_proxy()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        assert!(store.save_proxy_check_if_matching(&prof.id, &sample_proxy(), &make_geo_check("3.3.3.3", "US")).unwrap());
+        assert_eq!(store.get_profile(&prof.id).unwrap().unwrap().last_proxy_check.unwrap().region_changed_from, None);
+        assert!(store.save_proxy_check_if_matching(&prof.id, &sample_proxy(), &make_geo_check("4.4.4.4", "GB")).unwrap());
+        assert_eq!(store.get_profile(&prof.id).unwrap().unwrap().last_proxy_check.unwrap().region_changed_from.as_deref(), Some("US"));
     }
 }

@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import {
-  AlertCircle, CheckCircle2, Eye, Globe, Loader2, Lock, Pencil, Plus,
+  AlertCircle, AlertTriangle, CheckCircle2, Eye, Globe, Loader2, Lock, Pencil, Plus,
   RefreshCw, RotateCcw, Search, ShieldCheck, Trash2, Wifi, X,
 } from "lucide-react";
 import { api, formatError } from "../api/client";
@@ -97,11 +97,19 @@ export function ProxiesWorkspace({
       const updated = await api.checkSavedProxy(proxy.id);
       onSavedProxiesChanged(savedProxies.map((item) => (item.id === updated.id ? updated : item)));
       const st = savedProxyStatusMeta(updated);
-      onNotify(
-        updated.last_check?.status === "working" ? "success" : "warning",
-        `Прокси «${updated.name}»: ${st.label}`,
-        st.location ? `${st.location}${updated.last_check?.latency_ms != null ? ` · ${updated.last_check.latency_ms} мс` : ""}` : updated.last_check?.diagnostic_message,
-      );
+      if (updated.last_check?.region_changed_from) {
+        onNotify(
+          "warning",
+          `Прокси сменил страну: ${updated.last_check.region_changed_from} → ${updated.last_check.geo?.country_code ?? "?"}`,
+          `«${updated.name}»${st.location ? ` · ${st.location}` : ""}`,
+        );
+      } else {
+        onNotify(
+          updated.last_check?.status === "working" ? "success" : "warning",
+          `Прокси «${updated.name}»: ${st.label}`,
+          st.location ? `${st.location}${updated.last_check?.latency_ms != null ? ` · ${updated.last_check.latency_ms} мс` : ""}` : updated.last_check?.diagnostic_message,
+        );
+      }
     } catch (err) {
       onNotify("error", `Не удалось проверить «${proxy.name}»`, formatError(err));
     } finally {
@@ -120,7 +128,16 @@ export function ProxiesWorkspace({
       const updated = await api.checkAllSavedProxies();
       onSavedProxiesChanged(updated);
       const okCount = updated.filter((p) => p.last_check?.status === "working").length;
-      onNotify("success", "Проверка прокси завершена", `Работают: ${okCount} из ${updated.length}`);
+      const changedRegion = updated.filter((p) => Boolean(p.last_check?.region_changed_from));
+      if (changedRegion.length > 0) {
+        const first = changedRegion[0]!;
+        const desc = changedRegion.length === 1
+          ? `«${first.name}»: ${first.last_check?.region_changed_from} → ${first.last_check?.geo?.country_code ?? "?"}`
+          : `Смена страны у ${changedRegion.length} прокси · Работают: ${okCount} из ${updated.length}`;
+        onNotify("warning", "Проверка прокси: обнаружена смена страны", desc);
+      } else {
+        onNotify("success", "Проверка прокси завершена", `Работают: ${okCount} из ${updated.length}`);
+      }
     } catch (err) {
       onNotify("error", "Ошибка массовой проверки прокси", formatError(err));
     } finally {
@@ -249,6 +266,17 @@ export function ProxiesWorkspace({
                           <span className="px-1.5 py-[1px] rounded-md text-[10px] font-semibold uppercase bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                             {proxy.scheme}
                           </span>
+                          {proxy.scheme === "socks5" && proxy.last_check?.udp_supported !== undefined && proxy.last_check?.udp_supported !== null && (
+                            <span className={`px-1.5 py-[1px] rounded-md text-[10px] font-semibold shrink-0 ${proxy.last_check.udp_supported ? "bg-[var(--success-soft)] text-[var(--success-text)]" : "bg-[var(--warning-soft)] text-[var(--warning-text)]"}`}>
+                              {proxy.last_check.udp_supported ? "UDP OK" : "Только TCP"}
+                            </span>
+                          )}
+                          {proxy.last_check?.region_changed_from && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-md text-[10px] font-semibold bg-[var(--warning-soft)] text-[var(--warning-text)] shrink-0">
+                              <AlertTriangle className="w-2.5 h-2.5" />
+                              Страна: {proxy.last_check.region_changed_from} → {proxy.last_check.geo?.country_code ?? "?"}
+                            </span>
+                          )}
                           <span className="font-mono-tabular text-[11.5px] text-[var(--text-tertiary)] shrink-0">
                             {proxy.masked_endpoint}
                           </span>
@@ -457,11 +485,19 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
       const updated = await api.checkSavedProxy(proxy.id);
       onChecked(updated);
       const st = savedProxyStatusMeta(updated);
-      onNotify(
-        updated.last_check?.status === "working" ? "success" : "warning",
-        `Проверка «${updated.name}»: ${st.label}`,
-        st.location ?? updated.last_check?.diagnostic_message,
-      );
+      if (updated.last_check?.region_changed_from) {
+        onNotify(
+          "warning",
+          `Прокси сменил страну: ${updated.last_check.region_changed_from} → ${updated.last_check.geo?.country_code ?? "?"}`,
+          `«${updated.name}»${st.location ? ` · ${st.location}` : ""}`,
+        );
+      } else {
+        onNotify(
+          updated.last_check?.status === "working" ? "success" : "warning",
+          `Проверка «${updated.name}»: ${st.label}`,
+          st.location ?? updated.last_check?.diagnostic_message,
+        );
+      }
     } catch (err) {
       setError(formatError(err));
     } finally {

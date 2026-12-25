@@ -117,6 +117,8 @@ export interface ProxyCheckResult {
   exit_ip: string | null; direct_ip: string | null; rotating: boolean;
   latency_ms: number | null; geo: GeoIpInfo | null;
   attempts: ProxyCheckAttempt[]; checked_at: number;
+  udp_supported?: boolean | null;
+  region_changed_from?: string | null;
 }
 
 export interface ProxyCheckCommandResponse extends ProxyCheckResult {
@@ -129,7 +131,7 @@ export interface GeolocationConfig { latitude: number; longitude: number; accura
 export interface FingerprintConfig {
   seed: number; platform_os: PlatformOs; user_agent: string;
   ua_ch_platform: string; ua_ch_platform_version: string; ua_ch_brands: UaChBrand[];
-  screen_width: number; screen_height: number; avail_width: number; avail_height: number;
+  screen_width: number; screen_height: number; screen_override?: boolean; avail_width: number; avail_height: number;
   device_pixel_ratio: number; color_depth: number;
   webgl_vendor: string; webgl_renderer: string;
   canvas_noise: boolean; audio_noise: boolean; webgl_noise: boolean;

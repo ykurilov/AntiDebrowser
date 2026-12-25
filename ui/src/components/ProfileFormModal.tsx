@@ -8,7 +8,7 @@ import {
 import { api, formatError } from "../api/client";
 import type * as T from "../types";
 import {
-  countryCodeToFlag, formatSerial, formatTimestamp, isMacPlatform, languagesForLocale,
+  countryCodeToFlag, formatSerial, formatTimestamp, hostPlatformOs, isMacPlatform, languagesForLocale,
   platformLabel, proxyFailureBadge, webrtcFullLabel,
 } from "../utils/format";
 import { isRedactedSavedProxy, proxiesEqual, proxyCheckPersistence, proxyInputKey, serializeProxyForInput } from "../utils/proxy";
@@ -95,7 +95,8 @@ export function ProfileFormModal({
 }: ProfileFormModalProps) {
   const isEdit = Boolean(editingProfile);
   const isMac = isMacPlatform();
-  const defaultOs: T.PlatformOs = isMac ? "macos" : "windows";
+  const hostOs: T.PlatformOs = hostPlatformOs();
+  const defaultOs: T.PlatformOs = hostOs;
   const [activeTab, setActiveTab] = useState<T.ProfileModalTab>("general");
 
   const [name, setName] = useState(() => editingProfile?.name ?? "");
@@ -401,6 +402,13 @@ export function ProfileFormModal({
       if (existing) {
         onSavedProxyUpdated?.({ ...existing, last_check: res, updated_at: Date.now() });
       }
+      if (res.region_changed_from) {
+        onNotify?.(
+          "warning",
+          `Прокси сменил страну: ${res.region_changed_from} → ${res.geo?.country_code ?? "?"}`,
+          existing?.name,
+        );
+      }
     } catch (err) {
       if (seq === checkSeqRef.current && mountedRef.current) setProxyParseErr(formatError(err));
     } finally {
@@ -455,6 +463,12 @@ export function ProfileFormModal({
         if (persisted) {
           onProxyCheckPersisted?.(editingProfile.id, baselineProxy, res);
         }
+        if (res.region_changed_from) {
+          onNotify?.(
+            "warning",
+            `Прокси сменил страну: ${res.region_changed_from} → ${res.geo?.country_code ?? "?"}`,
+          );
+        }
         return;
       }
       const spec = await resolveProxy();
@@ -466,6 +480,12 @@ export function ProfileFormModal({
       checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
       if (isSaved && editingProfile && persisted) {
         onProxyCheckPersisted?.(editingProfile.id, spec, res);
+      }
+      if (res.region_changed_from) {
+        onNotify?.(
+          "warning",
+          `Прокси сменил страну: ${res.region_changed_from} → ${res.geo?.country_code ?? "?"}`,
+        );
       }
     } catch (err) {
       if (seq === checkSeqRef.current && mountedRef.current) setProxyParseErr(formatError(err));
@@ -1041,9 +1061,16 @@ export function ProfileFormModal({
           </div>
 
           {isEdit ? (
-            <div className="lg-section-group px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]"><Laptop className="w-3.5 h-3.5" />Операционная система профиля</span>
-              <span className="lg-tone-accent px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold">{platformLabel(platformOs)}</span>
+            <div className="space-y-1.5">
+              <div className="lg-section-group px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]"><Laptop className="w-3.5 h-3.5" />Операционная система профиля</span>
+                <span className="lg-tone-accent px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold">{platformLabel(platformOs)}</span>
+              </div>
+              {platformOs !== hostOs && (
+                <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                  Для максимальной скрытности на строгих сайтах рекомендуем выбирать ОС вашего компьютера — системные шрифты и рендер текста привязаны к ней.
+                </Callout>
+              )}
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -1066,6 +1093,11 @@ export function ProfileFormModal({
                   </button>
                 ))}
               </div>
+              {platformOs !== hostOs && (
+                <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                  Для максимальной скрытности на строгих сайтах рекомендуем выбирать ОС вашего компьютера — системные шрифты и рендер текста привязаны к ней.
+                </Callout>
+              )}
             </div>
           )}
 
@@ -1789,10 +1821,22 @@ function ModalProxyDiagnosticCard({
   if (result.status === "working") {
     return (
       <div className="lg-tone-success rounded-[12px] p-3.5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-[13px] font-semibold"><CheckCircle2 className="w-4 h-4 shrink-0" />Прокси работает</div>
-          {result.rotating && <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--bg-card)] text-[var(--accent-text)]">Ротация IP</span>}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {result.udp_supported !== undefined && result.udp_supported !== null && (
+              <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--bg-card)] ${result.udp_supported ? "text-[var(--success-text)]" : "text-[var(--warning-text)]"}`}>
+                {result.udp_supported ? "UDP OK" : "Только TCP"}
+              </span>
+            )}
+            {result.rotating && <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--bg-card)] text-[var(--accent-text)]">Ротация IP</span>}
+          </div>
         </div>
+        {result.region_changed_from && (
+          <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px] font-medium">
+            Прокси сменил страну: {result.region_changed_from} → {result.geo?.country_code ?? "?"}
+          </Callout>
+        )}
         <div className="rounded-[10px] p-3 space-y-1.5 text-[12px] tabular-nums bg-[var(--bg-card)]">
           {!hideIp && (
             <div className="flex items-center justify-between gap-2">

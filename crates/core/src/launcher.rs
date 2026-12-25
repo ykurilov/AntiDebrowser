@@ -22,9 +22,10 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{
-    capture_fingerprint_via_cdp, ensure_background_window_via_cdp, fetch_cdp_version,
-    graceful_browser_close, raise_browser_window, restore_pending_tabs_in_existing_window,
-    spawn_window_fit_watcher, wait_for_cdp_ready, CdpError,
+    apply_geolocation_override_via_cdp, capture_fingerprint_via_cdp, ensure_background_window_via_cdp,
+    fetch_cdp_version, graceful_browser_close, raise_browser_window,
+    restore_pending_tabs_in_existing_window, spawn_window_fit_watcher, wait_for_cdp_ready,
+    CdpError,
 };
 use crate::extensions::resolve_extension_load_dirs;
 use crate::fingerprint::{
@@ -66,6 +67,7 @@ const TEARDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_CACHE_CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
 const EXTERNAL_EXIT_CONFIRM_TICKS: u32 = 3;
 const GEOIP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+const GEOIP_FRESHNESS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 const DISK_CACHE_SIZE_BYTES: u64 = 20_971_520;
 const EXISTING_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
@@ -154,20 +156,44 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
     should_auto_sync_geoip_with_proxy(profile, profile.proxy.as_ref(), profile.last_proxy_check.as_ref(), options)
 }
 
+fn is_geoip_check_stale(check: Option<&ProxyCheckResult>, now_ms: i64) -> bool {
+    match check {
+        Some(c) if c.checked_at > 0 => now_ms.saturating_sub(c.checked_at) > GEOIP_FRESHNESS_TTL_MS,
+        _ => true,
+    }
+}
+
 fn should_auto_sync_geoip_with_proxy(
     profile: &Profile,
     effective_proxy: Option<&ProxySpec>,
     effective_check: Option<&ProxyCheckResult>,
     options: &LaunchOptions,
 ) -> bool {
+    should_auto_sync_geoip_with_proxy_at(profile, effective_proxy, effective_check, options, Utc::now().timestamp_millis())
+}
+
+fn should_auto_sync_geoip_with_proxy_at(
+    profile: &Profile,
+    effective_proxy: Option<&ProxySpec>,
+    effective_check: Option<&ProxyCheckResult>,
+    options: &LaunchOptions,
+    now_ms: i64,
+) -> bool {
     let Some(proxy) = effective_proxy else { return false };
     if options.sync_geoip { return true; }
     if is_loopback_proxy_host(&proxy.host) { return false; }
-    if effective_check.is_some_and(|c| c.rotating) || !has_non_empty(effective_check.and_then(|c| c.exit_ip.as_deref())) {
+    if effective_check.is_some_and(|c| c.rotating)
+        || !has_non_empty(effective_check.and_then(|c| c.exit_ip.as_deref()))
+        || is_geoip_check_stale(effective_check, now_ms)
+    {
         return true;
     }
     !profile.fingerprint.timezone_manual
         && !has_non_empty(effective_check.and_then(|c| c.geo.as_ref()).and_then(|g| g.timezone.as_deref()))
+}
+
+fn effective_relay_supports_udp(relay_supports_udp: bool, last_check: Option<&ProxyCheckResult>) -> bool {
+    relay_supports_udp && !matches!(last_check.and_then(|c| c.udp_supported), Some(false))
 }
 
 fn should_background_launch(options: &LaunchOptions, effective_headless: bool) -> bool {
@@ -360,17 +386,32 @@ pub fn build_chromium_command_spec(
         needs_background_window_init = true;
     }
     if runtime.capabilities.supports_native_fingerprint_flags {
-        let clamped_cores = profile.fingerprint.hardware_concurrency.clamp(1, host_cores.max(1));
+        let effective_languages = effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
+        let fingerprint_locale = if effective_languages.is_empty() {
+            effective_locale.clone()
+        } else {
+            effective_languages.join(",")
+        };
         args.extend([
             format!("--fingerprint={}", profile.fingerprint.seed),
             format!("--fingerprint-platform={}", profile.fingerprint.platform_os.as_str()),
-            format!("--fingerprint-screen-width={}", profile.fingerprint.screen_width),
-            format!("--fingerprint-screen-height={}", profile.fingerprint.screen_height),
             format!("--fingerprint-timezone={}", profile.fingerprint.timezone),
-            format!("--fingerprint-locale={effective_locale}"),
-            format!("--fingerprint-hardware-concurrency={clamped_cores}"),
-            "--fingerprint-noise".into(),
+            format!("--fingerprint-locale={fingerprint_locale}"),
         ]);
+        if profile.fingerprint.screen_override {
+            let clamped_cores = profile.fingerprint.hardware_concurrency.clamp(1, host_cores.max(1));
+            args.extend([
+                format!("--fingerprint-screen-width={}", profile.fingerprint.screen_width),
+                format!("--fingerprint-screen-height={}", profile.fingerprint.screen_height),
+                format!("--fingerprint-hardware-concurrency={clamped_cores}"),
+            ]);
+        }
+        if profile.fingerprint.canvas_noise
+            || profile.fingerprint.audio_noise
+            || profile.fingerprint.webgl_noise
+        {
+            args.push("--fingerprint-noise".into());
+        }
         // Intentionally omit `--fingerprint-webrtc-ip` (leaks real LAN IP via ICE foundation hash).
         let _ = runtime.capabilities.supports_native_webrtc_ip;
         if runtime.capabilities.supports_native_window_label && !profile.name.trim().is_empty() {
@@ -698,8 +739,16 @@ impl Launcher {
                 }
 
                 let effective_headless = !profile.keep_open && options.headless;
+                let effective_check = if let Some(ref spid) = profile.proxy_id {
+                    self.inner.store.get_saved_proxy(spid).ok().flatten().and_then(|sp| sp.last_check)
+                } else {
+                    profile.last_proxy_check.clone()
+                };
                 let relay_proxy_url = relay.as_ref().map(ProxyRelayHandle::browser_proxy_url);
-                let relay_supports_udp = relay.as_ref().is_some_and(ProxyRelayHandle::supports_udp);
+                let relay_supports_udp = effective_relay_supports_udp(
+                    relay.as_ref().is_some_and(ProxyRelayHandle::supports_udp),
+                    effective_check.as_ref(),
+                );
                 let relay_browser = relay_proxy_url.as_deref().map(|proxy_url| RelayBrowserSpec {
                     proxy_url,
                     supports_udp: relay_supports_udp,
@@ -707,7 +756,16 @@ impl Launcher {
                 let effective_webrtc = effective_webrtc_policy(&profile);
                 let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
                 let effective_languages = effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
-                if let Err(err) = prepare_profile_preferences(&user_data_dir, effective_webrtc, &effective_languages, true, relay.is_some()) {
+                let block_geolocation = profile.block_agent_access
+                    || (relay.is_some() && profile.fingerprint.geolocation.is_none());
+                if let Err(err) = prepare_profile_preferences(
+                    &user_data_dir,
+                    effective_webrtc,
+                    &effective_languages,
+                    true,
+                    relay.is_some(),
+                    block_geolocation,
+                ) {
                     if let Some(r) = relay { r.close(); }
                     self.release_debug_port(debug_port);
                     return Err(LauncherError::Io(err));
@@ -992,7 +1050,7 @@ impl Launcher {
         };
 
         let persisted_pending = if debug_port > 0 {
-            restore_session_after_launch(
+            let pending = restore_session_after_launch(
                 profile_id,
                 debug_port,
                 &user_data_dir,
@@ -1001,7 +1059,26 @@ impl Launcher {
                 profile.close_cleanup.clear_tabs,
                 launch_cancel.clone(),
             )
-            .await
+            .await;
+            if let Some(ref geo) = profile.fingerprint.geolocation {
+                if let Err(err) = apply_geolocation_override_via_cdp(
+                    debug_port,
+                    geo.latitude,
+                    geo.longitude,
+                    geo.accuracy,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        profile_id,
+                        debug_port,
+                        error = %err,
+                        "failed to apply CDP geolocation override after launch"
+                    );
+                }
+            }
+            pending
         } else {
             SavedSession::default()
         };
@@ -2321,10 +2398,16 @@ impl Launcher {
                 }
             }
         }
-        let prev = profile.last_proxy_check.as_ref();
+        let saved_prev = profile
+            .proxy_id
+            .as_deref()
+            .and_then(|spid| self.inner.store.get_saved_proxy(spid).ok().flatten())
+            .and_then(|sp| sp.last_check);
+        let prev = saved_prev.as_ref().or(profile.last_proxy_check.as_ref());
         let rotating = prev.is_some_and(|c| c.rotating);
         let incomplete = prev.is_none_or(|c| !has_non_empty(c.exit_ip.as_deref()) || !has_non_empty(c.geo.as_ref().and_then(|g| g.timezone.as_deref())));
-        if !(explicit_sync || rotating || incomplete) { return; }
+        let stale = is_geoip_check_stale(prev, Utc::now().timestamp_millis());
+        if !(explicit_sync || rotating || incomplete || stale) { return; }
 
         let check = ProxyCheckResult {
             status: ProxyStatus::Working, failure_reason: None,
@@ -2332,6 +2415,8 @@ impl Launcher {
             exit_ip: Some(geo.ip.clone()), direct_ip: None,
             rotating, latency_ms: prev.and_then(|c| c.latency_ms), geo: Some(geo),
             attempts: Vec::new(), checked_at: Utc::now().timestamp_millis(),
+            udp_supported: prev.and_then(|c| c.udp_supported),
+            region_changed_from: None,
         };
         if let Some(ref spid) = profile.proxy_id {
             let _ = self.inner.store.save_saved_proxy_check(spid, &check);
@@ -3010,26 +3095,65 @@ mod tests {
 
         let mut hc = profile.clone();
         hc.fingerprint.hardware_concurrency = 16;
-        let ph = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, socks5_relay, &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
-        assert!(ph.args.contains(&"--headless=new".into()) && ph.args.contains(&"--disable-renderer-backgrounding".into()) && ph.args.contains(&"--fingerprint-noise".into()));
-        assert!(!ph.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !ph.args.contains(&"--restore-last-session".into()));
-        assert!(!ph.args.iter().any(|a| a.starts_with("--fingerprint-webrtc-ip=")));
-        assert!(ph.args.contains(&"--fingerprint-hardware-concurrency=4".into()) && ph.args.contains(&"--aliasmode-window-label=Spec Profile".into()));
+        // Default patched Chromium launch (screen_override = false) MUST NOT override Apostate's
+        // built-in screen/cores catalog with generated values.
+        let ph_default = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9456, socks5_relay, &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
+        assert!(ph_default.args.contains(&"--headless=new".into()) && ph_default.args.contains(&"--disable-renderer-backgrounding".into()) && ph_default.args.contains(&"--fingerprint-noise".into()));
+        assert!(!ph_default.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !ph_default.args.contains(&"--restore-last-session".into()));
+        assert!(!ph_default.args.iter().any(|a| a.starts_with("--fingerprint-webrtc-ip=")));
+        assert!(!ph_default.args.iter().any(|a| a.starts_with("--fingerprint-screen-width=")));
+        assert!(!ph_default.args.iter().any(|a| a.starts_with("--fingerprint-screen-height=")));
+        assert!(!ph_default.args.iter().any(|a| a.starts_with("--fingerprint-hardware-concurrency=")));
+        assert!(ph_default.args.contains(&"--aliasmode-window-label=Spec Profile".into()));
 
-        for (raw_loc, raw_langs, exp_loc, exp_posix, exp_langs) in [
-            ("en-SG", vec!["en-SG", "en"], "en-GB", "en_GB.UTF-8", vec!["en-GB", "en"]),
-            ("de-DE", vec!["de-DE", "de"], "de", "de_DE.UTF-8", vec!["de", "en-US", "en"]),
+        // When all noise toggles are off, --fingerprint-noise is omitted.
+        let mut no_noise = hc.clone();
+        (no_noise.fingerprint.canvas_noise, no_noise.fingerprint.audio_noise, no_noise.fingerprint.webgl_noise) = (false, false, false);
+        let ph_quiet = build_chromium_command_spec(&patched_rt, &no_noise, &user_dir, 9456, socks5_relay, &ext_dirs, false, false, None, 4, false);
+        assert!(!ph_quiet.args.contains(&"--fingerprint-noise".into()));
+        no_noise.fingerprint.webgl_noise = true;
+        let ph_webgl_only = build_chromium_command_spec(&patched_rt, &no_noise, &user_dir, 9456, socks5_relay, &ext_dirs, false, false, None, 4, false);
+        assert!(ph_webgl_only.args.contains(&"--fingerprint-noise".into()));
+
+        // Explicit screen_override = true passes clamped hardware_concurrency and screen dimensions.
+        let mut hc_override = hc.clone();
+        hc_override.fingerprint.screen_override = true;
+        let ph = build_chromium_command_spec(&patched_rt, &hc_override, &user_dir, 9456, socks5_relay, &ext_dirs, true, false, Some("203.0.113.42"), 4, false);
+        assert!(ph.args.contains(&"--fingerprint-hardware-concurrency=4".into()));
+        assert!(ph.args.contains(&format!("--fingerprint-screen-width={}", hc_override.fingerprint.screen_width)));
+        assert!(ph.args.contains(&format!("--fingerprint-screen-height={}", hc_override.fingerprint.screen_height)));
+
+        // SOCKS5 proxy whose last check showed udp_supported == Some(false) must add --disable-quic.
+        let tcp_only_check = ProxyCheckResult {
+            status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
+            exit_ip: Some("198.51.100.1".into()), direct_ip: None, rotating: false, latency_ms: Some(30),
+            geo: None, attempts: vec![], checked_at: Utc::now().timestamp_millis(),
+            udp_supported: Some(false), region_changed_from: None,
+        };
+        assert!(!effective_relay_supports_udp(true, Some(&tcp_only_check)));
+        assert!(effective_relay_supports_udp(true, None));
+        let socks5_no_udp_relay = Some(RelayBrowserSpec {
+            proxy_url: "socks5://127.0.0.1:51234",
+            supports_udp: effective_relay_supports_udp(true, Some(&tcp_only_check)),
+        });
+        let socks5_no_udp_spec = build_chromium_command_spec(&patched_rt, &profile, &user_dir, 9455, socks5_no_udp_relay, &ext_dirs, false, true, None, 8, false);
+        assert!(socks5_no_udp_spec.args.contains(&"--disable-quic".into()));
+
+        for (raw_loc, raw_langs, exp_loc, exp_posix, exp_langs, exp_fp_locale) in [
+            ("en-SG", vec!["en-SG", "en"], "en-GB", "en_GB.UTF-8", vec!["en-GB", "en"], "en-GB,en"),
+            ("de-DE", vec!["de-DE", "de"], "de", "de_DE.UTF-8", vec!["de", "en-US", "en"], "de,en-US,en"),
+            ("ru-RU", vec!["ru-RU", "ru", "en-US", "en"], "ru", "ru_RU.UTF-8", vec!["ru", "en-US", "en"], "ru,en-US,en"),
         ] {
             let mut p = hc.clone();
             p.fingerprint.locale = raw_loc.into();
             p.fingerprint.languages = raw_langs.into_iter().map(str::to_owned).collect();
             let s = build_chromium_command_spec(&patched_rt, &p, &user_dir, 9458, None, &ext_dirs, false, false, None, 8, false);
-            assert!(s.args.contains(&format!("--lang={exp_loc}")) && s.args.contains(&format!("--fingerprint-locale={exp_loc}")));
+            assert!(s.args.contains(&format!("--lang={exp_loc}")) && s.args.contains(&format!("--fingerprint-locale={exp_fp_locale}")));
             assert!(s.env_set.iter().any(|(k, v)| k == "LANG" && v == exp_posix) && s.env_set.iter().any(|(k, v)| k == "LC_ALL" && v == exp_posix));
             assert_eq!(effective_launch_languages(&locale::normalize_chromium_locale(&p.fingerprint.locale), &p.fingerprint.languages), exp_langs);
         }
 
-        let pw = build_chromium_command_spec(&patched_rt, &hc, &user_dir, 9457, None, &ext_dirs, false, false, None, 8, false);
+        let pw = build_chromium_command_spec(&patched_rt, &hc_override, &user_dir, 9457, None, &ext_dirs, false, false, None, 8, false);
         assert!(!pw.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !pw.args.contains(&"--disable-renderer-backgrounding".into()) && pw.args.contains(&"--fingerprint-hardware-concurrency=8".into()));
     }
 
@@ -3227,14 +3351,21 @@ mod tests {
         }, 136, 8).unwrap();
         assert!(should_auto_sync_geoip(&p_ext, &def));
 
+        let now_ms = Utc::now().timestamp_millis();
         let mut p_chk = p_ext.clone();
         p_chk.last_proxy_check = Some(ProxyCheckResult {
             status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(),
             exit_ip: Some("91.64.218.73".into()), direct_ip: None, rotating: false, latency_ms: Some(50),
             geo: Some(GeoIpInfo { ip: "91.64.218.73".into(), country_code: Some("DE".into()), country_name: Some("Germany".into()), region: Some("Berlin".into()), city: Some("Berlin".into()), timezone: Some("Europe/Berlin".into()), locale: Some("de-DE".into()), isp: None, latitude: Some(52.52), longitude: Some(13.405), source: "geojs".into() }),
-            attempts: vec![], checked_at: 1_700_000_000_000,
+            attempts: vec![], checked_at: now_ms, udp_supported: None, region_changed_from: None,
         });
         assert!(!should_auto_sync_geoip(&p_chk, &def) && should_auto_sync_geoip(&p_chk, &exp));
+        // 6-hour freshness TTL for static proxies: <= 6h skips sync, > 6h or unknown checked_at triggers sync
+        assert!(!should_auto_sync_geoip_with_proxy_at(&p_chk, p_chk.proxy.as_ref(), p_chk.last_proxy_check.as_ref(), &def, now_ms + GEOIP_FRESHNESS_TTL_MS - 1_000));
+        assert!(should_auto_sync_geoip_with_proxy_at(&p_chk, p_chk.proxy.as_ref(), p_chk.last_proxy_check.as_ref(), &def, now_ms + GEOIP_FRESHNESS_TTL_MS + 1_000));
+        let mut p_unknown_ts = p_chk.clone();
+        p_unknown_ts.last_proxy_check.as_mut().unwrap().checked_at = 0;
+        assert!(should_auto_sync_geoip(&p_unknown_ts, &def));
         let mut p_rot = p_chk.clone();
         p_rot.last_proxy_check.as_mut().unwrap().rotating = true;
         assert!(should_auto_sync_geoip(&p_rot, &def));
