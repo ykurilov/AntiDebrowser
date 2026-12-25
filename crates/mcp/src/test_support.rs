@@ -404,7 +404,12 @@ fn fake_cdp_replies(
         "DOM.requestNode" => vec![ok(json!({ "nodeId": 99 }))],
         "DOM.describeNode" => {
             let nid = cmd.pointer("/params/nodeId").and_then(Value::as_i64).unwrap_or(42);
-            vec![ok(json!({ "node": { "nodeId": nid, "nodeName": "INPUT", "attributes": ["type", "file"] } }))]
+            let b_nid = match cmd.pointer("/params/objectId").and_then(Value::as_str) {
+                Some("OBJ_SHADOW_FILE") => 99,
+                Some("OBJ_REF_FILE") => 77,
+                _ => nid,
+            };
+            vec![ok(json!({ "node": { "nodeId": nid, "backendNodeId": b_nid, "nodeName": "INPUT", "attributes": ["type", "file"] } }))]
         }
         "Page.captureScreenshot" => vec![ok(json!({ "data": "UE5HREFUQQ==" }))],
         "Page.getFrameTree" => vec![ok(json!({ "frameTree": { "frame": { "id": "F1" } } }))],
@@ -604,34 +609,53 @@ fn fake_cdp_replies(
                 };
                 return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
             }
-            if options.text_fill_mismatch && expr.contains("setVal") {
-                let val = if expr.contains("field value mismatch") {
-                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": false, "expected": "12,5", "actual": "", "error": "field value mismatch: expected \"12,5\", got \"\"" }])
+            if expr.contains("__adbFieldInspect") {
+                let val = if options.radio_fill_returns_unchecked {
+                    json!({ "found": true, "kind": "radio", "matched": true, "alreadyChecked": false, "rect": { "left": 10.0, "top": 10.0, "width": 20.0, "height": 20.0 }, "radioValue": "0" })
+                } else if options.text_fill_mismatch {
+                    json!({ "found": true, "kind": "text", "currentValue": "", "rect": { "left": 10.0, "top": 10.0, "width": 120.0, "height": 30.0 } })
                 } else {
-                    json!([{ "index": 0, "selector": "#amount", "kind": "text", "ok": true }])
+                    json!({ "found": true, "kind": "text", "currentValue": "", "rect": { "left": 10.0, "top": 10.0, "width": 120.0, "height": 30.0 } })
                 };
                 return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
             }
-            if options.radio_fill_returns_unchecked && expr.contains("parseBool") {
-                return vec![ok(json!({ "result": { "type": "object", "value": [
-                    { "index": 0, "selector": "input[name=\"tier\"][value=\"0\"]", "kind": "radio", "ok": false, "checked": false, "error": "radio input is not checked" }
-                ] } }))];
+            if expr.contains("__adbFieldVerify") {
+                let val = if options.radio_fill_returns_unchecked {
+                    json!({ "ok": false, "checked": false, "value": "0", "error": "radio input is not checked" })
+                } else if options.text_fill_mismatch {
+                    json!({ "ok": false, "expected": "12,5", "actual": "", "error": "field value mismatch: expected \"12,5\", got \"\"" })
+                } else {
+                    json!({ "ok": true, "checked": true, "value": "ok" })
+                };
+                return vec![ok(json!({ "result": { "type": "object", "value": val } }))];
             }
-            if options.shadow_only_file_input && expr.contains("input[type=\\\"file\\\"]") {
-                if cmd.pointer("/params/returnByValue").and_then(Value::as_bool) == Some(false) {
-                    return vec![ok(json!({ "result": { "type": "object", "objectId": "OBJ_SHADOW_FILE" } }))];
-                }
+            if cmd.pointer("/params/returnByValue").and_then(Value::as_bool) == Some(false) {
+                let obj_id = if options.shadow_only_file_input && expr.contains("input[type=\\\"file\\\"]") {
+                    "OBJ_SHADOW_FILE"
+                } else if expr.contains("\"ref\"") {
+                    "OBJ_REF_FILE"
+                } else {
+                    "OBJ_FILE_NODE"
+                };
+                return vec![ok(json!({ "result": { "type": "object", "objectId": obj_id } }))];
+            }
+            if expr.contains("querySelectorAllDeep") && expr.contains(".length") {
                 return vec![ok(json!({ "result": { "type": "number", "value": 1 } }))];
             }
             let st = page.lock().unwrap();
-            if cmd.pointer("/params/contextId").and_then(Value::as_i64) == Some(77) {
+            if expr.contains("findAnchor") {
                 let value = st.blank_link_probe_result.clone().unwrap_or_else(|| json!({ "intercept": false }));
                 return vec![ok(json!({ "result": { "type": "object", "value": value } }))];
             }
             let cur_url = st.targets.iter().find(|(t, _, _)| t == sid_to_tid(sid)).map_or("https://fake.test/", |(_, _, u)| u.as_str());
             let value = if expr == "document.readyState" { json!(if st.loaded { "complete" } else { "loading" }) }
+                else if expr.contains("globalThis.__adbRefs") && expr.contains("refsCount") {
+                    json!({ "url": cur_url, "title": st.title, "refsCount": 1, "snapshot": format!("Page: {}\nURL: {}\n---\n- button \"OK\" [ref=e1]", st.title, cur_url) })
+                }
                 else if expr.contains("window.location.href") { json!({ "url": cur_url, "title": st.title }) }
-                else if expr.contains("getBoundingClientRect") { json!({ "found": true, "visible": true, "x": 100.0, "y": 100.0, "tag": "button" }) }
+                else if expr.contains("getBoundingClientRect") { json!({ "found": true, "visible": true, "left": 60.0, "top": 80.0, "width": 80.0, "height": 40.0, "x": 100.0, "y": 100.0, "tag": "button" }) }
+                else if expr.contains("findOpt") { json!({ "found": true, "isSelect": true, "matchedValues": ["A"], "matchedLabels": ["A"] }) }
+                else if expr.contains("mode: 'into_view'") { json!({ "found": true, "mode": "window", "scroll_x": 0, "scroll_y": 600 }) }
                 else { json!(true) };
             vec![ok(json!({ "result": { "type": "object", "value": value } }))]
         }
