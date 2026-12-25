@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::models::{ProxyFailureReason, ProxySpec};
 use crate::proxy::ip::strip_brackets;
+use crate::proxy::relay::{is_forbidden_relay_target, is_loopback_host};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Socks5Error {
@@ -292,6 +293,10 @@ pub async fn open_socks5_udp_associate(
                     .map_err(|_| Socks5Error::ProtocolError("invalid UTF-8 in UDP ASSOCIATE bind domain".into()))?;
                 let ip = if let Ok(parsed) = strip_brackets(domain).parse::<IpAddr>() {
                     parsed
+                } else if !is_loopback_host(&proxy.host) {
+                    return Err(Socks5Error::ProtocolError(
+                        "remote SOCKS5 UDP ASSOCIATE returned domain BND.ADDR (refusing local DNS resolution)".into(),
+                    ));
                 } else {
                     tokio::net::lookup_host((domain, port))
                         .await
@@ -315,6 +320,12 @@ pub async fn open_socks5_udp_associate(
         } else {
             bnd_ip
         };
+
+        if !is_loopback_host(&proxy.host) && is_forbidden_relay_target(&effective_ip.to_string()) {
+            return Err(Socks5Error::ProtocolError(format!(
+                "upstream SOCKS5 UDP ASSOCIATE returned forbidden BND.ADDR ({effective_ip})"
+            )));
+        }
 
         Ok((stream, SocketAddr::new(effective_ip, bnd_port)))
     })

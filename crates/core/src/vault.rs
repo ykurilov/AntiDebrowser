@@ -89,6 +89,7 @@ impl Vault {
 
     /// Opens or initializes the vault master key for `data_dir` (`None` = in-memory DB).
     pub fn open(data_dir: Option<&Path>) -> Result<Self, VaultError> {
+        #[cfg(any(test, debug_assertions))]
         if let Ok(raw) = std::env::var(VAULT_TEST_KEY_ENV) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -240,6 +241,7 @@ impl Vault {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 fn derive_test_key(raw: &str) -> [u8; KEY_LEN] {
     if raw.len() == KEY_LEN * 2 {
         if let Some(decoded) = decode_hex_32(raw) {
@@ -252,6 +254,7 @@ fn derive_test_key(raw: &str) -> [u8; KEY_LEN] {
     key
 }
 
+#[cfg(any(test, debug_assertions))]
 fn decode_hex_32(s: &str) -> Option<[u8; KEY_LEN]> {
     let bytes = s.as_bytes();
     if bytes.len() != KEY_LEN * 2 {

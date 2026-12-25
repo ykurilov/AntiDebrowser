@@ -65,15 +65,15 @@ const CLOSE_CLEANUP_SITE_STORAGE_PATHS: &[&str] = &[
 ];
 
 const CLOSE_CLEANUP_PRIVACY_SQLITE: &[&str] = &[
-    "Default/Login Data", "Default/Login Data For Account", "Default/Web Data",
     "Default/SharedStorage", "Default/InterestGroups", "Default/PrivateAggregation",
     "Default/Attribution", "Default/BrowsingTopicsSiteData",
 ];
 const CLOSE_CLEANUP_PRIVACY_DEFAULT_PREFIXES: &[&str] = &[
-    "Login Data", "Web Data", "SharedStorage", "InterestGroups",
+    "SharedStorage", "InterestGroups",
     "PrivateAggregation", "Attribution", "BrowsingTopicsSiteData",
 ];
 const CLOSE_CLEANUP_PRIVACY_PATHS: &[&str] = &["Crashpad"];
+pub const GEO_BLOCKED_MARKER_FILENAME: &str = ".antidebrowser-geo-blocked";
 
 const PREFS_HISTORY_EXCEPTION_KEYS: &[&str] = &[
     "site_engagement", "media_engagement", "app_banner", "client_hints",
@@ -208,19 +208,24 @@ pub fn prepare_profile_preferences(
         ensure_nested_object(&mut root, "dns_over_https")
             .insert("mode".to_owned(), Value::String("off".to_owned()));
     }
+    let geo_marker = user_data_dir.join(GEO_BLOCKED_MARKER_FILENAME);
     if block_geolocation {
         let profile_obj = ensure_nested_object(&mut root, "profile");
         let defaults = ensure_nested_object(profile_obj, "default_content_setting_values");
         defaults.insert("geolocation".to_owned(), Value::Number(2.into()));
-    } else if let Some(defaults) = root
-        .get_mut("profile")
-        .and_then(Value::as_object_mut)
-        .and_then(|p| p.get_mut("default_content_setting_values"))
-        .and_then(Value::as_object_mut)
-    {
-        if defaults.get("geolocation").and_then(Value::as_i64) == Some(2) {
-            defaults.remove("geolocation");
+        write_file_atomic(&geo_marker, b"1")?;
+    } else if geo_marker.is_file() {
+        if let Some(defaults) = root
+            .get_mut("profile")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("default_content_setting_values"))
+            .and_then(Value::as_object_mut)
+        {
+            if defaults.get("geolocation").and_then(Value::as_i64) == Some(2) {
+                defaults.remove("geolocation");
+            }
         }
+        remove_path_strict(&geo_marker)?;
     }
     write_file_atomic(&prefs_path, &serialize_prefs(&root)?)
 }
@@ -555,13 +560,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&secure).unwrap(), secure_raw);
 
         // Blocking real geolocation writes profile.default_content_setting_values.geolocation = 2
-        // and clears it back when block_geolocation becomes false.
+        // plus marker file, and clears it back when block_geolocation becomes false.
         prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, true).unwrap();
         let blocked = read_json(&target);
         assert_eq!(blocked["profile"]["default_content_setting_values"]["geolocation"], serde_json::json!(2));
+        assert!(tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).is_file());
         prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, false).unwrap();
         let unblocked = read_json(&target);
         assert!(unblocked["profile"]["default_content_setting_values"].get("geolocation").is_none());
+        assert!(!tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).exists());
+
+        // User-set geolocation = 2 (without AntiDebrowser marker) must NEVER be cleared!
+        let mut manual_prefs = read_json(&target);
+        manual_prefs["profile"]["default_content_setting_values"]["geolocation"] = serde_json::json!(2);
+        fs::write(&target, serde_json::to_vec(&manual_prefs).unwrap()).unwrap();
+        prepare_profile_preferences(tmp.path(), WebRtcPolicy::DisableNonProxiedUdp, &["en-US".into(), "en".into()], true, true, false).unwrap();
+        let preserved = read_json(&target);
+        assert_eq!(
+            preserved["profile"]["default_content_setting_values"]["geolocation"],
+            serde_json::json!(2),
+            "manual user geolocation=2 must be preserved when marker file is absent"
+        );
     }
 
     #[test]
@@ -727,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn sec_close_cleanup_removes_login_web_privacy_sandbox_and_crashpad() {
+    fn sec_close_cleanup_removes_privacy_sandbox_and_crashpad_but_preserves_passwords_and_web_data() {
         for (label, policy) in [
             ("history", CloseCleanupPolicy { clear_history: true, ..Default::default() }),
             ("cookies", CloseCleanupPolicy { clear_cookies: true, ..Default::default() }),
@@ -735,15 +754,17 @@ mod tests {
         ] {
             let tmp = TempDirGuard::new(&format!("sec-privacy-{label}"));
             let root = tmp.path();
-            let targets = [
+            let preserved_passwords = [
                 "Default/Login Data", "Default/Login Data-journal",
                 "Default/Login Data For Account", "Default/Web Data", "Default/Web Data-wal",
+            ];
+            let targets = [
                 "Default/SharedStorage", "Default/SharedStorage-shm",
                 "Default/InterestGroups", "Default/PrivateAggregation",
                 "Default/Attribution", "Default/Attribution Reporting",
                 "Default/BrowsingTopicsSiteData", "Crashpad/completed/dump.dmp",
             ];
-            for rel in targets {
+            for rel in preserved_passwords.iter().chain(targets.iter()) {
                 touch(root, rel, b"sensitive");
             }
             touch(root, "Default/Preferences", b"{}");
@@ -751,6 +772,12 @@ mod tests {
             assert!(errs.is_empty(), "{label}: {errs:?}");
             for rel in targets {
                 assert!(!root.join(rel).exists(), "{label}: expected {rel} to be removed");
+            }
+            for rel in preserved_passwords {
+                assert!(
+                    root.join(rel).is_file(),
+                    "{label}: expected saved passwords / autofill file {rel} to be PRESERVED"
+                );
             }
             assert!(!root.join("Crashpad").exists(), "{label}: Crashpad dir must be removed");
             assert!(root.join("Default/Preferences").is_file());

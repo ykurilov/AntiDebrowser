@@ -84,6 +84,46 @@ pub struct ProfileListFilter {
     pub include_trashed: bool,
 }
 
+const DECRYPT_PASSWORD_ERROR_MSG: &str = "Не удалось расшифровать пароль — введите его заново";
+const DELETED_SAVED_PROXY_ERROR_MSG: &str =
+    "Привязанный прокси удалён из библиотеки — выберите новый или очистите ошибку для прямого подключения";
+
+/// Replaces occurrences of `proxy_host` (case-insensitive) in diagnostic strings with `<proxy>`
+/// so hidden proxy addresses never leak into WebView via DNS/connection error messages.
+pub fn redact_proxy_host_in_check(check: &mut ProxyCheckResult, proxy_host: &str) {
+    let host = proxy_host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return;
+    }
+    check.diagnostic_message = replace_case_insensitive(&check.diagnostic_message, host, "<proxy>");
+    for attempt in &mut check.attempts {
+        if let Some(ref detail) = attempt.error_detail {
+            attempt.error_detail = Some(replace_case_insensitive(detail, host, "<proxy>"));
+        }
+    }
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_owned();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_hay.contains(&lower_needle) {
+        return haystack.to_owned();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut start = 0usize;
+    while let Some(pos) = lower_hay[start..].find(&lower_needle) {
+        let abs = start + pos;
+        out.push_str(&haystack[start..abs]);
+        out.push_str(replacement);
+        start = abs + lower_needle.len();
+    }
+    out.push_str(&haystack[start..]);
+    out
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     vault: Vault,
@@ -311,7 +351,18 @@ impl Store {
                 }
                 Err(err) => return Err(StoreError::Sqlite(err)),
             };
-            decrypt_profile_proxy(&self.vault, &mut p)?;
+            if let Err(err) = decrypt_profile_proxy(&self.vault, &mut p) {
+                tracing::warn!(
+                    profile_id = %p.id,
+                    error = %err,
+                    "failed to decrypt profile proxy password; returning degraded profile"
+                );
+                if let Some(ref mut px) = p.proxy {
+                    px.password = RedactedString::default();
+                    px.has_password = false;
+                }
+                p.proxy_error = Some(DECRYPT_PASSWORD_ERROR_MSG.to_owned());
+            }
             if tag_lower.as_ref().is_some_and(|tag| !p.tags.iter().any(|t| t.to_lowercase() == *tag)) {
                 continue;
             }
@@ -929,7 +980,34 @@ impl Store {
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for (mut proxy, usage_count) in rows {
-            decrypt_saved_proxy(&self.vault, &mut proxy)?;
+            if let Err(err) = decrypt_saved_proxy(&self.vault, &mut proxy) {
+                tracing::warn!(
+                    proxy_id = %proxy.id,
+                    error = %err,
+                    "failed to decrypt saved proxy password; returning degraded proxy"
+                );
+                proxy.spec.password = RedactedString::default();
+                proxy.spec.has_password = false;
+                if let Some(ref mut chk) = proxy.last_check {
+                    chk.diagnostic_message = DECRYPT_PASSWORD_ERROR_MSG.to_owned();
+                } else {
+                    proxy.last_check = Some(ProxyCheckResult {
+                        status: ProxyStatus::Failed,
+                        failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
+                        diagnostic_message: DECRYPT_PASSWORD_ERROR_MSG.to_owned(),
+                        exit_ip: None,
+                        direct_ip: None,
+                        rotating: false,
+                        latency_ms: None,
+                        geo: None,
+                        attempts: Vec::new(),
+                        checked_at: 0,
+                        udp_supported: None,
+                        region_changed_from: None,
+                        last_known_country_code: None,
+                    });
+                }
+            }
             out.push(proxy.to_view(usage_count));
         }
         Ok(out)
@@ -1052,10 +1130,53 @@ impl Store {
         let mut conn = self.lock()?;
         let now = now_ms();
         let tx = conn.transaction()?;
-        let affected = tx.execute(
-            "UPDATE profiles SET proxy_id = NULL, updated_at = ?2 WHERE proxy_id = ?1",
-            params![id, now],
-        )?;
+
+        let affected_profiles: Vec<Profile> = {
+            let sql = format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE proxy_id = ?1");
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params![id], row_to_profile)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
+
+        let sys_tz = crate::locale::system_timezone();
+        let sys_locale = crate::locale::locale_for_country_or_tz(None, Some(&sys_tz));
+        let sys_languages = crate::locale::languages_for_locale(&sys_locale);
+
+        for mut p in affected_profiles.iter().cloned() {
+            if !p.fingerprint.timezone_manual {
+                p.fingerprint.timezone = sys_tz.clone();
+                p.fingerprint.locale = sys_locale.clone();
+                p.fingerprint.languages = sys_languages.clone();
+                if !p.fingerprint.geolocation.as_ref().is_some_and(|g| g.manual) {
+                    p.fingerprint.geolocation = geolocation_for_timezone(p.fingerprint.seed, &sys_tz);
+                }
+            }
+            tx.execute(
+                "UPDATE profiles SET
+                    proxy_id = NULL,
+                    last_proxy_check_json = NULL,
+                    proxy_error = ?2,
+                    locale = ?3,
+                    timezone = ?4,
+                    fingerprint_json = ?5,
+                    updated_at = ?6
+                 WHERE id = ?1",
+                params![
+                    &p.id,
+                    DELETED_SAVED_PROXY_ERROR_MSG,
+                    &p.fingerprint.locale,
+                    &p.fingerprint.timezone,
+                    serde_json::to_string(&p.fingerprint)?,
+                    now,
+                ],
+            )?;
+        }
+
+        let affected = affected_profiles.len();
         let deleted = tx.execute("DELETE FROM saved_proxies WHERE id = ?1", params![id])? > 0;
         tx.commit()?;
         Ok(DeleteSavedProxyResult { deleted, affected_profiles: affected })
@@ -1065,7 +1186,8 @@ impl Store {
         let conn = self.lock()?;
         let mut existing = fetch_saved_proxy_by_id(&conn, &self.vault, id)?
             .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{id}'")))?;
-        let sanitized = prepare_proxy_check_for_storage(existing.last_check.as_ref(), result);
+        let mut sanitized = prepare_proxy_check_for_storage(existing.last_check.as_ref(), result);
+        redact_proxy_host_in_check(&mut sanitized, &existing.spec.host);
         let now = now_ms();
         conn.execute(
             "UPDATE saved_proxies SET last_check_json = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1075,6 +1197,35 @@ impl Store {
         existing.updated_at = now;
         let usage = saved_proxy_usage_count(&conn, &existing.id)?;
         Ok(existing.to_view(usage))
+    }
+
+    /// Saves `result` for saved proxy `id` ONLY if its current `ProxySpec` still matches `expected_spec`
+    /// (preventing stale background GeoIP checks from overwriting a newly edited proxy).
+    pub fn save_saved_proxy_check_if_matching(
+        &self,
+        id: &str,
+        expected_spec: &ProxySpec,
+        result: &ProxyCheckResult,
+    ) -> Result<Option<SavedProxyView>, StoreError> {
+        let expected_key = proxy_identity_key(expected_spec);
+        let conn = self.lock()?;
+        let Some(mut existing) = fetch_saved_proxy_by_id(&conn, &self.vault, id)? else {
+            return Ok(None);
+        };
+        if proxy_identity_key(&existing.spec) != expected_key {
+            return Ok(None);
+        }
+        let mut sanitized = prepare_proxy_check_for_storage(existing.last_check.as_ref(), result);
+        redact_proxy_host_in_check(&mut sanitized, &existing.spec.host);
+        let now = now_ms();
+        conn.execute(
+            "UPDATE saved_proxies SET last_check_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, serde_json::to_string(&sanitized)?, now],
+        )?;
+        existing.last_check = Some(sanitized);
+        existing.updated_at = now;
+        let usage = saved_proxy_usage_count(&conn, &existing.id)?;
+        Ok(Some(existing.to_view(usage)))
     }
 
     pub fn resolve_effective_proxy(&self, profile: &Profile) -> Result<Option<ProxySpec>, StoreError> {
@@ -1373,12 +1524,27 @@ fn prepare_proxy_check_for_storage(
     next: &ProxyCheckResult,
 ) -> ProxyCheckResult {
     let mut sanitized = sanitize_proxy_check_for_storage(next);
-    let prev_cc = prev.and_then(normalized_country_code);
+    let prev_last_cc = prev.and_then(|p| {
+        p.last_known_country_code
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| normalized_country_code(p))
+    });
     let next_cc = normalized_country_code(&sanitized);
-    sanitized.region_changed_from = match (prev_cc, next_cc) {
-        (Some(old_cc), Some(new_cc)) if old_cc != new_cc => Some(old_cc),
-        _ => None,
-    };
+    match next_cc {
+        Some(new_cc) => {
+            sanitized.region_changed_from = match prev_last_cc {
+                Some(old_cc) if old_cc != new_cc => Some(old_cc),
+                _ => None,
+            };
+            sanitized.last_known_country_code = Some(new_cc);
+        }
+        None => {
+            sanitized.region_changed_from = None;
+            sanitized.last_known_country_code = prev_last_cc;
+        }
+    }
     sanitized
 }
 
@@ -2034,7 +2200,7 @@ mod tests {
         ProxySpec { scheme: ProxyScheme::Socks5, host: "de-proxy.example.com".into(), port: 1080, username: "user1".into(), password: RedactedString::new("pass1"), has_password: true }
     }
     fn sample_check(exit_ip: &str) -> ProxyCheckResult {
-        ProxyCheckResult { status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(), exit_ip: Some(exit_ip.into()), direct_ip: None, rotating: false, latency_ms: Some(70), geo: None, attempts: vec![], checked_at: 1_700_000_000_000, udp_supported: None, region_changed_from: None }
+        ProxyCheckResult { status: ProxyStatus::Working, failure_reason: None, diagnostic_message: "OK".into(), exit_ip: Some(exit_ip.into()), direct_ip: None, rotating: false, latency_ms: Some(70), geo: None, attempts: vec![], checked_at: 1_700_000_000_000, udp_supported: None, region_changed_from: None, last_known_country_code: None }
     }
 
     #[test]
@@ -2364,7 +2530,7 @@ mod tests {
             failure_reason: Some(crate::models::ProxyFailureReason::AuthenticationFailed),
             diagnostic_message: "Auth failed 407".into(),
             exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None, attempts: vec![], checked_at: 100,
-            udp_supported: None, region_changed_from: None,
+            udp_supported: None, region_changed_from: None, last_known_country_code: None,
         };
         let created = store.create_profile(ProfileCreateInput {
             name: "BadProxy".into(), proxy: Some(sample_proxy()), last_proxy_check: Some(failed_check.clone()), ..Default::default()
@@ -3056,5 +3222,124 @@ mod tests {
         assert_eq!(store.get_profile(&prof.id).unwrap().unwrap().last_proxy_check.unwrap().region_changed_from, None);
         assert!(store.save_proxy_check_if_matching(&prof.id, &sample_proxy(), &make_geo_check("4.4.4.4", "GB")).unwrap());
         assert_eq!(store.get_profile(&prof.id).unwrap().unwrap().last_proxy_check.unwrap().region_changed_from.as_deref(), Some("US"));
+    }
+
+    #[test]
+    fn audit9_resilient_list_on_vault_error_and_delete_saved_proxy_and_country_survival() {
+        let store = Store::open_in_memory().unwrap();
+
+        // #4: Corrupted encrypted password on one profile and one saved proxy must NOT break list_profiles / list_saved_proxies
+        let good_prof = store.create_profile(ProfileCreateInput {
+            name: "Good Profile".into(),
+            proxy: Some(sample_proxy()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let bad_prof = store.create_profile(ProfileCreateInput {
+            name: "Bad Vault Profile".into(),
+            proxy: Some(sample_proxy()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let good_sp = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "Good Proxy".into(),
+            spec: sample_proxy(),
+            note: String::new(),
+        }).unwrap();
+        let bad_sp = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "Bad Vault Proxy".into(),
+            spec: sample_proxy(),
+            note: String::new(),
+        }).unwrap();
+
+        // Corrupt ciphertext in DB directly for bad_prof and bad_sp
+        {
+            let conn = store.lock().unwrap();
+            let corrupt_proxy_json = serde_json::to_string(&ProxySpec {
+                password: RedactedString::new("enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ..sample_proxy()
+            }).unwrap();
+            conn.execute("UPDATE profiles SET proxy_json = ?2 WHERE id = ?1", params![&bad_prof.id, &corrupt_proxy_json]).unwrap();
+            conn.execute("UPDATE saved_proxies SET password = ?2 WHERE id = ?1", params![&bad_sp.id, "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]).unwrap();
+        }
+
+        let profiles = store.list_profiles(&ProfileListFilter::default()).unwrap();
+        assert_eq!(profiles.len(), 2);
+        let p_bad = profiles.iter().find(|p| p.id == bad_prof.id).unwrap();
+        assert_eq!(p_bad.proxy_error.as_deref(), Some(DECRYPT_PASSWORD_ERROR_MSG));
+        assert!(!p_bad.proxy.as_ref().unwrap().has_password);
+        assert!(p_bad.proxy.as_ref().unwrap().password.is_empty());
+        assert!(profiles.iter().any(|p| p.id == good_prof.id && p.proxy_error.is_none()));
+
+        let proxies = store.list_saved_proxies().unwrap();
+        assert_eq!(proxies.len(), 2);
+        let sp_bad = proxies.iter().find(|p| p.id == bad_sp.id).unwrap();
+        assert_eq!(sp_bad.last_check.as_ref().unwrap().diagnostic_message, DECRYPT_PASSWORD_ERROR_MSG);
+
+        // #19 + #15 + #14: last_known_country_code survives a failed check without geo,
+        // host is redacted in saved diagnostic_message/error_detail, and save_saved_proxy_check_if_matching checks spec identity.
+        let de_check = ProxyCheckResult {
+            geo: Some(crate::models::GeoIpInfo {
+                ip: "1.1.1.1".into(), country_code: Some("DE".into()), country_name: Some("Germany".into()),
+                region: None, city: None, timezone: Some("Europe/Berlin".into()), locale: Some("de".into()),
+                isp: None, latitude: None, longitude: None, source: "test".into(),
+            }),
+            ..sample_check("1.1.1.1")
+        };
+        let _ = store.save_saved_proxy_check_if_matching(&good_sp.id, &sample_proxy(), &de_check).unwrap().unwrap();
+        let wrong_spec = ProxySpec { host: "different.example.com".into(), ..sample_proxy() };
+        assert!(store.save_saved_proxy_check_if_matching(&good_sp.id, &wrong_spec, &de_check).unwrap().is_none());
+
+        let failed_with_host = ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(crate::models::ProxyFailureReason::DnsFailed),
+            diagnostic_message: "DNS failed for de-proxy.example.com:1080".into(),
+            exit_ip: None, direct_ip: None, rotating: false, latency_ms: None, geo: None,
+            attempts: vec![crate::models::ProxyCheckAttempt {
+                ok: false, exit_ip: None, latency_ms: None,
+                failure_reason: Some(crate::models::ProxyFailureReason::DnsFailed),
+                http_status: None,
+                error_detail: Some("lookup DE-PROXY.EXAMPLE.COM failed".into()),
+            }],
+            checked_at: 200, udp_supported: None, region_changed_from: None, last_known_country_code: None,
+        };
+        let after_fail = store.save_saved_proxy_check(&good_sp.id, &failed_with_host).unwrap();
+        let fail_chk = after_fail.last_check.as_ref().unwrap();
+        assert_eq!(fail_chk.last_known_country_code.as_deref(), Some("DE"));
+        assert!(!fail_chk.diagnostic_message.to_lowercase().contains("de-proxy.example.com"));
+        assert!(fail_chk.diagnostic_message.contains("<proxy>"));
+        assert!(!fail_chk.attempts[0].error_detail.as_ref().unwrap().to_lowercase().contains("de-proxy.example.com"));
+
+        let nl_check = ProxyCheckResult {
+            geo: Some(crate::models::GeoIpInfo {
+                ip: "2.2.2.2".into(), country_code: Some("NL".into()), country_name: Some("Netherlands".into()),
+                region: None, city: None, timezone: Some("Europe/Amsterdam".into()), locale: Some("nl".into()),
+                isp: None, latitude: None, longitude: None, source: "test".into(),
+            }),
+            ..sample_check("2.2.2.2")
+        };
+        let after_nl = store.save_saved_proxy_check(&good_sp.id, &nl_check).unwrap();
+        assert_eq!(after_nl.last_check.as_ref().unwrap().region_changed_from.as_deref(), Some("DE"));
+        assert_eq!(after_nl.last_check.as_ref().unwrap().last_known_country_code.as_deref(), Some("NL"));
+
+        // #12: delete_saved_proxy clears proxy_id & last_proxy_check, resets non-manual tz/locale/geo, and sets proxy_error
+        let mut linked = store.create_profile(ProfileCreateInput {
+            name: "Linked Proxy Profile".into(),
+            proxy_id: Some(good_sp.id.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        linked.fingerprint.timezone = "Asia/Tokyo".into();
+        linked.fingerprint.timezone_manual = false;
+        linked.fingerprint.locale = "ja-JP".into();
+        store.update_profile(&linked.id, ProfileUpdateInput {
+            fingerprint: Some(linked.fingerprint.clone()),
+            ..Default::default()
+        }).unwrap();
+
+        let del = store.delete_saved_proxy(&good_sp.id).unwrap();
+        assert!(del.deleted && del.affected_profiles == 1);
+        let after_del = store.get_profile(&linked.id).unwrap().unwrap();
+        assert_eq!(after_del.proxy_id, None);
+        assert_eq!(after_del.last_proxy_check, None);
+        assert_eq!(after_del.proxy_error.as_deref(), Some(DELETED_SAVED_PROXY_ERROR_MSG));
+        assert_eq!(after_del.fingerprint.timezone, crate::locale::system_timezone());
     }
 }
