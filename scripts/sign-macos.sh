@@ -152,6 +152,7 @@ PLIST
 fi
 
 echo "Clearing extended attributes on: $APP_PATH"
+find "$APP_PATH" ! -type l ! -perm -u+w -exec chmod u+w {} +
 xattr -cr "$APP_PATH"
 
 if [[ "$IS_CHROMIUM" == true ]]; then
