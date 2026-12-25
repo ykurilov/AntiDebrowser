@@ -72,6 +72,16 @@ export function ProxiesWorkspace({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
   const [editingProxy, setEditingProxy] = useState<SavedProxyView | null>(null);
+  const [modalSessionId, setModalSessionId] = useState(0);
+  const modalSessionIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const filteredProxies = useMemo(() => {
     if (!searchQuery.trim()) return savedProxies;
@@ -114,6 +124,7 @@ export function ProxiesWorkspace({
     setCheckingAll(true);
     try {
       const updated = await api.checkAllSavedProxies();
+      if (!mountedRef.current) return;
       onSavedProxiesChanged(updated);
       const okCount = updated.filter((p) => p.last_check?.status === "working").length;
       const changedRegion = updated.filter((p) => Boolean(p.last_check?.region_changed_from));
@@ -127,9 +138,21 @@ export function ProxiesWorkspace({
         onNotify("success", "Проверка прокси завершена", `Работают: ${okCount} из ${updated.length}`);
       }
     } catch (err) {
-      onNotify("error", "Ошибка массовой проверки прокси", formatError(err));
+      try {
+        const fresh = await api.listSavedProxies();
+        if (mountedRef.current) {
+          onSavedProxiesChanged(fresh);
+        }
+      } catch {
+        // Ignore refresh failure and surface the primary bulk-check error below.
+      }
+      if (mountedRef.current) {
+        onNotify("error", "Ошибка массовой проверки прокси", formatError(err));
+      }
     } finally {
-      setCheckingAll(false);
+      if (mountedRef.current) {
+        setCheckingAll(false);
+      }
     }
   };
 
@@ -156,13 +179,25 @@ export function ProxiesWorkspace({
   };
 
   const openCreate = () => {
+    const nextSession = modalSessionIdRef.current + 1;
+    modalSessionIdRef.current = nextSession;
+    setModalSessionId(nextSession);
     setEditingProxy(null);
     setModalMode("create");
   };
 
   const openEdit = (proxy: SavedProxyView) => {
+    const nextSession = modalSessionIdRef.current + 1;
+    modalSessionIdRef.current = nextSession;
+    setModalSessionId(nextSession);
     setEditingProxy(proxy);
     setModalMode("edit");
+  };
+
+  const closeModal = () => {
+    modalSessionIdRef.current += 1;
+    setModalMode(null);
+    setEditingProxy(null);
   };
 
   return (
@@ -393,18 +428,26 @@ export function ProxiesWorkspace({
 
       {modalMode && (
         <SavedProxyFormModal
-          key={modalMode === "edit" && editingProxy ? editingProxy.id : "create"}
+          key={modalSessionId}
           mode={modalMode}
           proxy={editingProxy}
-          onClose={() => { setModalMode(null); setEditingProxy(null); }}
-          onSaved={(saved, isNew) => {
+          onClose={closeModal}
+          onSaved={(saved, isNew, shouldClose) => {
+            const sessionId = modalSessionId;
             if (isNew) {
-              onSavedProxiesChanged((prev) => [...prev, saved]);
+              onSavedProxiesChanged((prev) =>
+                prev.some((item) => item.id === saved.id)
+                  ? prev.map((item) => (item.id === saved.id ? saved : item))
+                  : [...prev, saved],
+              );
             } else {
               onSavedProxiesChanged((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
             }
-            setModalMode(null);
-            setEditingProxy(null);
+            if (shouldClose && modalSessionIdRef.current === sessionId) {
+              modalSessionIdRef.current += 1;
+              setModalMode(null);
+              setEditingProxy(null);
+            }
             onNotify("success", isNew ? "Прокси добавлен в библиотеку" : "Прокси обновлён", saved.name);
           }}
           onChecked={(updated) => {
@@ -422,7 +465,7 @@ interface SavedProxyFormModalProps {
   mode: "create" | "edit";
   proxy: SavedProxyView | null;
   onClose: () => void;
-  onSaved: (saved: SavedProxyView, isNew: boolean) => void;
+  onSaved: (saved: SavedProxyView, isNew: boolean, shouldClose: boolean) => void;
   onChecked: (updated: SavedProxyView) => void;
   onNotify: (kind: ToastMessage["kind"], title: string, description?: string) => void;
 }
@@ -536,6 +579,7 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
       setError("Введите название прокси");
       return;
     }
+    const targetProxyId = proxy?.id ?? null;
     setSaving(true);
     setError(null);
     try {
@@ -551,14 +595,14 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
           default_scheme: defaultScheme,
           note: note.trim(),
         });
-        onSaved(created, true);
+        const isStillActive = mountedRef.current && activeProxyIdRef.current === targetProxyId;
+        onSaved(created, true, isStillActive);
       } else {
         const updatePayload: Parameters<typeof api.updateSavedProxy>[1] = {
           name: cleanName,
           note: note.trim(),
-          keep_existing_password: true,
         };
-        if (revealed) {
+        if (revealed && hasUnsavedProxySpecChanges) {
           const parsedPort = Number.parseInt(editPort.trim(), 10);
           if (!editHost.trim()) {
             setError("Укажите хост прокси");
@@ -580,15 +624,22 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
           } else if (clearExistingPassword) {
             updatePayload.password = "";
             updatePayload.keep_existing_password = false;
+          } else {
+            updatePayload.keep_existing_password = true;
           }
         }
         const updated = await api.updateSavedProxy(proxy.id, updatePayload);
-        onSaved(updated, false);
+        const isStillActive = mountedRef.current && activeProxyIdRef.current === targetProxyId;
+        onSaved(updated, false, isStillActive);
       }
     } catch (err) {
-      setError(formatError(err));
+      if (mountedRef.current && activeProxyIdRef.current === targetProxyId) {
+        setError(formatError(err));
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current && activeProxyIdRef.current === targetProxyId) {
+        setSaving(false);
+      }
     }
   };
 

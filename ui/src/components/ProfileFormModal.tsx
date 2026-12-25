@@ -650,8 +650,8 @@ export function ProfileFormModal({
   const fieldsLocked = submitting || pendingDefaultRetry;
   const fpPlatformMismatch = !isEdit && Boolean(fingerprint && fingerprint.platform_os !== platformOs);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = async (e?: FormEvent, options?: { confirmDirect?: boolean }) => {
+    e?.preventDefault();
     if (submitting || loadingFp || checkingProxy) return;
 
     const submitInstanceKey = instanceKeyRef.current;
@@ -730,7 +730,11 @@ export function ProfileFormModal({
         if (proxyMode === "none") {
           if (base.proxy !== null) { patch.clear_proxy = true; patch.clear_proxy_error = true; proxyChanged = true; }
           if (base.proxy_id !== null) { patch.clear_proxy_id = true; patch.clear_proxy_error = true; proxyChanged = true; }
-          if (editingProfile.proxy_error && editingProfile.proxy_error.trim().length > 0) {
+          if (
+            options?.confirmDirect &&
+            editingProfile.proxy_error &&
+            editingProfile.proxy_error.trim().length > 0
+          ) {
             patch.clear_proxy_error = true;
           }
         } else if (proxyMode === "library") {
@@ -1251,8 +1255,9 @@ export function ProfileFormModal({
                       </p>
                     </div>
                     <button
-                      type="submit"
+                      type="button"
                       disabled={submitting || loadingFp || checkingProxy || fpPlatformMismatch}
+                      onClick={() => void handleSubmit(undefined, { confirmDirect: true })}
                       className="lg-btn-tinted !h-7 !px-3 !text-[11.5px]"
                     >
                       {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3 stroke-[2.4]" />}

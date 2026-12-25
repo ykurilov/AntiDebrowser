@@ -1591,4 +1591,296 @@ mod tests {
         commands::purge_profile_impl(&state, &p_purge.id).await.unwrap();
         assert!(state.store.get_profile_lenient(&p_purge.id).unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn purge_legacy_default_profile_and_backups_succeeds() {
+        let tmp = TempDataDir::new("purge-legacy-default");
+        let state = tmp.open_state();
+
+        let created = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Legacy Default".into(),
+                ..Default::default()
+            },
+        );
+        // Simulate a legacy DB row with reserved profile ID "default"
+        let db_path = state.data_dir.join("antidebrowser.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE profiles SET id = 'default' WHERE id = ?1",
+                rusqlite::params![&created.id],
+            )
+            .unwrap();
+        }
+        let legacy_profile_dir = state.profiles_root().join("default").join("Default");
+        std::fs::create_dir_all(&legacy_profile_dir).unwrap();
+        std::fs::write(legacy_profile_dir.join("Preferences"), br#"{"legacy":true}"#).unwrap();
+
+        let legacy_backups_dir = state.data_dir.join("backups").join("default").join("bk_legacy");
+        std::fs::create_dir_all(&legacy_backups_dir).unwrap();
+        std::fs::write(legacy_backups_dir.join("manifest.json"), b"{}").unwrap();
+
+        commands::trash_profile_impl(&state, "default").await.unwrap();
+        commands::purge_profile_impl(&state, "default").await.unwrap();
+
+        assert!(state.store.get_profile_lenient("default").unwrap().is_none());
+        assert!(!state.profiles_root().join("default").exists());
+        assert!(!state.data_dir.join("backups").join("default").exists());
+    }
+
+    #[test]
+    fn reconcile_purging_backups_restores_existing_and_cleans_orphaned() {
+        let tmp = TempDataDir::new("reconcile-purging-backups");
+        let state = tmp.open_state();
+
+        let existing = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Existing Profile".into(),
+                ..Default::default()
+            },
+        );
+        let existing_with_live = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Existing With Live Backup".into(),
+                ..Default::default()
+            },
+        );
+        let legacy_seed = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Legacy Default".into(),
+                ..Default::default()
+            },
+        );
+        let db_path = state.data_dir.join("antidebrowser.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE profiles SET id = 'default' WHERE id = ?1",
+                rusqlite::params![&legacy_seed.id],
+            )
+            .unwrap();
+        }
+
+        let backups_root = state.data_dir.join("backups");
+        let hex = "0123456789abcdef0123456789abcdef";
+
+        let q_existing = backups_root.join(format!(".purging-{}-{hex}", existing.id));
+        std::fs::create_dir_all(&q_existing).unwrap();
+        std::fs::write(q_existing.join("marker.txt"), b"restored-existing").unwrap();
+
+        let q_legacy = backups_root.join(format!(".purging-default-{hex}"));
+        std::fs::create_dir_all(&q_legacy).unwrap();
+        std::fs::write(q_legacy.join("marker.txt"), b"restored-default").unwrap();
+
+        let q_orphan = backups_root.join(format!(".purging-p_deadbeef1234-{hex}"));
+        std::fs::create_dir_all(&q_orphan).unwrap();
+        std::fs::write(q_orphan.join("marker.txt"), b"orphan").unwrap();
+
+        // If live backups/<pid> already exists, it must not be overwritten.
+        let live_existing = backups_root.join(&existing_with_live.id);
+        std::fs::create_dir_all(&live_existing).unwrap();
+        std::fs::write(live_existing.join("marker.txt"), b"keep-live").unwrap();
+        let q_existing_dup = backups_root.join(format!(".purging-{}-{hex}", existing_with_live.id));
+        std::fs::create_dir_all(&q_existing_dup).unwrap();
+        std::fs::write(q_existing_dup.join("marker.txt"), b"old-quarantine").unwrap();
+
+        // Malformed .purging-* directory names should be left untouched (not panicked on).
+        let malformed = backups_root.join(".purging-not-a-valid-uuid");
+        std::fs::create_dir_all(&malformed).unwrap();
+
+        // Re-opening AppState should invoke reconcile_purging_backups automatically.
+        drop(state);
+        let reopened = tmp.open_state();
+
+        assert!(!q_existing.exists());
+        assert_eq!(
+            std::fs::read_to_string(backups_root.join(&existing.id).join("marker.txt")).unwrap(),
+            "restored-existing"
+        );
+
+        assert!(!q_legacy.exists());
+        assert_eq!(
+            std::fs::read_to_string(backups_root.join("default").join("marker.txt")).unwrap(),
+            "restored-default"
+        );
+
+        assert!(!q_orphan.exists());
+        assert_eq!(
+            std::fs::read_to_string(live_existing.join("marker.txt")).unwrap(),
+            "keep-live"
+        );
+        assert!(malformed.exists());
+        drop(reopened);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn purge_profile_returns_ok_when_post_commit_quarantine_cleanup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDataDir::new("purge-post-commit-cleanup-err");
+        let state = tmp.open_state();
+
+        let p = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Post Commit Busy Backup".into(),
+                ..Default::default()
+            },
+        );
+        let backups_dir = state.data_dir.join("backups").join(&p.id);
+        let locked_sub = backups_dir.join("locked_sub");
+        std::fs::create_dir_all(&locked_sub).unwrap();
+        std::fs::write(locked_sub.join("busy_file"), b"locked").unwrap();
+
+        commands::trash_profile_impl(&state, &p.id).await.unwrap();
+
+        // Make nested directory read-only so the root probe passes, DB purge commits,
+        // and immediate remove_dir_all(&quarantine) fails on locked_sub/busy_file.
+        let mut ro_perms = std::fs::metadata(&locked_sub).unwrap().permissions();
+        ro_perms.set_mode(0o500);
+        std::fs::set_permissions(&locked_sub, ro_perms).unwrap();
+
+        let res = commands::purge_profile_impl(&state, &p.id).await;
+
+        // Find any remaining quarantine dir and restore permissions so cleanup & TempDataDir drop succeed.
+        let backups_root = state.data_dir.join("backups");
+        let quarantine_dirs: Vec<PathBuf> = std::fs::read_dir(&backups_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!(".purging-{}-", p.id)))
+            })
+            .collect();
+        for q in &quarantine_dirs {
+            let sub = q.join("locked_sub");
+            if sub.exists() {
+                let mut rw = std::fs::metadata(&sub).unwrap().permissions();
+                rw.set_mode(0o700);
+                let _ = std::fs::set_permissions(&sub, rw);
+            }
+        }
+
+        assert!(
+            res.is_ok(),
+            "purge_profile_impl must return Ok(()) once DB purge succeeded, got: {res:?}"
+        );
+        assert!(state.store.get_profile_lenient(&p.id).unwrap().is_none());
+
+        // Startup reconciliation cleans up any leftover quarantine directory.
+        state::reconcile_purging_backups(&state.data_dir, &state.store);
+        for q in &quarantine_dirs {
+            assert!(!q.exists(), "reconcile_purging_backups should remove orphaned {}", q.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_saved_proxy_rechecks_newly_linked_profile_after_acquiring_locks() {
+        let tmp = TempDataDir::new("delete-proxy-lock-race");
+        let state = tmp.open_state();
+
+        let created = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Race Proxy".into(),
+                proxy_input: Some("socks5://u:p@198.51.100.66:1080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+
+        let p1 = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Initially Linked".into(),
+                proxy_id: Some(created.id.clone()),
+                ..Default::default()
+            },
+        );
+        let p2 = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Newly Linked Busy".into(),
+                ..Default::default()
+            },
+        );
+
+        let lock1 = state.launcher.get_profile_lock(&p1.id);
+        let guard1 = lock1.lock_owned().await;
+
+        let delete_fut = commands::delete_saved_proxy_impl(&state, &created.id);
+        tokio::pin!(delete_fut);
+
+        // Let delete_saved_proxy_impl read [p1] and block waiting for p1's lock.
+        let finished_early = tokio::select! {
+            _ = &mut delete_fut => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(60)) => false,
+        };
+        assert!(!finished_early, "delete_saved_proxy_impl should be waiting on p1 lock");
+
+        // Concurrently link p2 to the same proxy and mark p2 as busy/running.
+        state
+            .store
+            .update_profile(
+                &p2.id,
+                ProfileUpdateInput {
+                    proxy_id: Some(created.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        state
+            .store
+            .upsert_launch(&LaunchRecord {
+                profile_id: p2.id.clone(),
+                pid: 77777,
+                debug_port: 9555,
+                relay_port: None,
+                ws_url: "ws://127.0.0.1:9555/devtools/browser/test".into(),
+                started_at: 1_700_000_000_000,
+                binary_path: "/usr/bin/true".into(),
+                binary_sha256: "deadbeef".into(),
+                user_data_dir: state.profiles_root().join(&p2.id).to_string_lossy().into_owned(),
+                persona_digest: "abc".into(),
+                persona_json: "{}".into(),
+                headless: false,
+            })
+            .unwrap();
+
+        drop(guard1);
+
+        let err = delete_fut
+            .await
+            .expect_err("delete_saved_proxy_impl must detect newly linked busy profile p2")
+            .into_string();
+        assert!(
+            err.contains("Newly Linked Busy"),
+            "error should mention newly linked busy profile, got: {err}"
+        );
+        assert!(
+            state.store.get_saved_proxy_view(&created.id).unwrap().is_some(),
+            "saved proxy must not be deleted while newly linked profile is running"
+        );
+
+        // Once p2 stops, deletion succeeds and unlinks both profiles.
+        state.store.delete_launch(&p2.id).unwrap();
+        let res = commands::delete_saved_proxy_impl(&state, &created.id).await.unwrap();
+        assert!(res.deleted);
+        assert_eq!(res.affected_profiles, 2);
+    }
 }

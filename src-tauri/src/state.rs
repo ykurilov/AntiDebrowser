@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use antidebrowser_core::launcher::Launcher;
 use antidebrowser_core::local_api::LocalApiHandle;
+use antidebrowser_core::profile_id::{validate_profile_id, ProfileIdError};
 use antidebrowser_core::runtime::{extract_chromium_major, resolve_active_runtime};
 use antidebrowser_core::store::{Store, StoreError};
 use antidebrowser_core::APP_IDENTIFIER;
@@ -29,6 +30,7 @@ impl AppState {
     pub fn open(data_dir: PathBuf) -> Result<Self, StoreError> {
         std::fs::create_dir_all(&data_dir)?;
         let store = Arc::new(Store::open(&data_dir.join("antidebrowser.sqlite"))?);
+        reconcile_purging_backups(&data_dir, &store);
         let launcher = Arc::new(Launcher::new(Arc::clone(&store), data_dir.clone()));
 
         Ok(Self {
@@ -124,6 +126,147 @@ pub fn default_data_dir() -> PathBuf {
         return home.join("Library/Application Support").join(APP_IDENTIFIER);
     }
     PathBuf::from(".").join(APP_IDENTIFIER)
+}
+
+fn parse_purging_backup_dir_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(".purging-")?;
+    if rest.len() <= 33 {
+        return None;
+    }
+    let split_at = rest.len() - 33;
+    if !rest.is_char_boundary(split_at) {
+        return None;
+    }
+    let (pid, suffix) = rest.split_at(split_at);
+    let hex = suffix.strip_prefix('-')?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match validate_profile_id(pid) {
+        Ok(()) | Err(ProfileIdError::ReservedId(_)) => {}
+        Err(_) => return None,
+    }
+    let mut comps = Path::new(pid).components();
+    if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Reconciles leftover `backups/.purging-<pid>-<32_hex>` quarantine directories on startup:
+/// - If `<pid>` still exists in DB (crash before DB purge) and `backups/<pid>` is absent,
+///   moves the quarantined backups back to `backups/<pid>`.
+/// - If `<pid>` is gone from DB (crash/busy-file after DB purge), deletes the orphaned directory.
+/// Errors are logged and never abort application startup.
+pub fn reconcile_purging_backups(data_dir: &Path, store: &Store) {
+    let backups_root = data_dir.join("backups");
+    if !backups_root.is_dir() {
+        return;
+    }
+    let canon_root = match std::fs::canonicalize(&backups_root) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(path = %backups_root.display(), error = %err, "Failed to canonicalize backups root during startup reconciliation");
+            return;
+        }
+    };
+    let entries = match std::fs::read_dir(&canon_root) {
+        Ok(rd) => rd,
+        Err(err) => {
+            tracing::warn!(path = %canon_root.display(), error = %err, "Failed to read backups directory during startup reconciliation");
+            return;
+        }
+    };
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to inspect backups entry during startup reconciliation");
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_purging_backup_dir_name(name_str) else {
+            continue;
+        };
+        let quarantine = entry.path();
+        match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => {
+                tracing::warn!(path = %quarantine.display(), "Skipping symlinked .purging-* entry during startup reconciliation");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(path = %quarantine.display(), error = %err, "Failed to stat .purging-* entry during startup reconciliation");
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        match store.get_profile_lenient(pid) {
+            Ok(Some(_)) => {
+                let target = canon_root.join(pid);
+                if target.parent() != Some(canon_root.as_path()) || !target.starts_with(&canon_root) {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&target).is_err() {
+                    match std::fs::rename(&quarantine, &target) {
+                        Ok(()) => {
+                            tracing::warn!(
+                                profile_id = %pid,
+                                from = %quarantine.display(),
+                                to = %target.display(),
+                                "Restored quarantined profile backups after interrupted purge"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                profile_id = %pid,
+                                from = %quarantine.display(),
+                                to = %target.display(),
+                                error = %err,
+                                "Failed to restore quarantined profile backups on startup"
+                            );
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        profile_id = %pid,
+                        quarantine = %quarantine.display(),
+                        target = %target.display(),
+                        "Skipped restoring quarantined backups because live backups directory already exists"
+                    );
+                }
+            }
+            Ok(None) => {
+                if let Err(err) = std::fs::remove_dir_all(&quarantine) {
+                    tracing::warn!(
+                        profile_id = %pid,
+                        path = %quarantine.display(),
+                        error = %err,
+                        "Failed to remove orphaned quarantined profile backups on startup"
+                    );
+                } else {
+                    tracing::info!(
+                        profile_id = %pid,
+                        path = %quarantine.display(),
+                        "Removed orphaned quarantined profile backups on startup"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %pid,
+                    path = %quarantine.display(),
+                    error = %err,
+                    "Failed to check profile existence during startup backup reconciliation"
+                );
+            }
+        }
+    }
 }
 
 pub fn host_cores() -> u32 {
