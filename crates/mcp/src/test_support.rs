@@ -650,7 +650,20 @@ fn fake_cdp_replies(
             let cur_url = st.targets.iter().find(|(t, _, _)| t == sid_to_tid(sid)).map_or("https://fake.test/", |(_, _, u)| u.as_str());
             let value = if expr == "document.readyState" { json!(if st.loaded { "complete" } else { "loading" }) }
                 else if expr.contains("globalThis.__adbRefs") && expr.contains("refsCount") {
-                    json!({ "url": cur_url, "title": st.title, "refsCount": 1, "snapshot": format!("Page: {}\nURL: {}\n---\n- button \"OK\" [ref=e1]", st.title, cur_url) })
+                    let start_id = expr
+                        .trim_end()
+                        .rsplit_once(")(")
+                        .and_then(|(_, tail)| tail.strip_suffix(')'))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let next_id = start_id.saturating_add(1);
+                    json!({
+                        "url": cur_url,
+                        "title": st.title,
+                        "refsCount": 1,
+                        "nextRefId": next_id,
+                        "snapshot": format!("Page: {}\nURL: {}\n---\n- button \"OK\" [ref=e{start_id}]", st.title, cur_url)
+                    })
                 }
                 else if expr.contains("window.location.href") { json!({ "url": cur_url, "title": st.title }) }
                 else if expr.contains("isSelect: true") { json!({ "found": true, "isSelect": true, "matchedValues": ["A"], "matchedLabels": ["A"] }) }
