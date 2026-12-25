@@ -7,54 +7,15 @@ use chrono::Utc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::device_catalog;
 use crate::locale;
 use crate::models::{
     FingerprintConfig, FingerprintMismatch, FingerprintVerdict, GeolocationConfig,
     ObservedFingerprint, PlatformOs, ProxySpec, UaChBrand, WebRtcPolicy,
 };
 
-const SALT_SCREEN: u32 = 0x243f_6a88;
-const SALT_GPU: u32 = 0x85a3_08d3;
-const SALT_CORES: u32 = 0x9e37_79b9;
-const SALT_OS_VER: u32 = 0x1319_8a2e;
 const SALT_GEO: u32 = 0x0370_7344;
 const DEFAULT_CHROMIUM_MAJOR: u32 = 136;
-const WEIGHTED_DESKTOP_CORES: &[u32] = &[4, 8, 8, 8, 12, 12, 16];
-
-type ScreenSpec = (u32, u32, u32, u32, f64);
-
-const MACOS_SCREENS: &[ScreenSpec] = &[
-    (1440, 900, 1440, 875, 2.0), (1512, 982, 1512, 945, 2.0), (1680, 1050, 1680, 1025, 2.0),
-    (1728, 1117, 1728, 1080, 2.0), (1920, 1080, 1920, 1055, 2.0), (2560, 1440, 2560, 1415, 2.0),
-];
-const WINDOWS_SCREENS: &[ScreenSpec] = &[
-    (1920, 1080, 1920, 1040, 1.0), (1920, 1080, 1920, 1032, 1.25), (1536, 864, 1536, 824, 1.25),
-    (1366, 768, 1366, 728, 1.0), (1600, 900, 1600, 860, 1.0), (2560, 1440, 2560, 1400, 1.0),
-];
-const LINUX_SCREENS: &[ScreenSpec] = &[
-    (1920, 1080, 1920, 1053, 1.0), (1920, 1200, 1920, 1173, 1.0), (2560, 1440, 2560, 1413, 1.0),
-    (1600, 900, 1600, 873, 1.0), (1440, 900, 1440, 873, 1.0),
-];
-
-const MACOS_CHIPS: &[&str] = &["M1", "M1 Pro", "M2", "M2 Pro", "M3", "M3 Pro", "M4"];
-const WINDOWS_GPUS: &[(&str, &str)] = &[
-    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x000021C4) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E92) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-    ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-];
-const LINUX_GPUS: &[(&str, &str)] = &[
-    ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)"),
-    ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)"),
-    ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6700 XT (radeonsi, navi22, LLVM 15.0.7, DRM 3.54), OpenGL 4.6)"),
-    ("Google Inc. (NVIDIA Corporation)", "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3070/PCIe/SSE2, OpenGL 4.6.0)"),
-];
-
-const MACOS_VERSIONS: &[&str] = &["14.6.1", "14.7.0", "15.1.0", "15.2.0", "15.3.1", "15.4.1"];
-const WINDOWS_VERSIONS: &[&str] = &["10.0.0", "15.0.0", "15.0.0", "15.0.0"];
-const LINUX_VERSIONS: &[&str] = &["6.1.0", "6.5.0", "6.6.0", "6.8.0"];
 
 /// Deterministic 32-bit FNV-1a hash (always non-zero).
 pub fn fnv1a_32(input: &str) -> u32 {
@@ -83,10 +44,6 @@ impl Mulberry32 {
     pub fn next_f64(&mut self) -> f64 {
         f64::from(self.next_u32()) / 4_294_967_296.0
     }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[(self.next_u32() as usize) % items.len()]
-    }
 }
 
 pub fn seeded_rng(seed: u32, salt: u32) -> Mulberry32 {
@@ -114,37 +71,11 @@ pub fn regenerate_fingerprint_with_seed(
 ) -> FingerprintConfig {
     let seed = if seed == 0 { 1 } else { seed };
     let major = if chromium_major == 0 { DEFAULT_CHROMIUM_MAJOR } else { chromium_major };
+    let device = device_catalog::select_device(platform_os, u64::from(seed));
 
-    let mut screen_rng = seeded_rng(seed, SALT_SCREEN);
-    let mut gpu_rng = seeded_rng(seed, SALT_GPU);
-    let mut cores_rng = seeded_rng(seed, SALT_CORES);
-    let mut os_ver_rng = seeded_rng(seed, SALT_OS_VER);
-
-    let (ua_os, ua_ch_platform, versions, screens) = match platform_os {
-        PlatformOs::MacOs => ("Macintosh; Intel Mac OS X 10_15_7", "macOS", MACOS_VERSIONS, MACOS_SCREENS),
-        PlatformOs::Windows => ("Windows NT 10.0; Win64; x64", "Windows", WINDOWS_VERSIONS, WINDOWS_SCREENS),
-        PlatformOs::Linux => ("X11; Linux x86_64", "Linux", LINUX_VERSIONS, LINUX_SCREENS),
-    };
-    let (webgl_vendor, webgl_renderer) = match platform_os {
-        PlatformOs::MacOs => (
-            "Google Inc. (Apple)".to_owned(),
-            format!("ANGLE (Apple, ANGLE Metal Renderer: Apple {}, Unspecified Version)", gpu_rng.pick(MACOS_CHIPS)),
-        ),
-        PlatformOs::Windows => {
-            let &(v, r) = gpu_rng.pick(WINDOWS_GPUS);
-            (v.to_owned(), r.to_owned())
-        }
-        PlatformOs::Linux => {
-            let &(v, r) = gpu_rng.pick(LINUX_GPUS);
-            (v.to_owned(), r.to_owned())
-        }
-    };
-
-    let &(screen_width, screen_height, avail_width, avail_height, device_pixel_ratio) = screen_rng.pick(screens);
     let major_str = major.to_string();
     let cores_cap = host_cores.clamp(2, 32);
-    let eligible: Vec<u32> = WEIGHTED_DESKTOP_CORES.iter().copied().filter(|&c| c <= cores_cap).collect();
-    let hardware_concurrency = if eligible.is_empty() { cores_cap } else { *cores_rng.pick(&eligible) };
+    let hardware_concurrency = device.hardware_concurrency.min(cores_cap);
 
     let explicit_tz = timezone.map(str::trim).filter(|s| !s.is_empty());
     let tz = explicit_tz.map(str::to_owned).unwrap_or_else(locale::system_timezone);
@@ -158,20 +89,35 @@ pub fn regenerate_fingerprint_with_seed(
     FingerprintConfig {
         seed,
         platform_os,
-        user_agent: format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"),
-        ua_ch_platform: ua_ch_platform.to_owned(),
-        ua_ch_platform_version: (*os_ver_rng.pick(versions)).to_owned(),
+        user_agent: format!(
+            "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
+            device.ua_os
+        ),
+        ua_ch_platform: device.ua_ch_platform.to_owned(),
+        ua_ch_platform_version: device.os_version.to_owned(),
         ua_ch_brands: vec![
             UaChBrand { brand: "Chromium".to_owned(), version: major_str.clone() },
             UaChBrand { brand: "Google Chrome".to_owned(), version: major_str },
             UaChBrand { brand: "Not.A/Brand".to_owned(), version: "99".to_owned() },
         ],
-        screen_width, screen_height, avail_width, avail_height, device_pixel_ratio,
-        color_depth: 24, webgl_vendor, webgl_renderer,
-        canvas_noise: true, audio_noise: true, webgl_noise: true,
-        hardware_concurrency, device_memory: 8,
+        screen_width: device.screen_width,
+        screen_height: device.screen_height,
+        avail_width: device.avail_width,
+        avail_height: device.avail_height,
+        device_pixel_ratio: device.scale_factor,
+        color_depth: device.color_depth,
+        webgl_vendor: device.webgl_vendor.to_owned(),
+        webgl_renderer: device.webgl_renderer.to_owned(),
+        canvas_noise: true,
+        audio_noise: true,
+        webgl_noise: true,
+        hardware_concurrency,
+        device_memory: device.device_memory,
         geolocation: geolocation_for_timezone(seed, &tz),
-        timezone: tz, timezone_manual: false, locale: resolved_locale, languages,
+        timezone: tz,
+        timezone_manual: false,
+        locale: resolved_locale,
+        languages,
         stealth_extension_enabled: true,
     }
 }
@@ -582,24 +528,34 @@ mod tests {
         assert!(a != 0 && a == fnv1a_32("p_1234567890ab") && a != fnv1a_32("p_1234567890ac"));
         assert!(fnv1a_32("") != 0 && fnv1a_32("hello") == 0x4f9f_2cab);
 
-        let (mut r1, mut r2, mut r3) = (seeded_rng(42, SALT_CORES), seeded_rng(42, SALT_CORES), seeded_rng(42, SALT_GPU));
+        let (mut r1, mut r2, mut r3) = (seeded_rng(42, 0x9e37_79b9), seeded_rng(42, 0x9e37_79b9), seeded_rng(42, 0x85a3_08d3));
         let s1: Vec<u32> = (0..10).map(|_| r1.next_u32()).collect();
         assert_eq!(s1, (0..10).map(|_| r2.next_u32()).collect::<Vec<_>>());
         assert_ne!(s1, (0..10).map(|_| r3.next_u32()).collect::<Vec<_>>());
         assert!((0..50).all(|_| (0.0..1.0).contains(&r1.next_f64())));
 
-        for (os, ch_plat, renderer_sub) in [
-            (PlatformOs::MacOs, "macOS", "Apple"),
-            (PlatformOs::Windows, "Windows", "Direct3D11"),
-            (PlatformOs::Linux, "Linux", "OpenGL"),
+        for (os, ch_plat) in [
+            (PlatformOs::MacOs, "macOS"),
+            (PlatformOs::Windows, "Windows"),
+            (PlatformOs::Linux, "Linux"),
         ] {
             let fp = generate_fingerprint("p_deadbeef1234", os, 140, 8, Some("Europe/Berlin"), None);
             assert_eq!(fp, generate_fingerprint("p_deadbeef1234", os, 140, 8, Some("Europe/Berlin"), None));
+            let expected_device = device_catalog::select_device(os, u64::from(fp.seed));
             assert!(fp.user_agent.contains("Chrome/140.0.0.0") && fp.ua_ch_brands.iter().any(|b| b.brand == "Chromium" && b.version == "140"));
-            assert!((2..=8).contains(&fp.hardware_concurrency) && fp.device_memory == 8 && fp.timezone == "Europe/Berlin");
+            assert!((2..=8).contains(&fp.hardware_concurrency) && matches!(fp.device_memory, 2 | 4 | 8) && fp.timezone == "Europe/Berlin");
             assert_eq!((fp.locale.as_str(), fp.languages.as_slice()), ("de", &["de".to_owned(), "en-US".to_owned(), "en".to_owned()][..]));
             assert!(fp.geolocation.is_some() && fp.canvas_noise && fp.audio_noise && fp.webgl_noise && fp.stealth_extension_enabled);
-            assert!(fp.avail_height < fp.screen_height && fp.ua_ch_platform == ch_plat && fp.webgl_renderer.contains(renderer_sub));
+            assert!(fp.avail_height < fp.screen_height && fp.ua_ch_platform == ch_plat);
+            assert_eq!(fp.webgl_vendor, expected_device.webgl_vendor);
+            assert_eq!(fp.webgl_renderer, expected_device.webgl_renderer);
+            assert_eq!(fp.ua_ch_platform_version, expected_device.os_version);
+            assert_eq!((fp.screen_width, fp.screen_height, fp.avail_height), (expected_device.screen_width, expected_device.screen_height, expected_device.avail_height));
+            match os {
+                PlatformOs::MacOs => assert!(!fp.webgl_renderer.contains("Direct3D11")),
+                PlatformOs::Windows => assert!(fp.webgl_renderer.contains("Direct3D11")),
+                PlatformOs::Linux => assert!(fp.webgl_renderer.contains("OpenGL")),
+            }
         }
 
         let sys = generate_fingerprint("p_sys_tz_test", PlatformOs::MacOs, 140, 8, None, None);
