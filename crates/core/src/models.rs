@@ -209,6 +209,21 @@ impl ProxyFailureReason {
     }
 }
 
+/// Returns `true` only for fatal proxy failures that must quarantine profile launch:
+/// authentication, payment, forbidden, or IP leak (`ProxyBypassed`).
+/// Transient network errors (`Timeout`, `DnsFailed`, `ConnectionFailed`, etc.) are not fatal.
+pub fn is_fatal_proxy_failure(reason: Option<ProxyFailureReason>) -> bool {
+    matches!(
+        reason,
+        Some(
+            ProxyFailureReason::AuthenticationFailed
+            | ProxyFailureReason::PaymentRequired
+            | ProxyFailureReason::ForbiddenByProxy
+            | ProxyFailureReason::ProxyBypassed
+        )
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyCheckAttempt {
     pub ok: bool,
@@ -941,5 +956,30 @@ mod tests {
         assert_eq!(fast_default.effective_mode_for_url(Some("https://other.test/"), Some(PacingMode::Normal)), PacingMode::Normal);
         let legacy: AppSettings = serde_json::from_str(r#"{"theme":"system","active_runtime_id":null,"custom_chromium_path":null,"auto_start_keep_open":true,"default_webrtc_policy":"disable_non_proxied_udp","data_dir":"/tmp/test"}"#).unwrap();
         assert_eq!(legacy.pacing, PacingConfig::default());
+    }
+
+    #[test]
+    fn audit11_is_fatal_proxy_failure_classification() {
+        for fatal in [
+            ProxyFailureReason::AuthenticationFailed,
+            ProxyFailureReason::PaymentRequired,
+            ProxyFailureReason::ForbiddenByProxy,
+            ProxyFailureReason::ProxyBypassed,
+        ] {
+            assert!(is_fatal_proxy_failure(Some(fatal)), "{fatal:?} must be fatal");
+        }
+        assert!(!is_fatal_proxy_failure(None));
+        for transient in [
+            ProxyFailureReason::Timeout,
+            ProxyFailureReason::DnsFailed,
+            ProxyFailureReason::ConnectionRefused,
+            ProxyFailureReason::NetworkUnreachable,
+            ProxyFailureReason::TlsError,
+            ProxyFailureReason::Intermittent,
+            ProxyFailureReason::CheckUnavailable,
+            ProxyFailureReason::ConnectionFailed,
+        ] {
+            assert!(!is_fatal_proxy_failure(Some(transient)), "{transient:?} must NOT be fatal");
+        }
     }
 }

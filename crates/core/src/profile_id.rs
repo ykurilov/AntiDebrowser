@@ -63,7 +63,7 @@ pub fn resolve_profile_dir(profiles_root: &Path, profile_id: &str) -> Result<Pat
 
 /// Resolves a canonical path strictly inside `profiles_root` for an existing DB profile record,
 /// allowing legacy reserved IDs like `"default"` while still enforcing full path containment.
-pub(crate) fn resolve_existing_profile_dir(profiles_root: &Path, profile_id: &str) -> Result<PathBuf, ProfileIdError> {
+pub fn resolve_existing_profile_dir(profiles_root: &Path, profile_id: &str) -> Result<PathBuf, ProfileIdError> {
     resolve_profile_dir_inner(profiles_root, profile_id, true)
 }
 

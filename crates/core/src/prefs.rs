@@ -209,6 +209,7 @@ pub fn prepare_profile_preferences(
             .insert("mode".to_owned(), Value::String("off".to_owned()));
     }
     let geo_marker = user_data_dir.join(GEO_BLOCKED_MARKER_FILENAME);
+    let mut remove_geo_marker_after_write = false;
     if block_geolocation {
         let profile_obj = ensure_nested_object(&mut root, "profile");
         let defaults = ensure_nested_object(profile_obj, "default_content_setting_values");
@@ -228,9 +229,13 @@ pub fn prepare_profile_preferences(
                 defaults.remove("geolocation");
             }
         }
+        remove_geo_marker_after_write = true;
+    }
+    write_file_atomic(&prefs_path, &serialize_prefs(&root)?)?;
+    if remove_geo_marker_after_write {
         remove_path_strict(&geo_marker)?;
     }
-    write_file_atomic(&prefs_path, &serialize_prefs(&root)?)
+    Ok(())
 }
 
 pub fn has_restorable_session(user_data_dir: &Path) -> bool {
@@ -811,5 +816,36 @@ mod tests {
 
         assert!(!errs.is_empty(), "expected cleanup error when Cookies parent directory is read-only");
         assert!(errs.iter().any(|e| e.contains("close cleanup cookies") && e.contains("Cookies")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit11_geo_marker_is_removed_only_after_preferences_write_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDirGuard::new("geo-marker-order");
+        let root = tmp.path();
+        prepare_profile_preferences(root, WebRtcPolicy::DisableNonProxiedUdp, &[], false, false, true).unwrap();
+        let marker = root.join(GEO_BLOCKED_MARKER_FILENAME);
+        assert!(marker.is_file());
+
+        // Remove Default/Preferences so clear_stale_profile_state succeeds and prepare_profile_preferences
+        // reaches the final write_file_atomic(&prefs_path, ...) while Default/ is read-only.
+        let default_dir = root.join("Default");
+        fs::remove_file(default_dir.join("Preferences")).unwrap();
+        fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = prepare_profile_preferences(root, WebRtcPolicy::DisableNonProxiedUdp, &[], false, false, false);
+        fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err(), "expected write_file_atomic(Preferences) to fail on read-only Default/");
+        assert!(
+            marker.is_file(),
+            ".antidebrowser-geo-blocked must NOT be removed before Preferences is written"
+        );
+
+        // Once Default/ is writable again, Preferences is updated and marker is removed
+        prepare_profile_preferences(root, WebRtcPolicy::DisableNonProxiedUdp, &[], false, false, false).unwrap();
+        assert!(!marker.exists());
     }
 }
