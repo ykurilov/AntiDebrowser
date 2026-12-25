@@ -275,6 +275,7 @@ struct SessionState {
     last_action_at: Option<Instant>,
     blocked_data_dir: Option<PathBuf>,
     isolate_user_tabs: bool,
+    next_ref_id: u64,
 }
 
 pub struct CdpBrowserSession {
@@ -303,7 +304,9 @@ impl CdpBrowserSession {
             .map_err(|_| CdpSessionError::Timeout(format!("WS connect to {resolved_ws}")))?
             .map_err(|e| CdpSessionError::WebSocket(e.to_string()))?;
 
-        Ok(Self { ws_url: resolved_ws, ws, next_id: 1, st: SessionState::default() })
+        let mut st = SessionState::default();
+        st.next_ref_id = 1;
+        Ok(Self { ws_url: resolved_ws, ws, next_id: 1, st })
     }
 
     pub fn set_pacing_config(&mut self, config: PacingConfig) { self.st.pacing_config = config; }
@@ -651,9 +654,16 @@ impl CdpBrowserSession {
             });
         }
 
-        let val = self.eval_isolated_js(&sid, SNAPSHOT_JS, DEFAULT_CMD_TIMEOUT).await?;
+        let start_ref_id = self.st.next_ref_id.max(1);
+        let expr = format!("({SNAPSHOT_JS})({start_ref_id})");
+        let val = self.eval_isolated_js(&sid, &expr, DEFAULT_CMD_TIMEOUT).await?;
         let (url, title) = (str_field(&val, "url").to_owned(), str_field(&val, "title").to_owned());
         let refs_count = val.get("refsCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let returned_next = val
+            .get("nextRefId")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| start_ref_id.saturating_add(refs_count as u64));
+        self.st.next_ref_id = self.st.next_ref_id.max(returned_next.max(start_ref_id));
         let mut text = str_field(&val, "snapshot").to_owned();
         let pending_dialog = self.st.pending_dialogs.get(&target_id).cloned();
         if let Some(ref dialog) = pending_dialog {
@@ -787,7 +797,7 @@ impl CdpBrowserSession {
         let body = format!(
             "const sel = {}, txt = {};\
              if (sel !== null && !querySelectorDeep(sel)) return false;\
-             if (txt !== null && !(document.body ? (document.body.innerText || document.body.textContent || '') : '').includes(txt)) return false;\
+             if (txt !== null && !hasTextDeep(txt)) return false;\
              return true;",
             serde_json::to_string(&sel_clean)?, serde_json::to_string(&txt_clean)?,
         );
@@ -1010,13 +1020,57 @@ impl CdpBrowserSession {
         let spec_json = resolved_target.as_ref().map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
             r#"const spec = {spec}, dir = {dir}, dx = {dx}, dy = {dy};
+            const isScrollable = (node, sx, sy) => {{
+                if (!node || node.nodeType !== 1) return false;
+                const doc = node.ownerDocument || document;
+                if (node === doc.body || node === doc.documentElement) return false;
+                const win = doc.defaultView || window;
+                const cs = win.getComputedStyle ? win.getComputedStyle(node) : null;
+                if (!cs) return false;
+                const canY = sy !== 0 && (node.scrollHeight > node.clientHeight + 1) && /(auto|scroll|overlay)/.test(cs.overflowY || '');
+                const canX = sx !== 0 && (node.scrollWidth > node.clientWidth + 1) && /(auto|scroll|overlay)/.test(cs.overflowX || '');
+                return canY || canX;
+            }};
+            const findScrollContainer = (startEl, sx, sy) => {{
+                let cur = startEl;
+                while (cur) {{
+                    if (isScrollable(cur, sx, sy)) return cur;
+                    if (cur.parentElement) {{
+                        cur = cur.parentElement;
+                    }} else {{
+                        const root = cur.getRootNode ? cur.getRootNode() : null;
+                        cur = (root && root.host) ? root.host : null;
+                    }}
+                }}
+                return null;
+            }};
             if (spec !== null) {{
                 const el = resolveTarget(spec);
                 if (!el) return {{ found: false }};
-                if (dir === null) {{ scrollCenter(el); return {{ found: true, mode: 'into_view', scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0 }}; }}
-                if (typeof el.scrollBy === 'function') el.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
-                else {{ el.scrollLeft += dx; el.scrollTop += dy; }}
-                return {{ found: true, mode: 'container', scroll_x: el.scrollLeft || 0, scroll_y: el.scrollTop || 0 }};
+                const elDoc = el.ownerDocument || document;
+                const elWin = elDoc.defaultView || window;
+                if (dir === null) {{
+                    scrollCenter(el);
+                    return {{ found: true, mode: 'into_view', scroll_x: elWin.scrollX || 0, scroll_y: elWin.scrollY || 0 }};
+                }}
+                if (el.tagName && el.tagName.toLowerCase() === 'iframe') {{
+                    try {{
+                        const fwin = el.contentWindow;
+                        const fdoc = el.contentDocument;
+                        if (fwin && fdoc) {{
+                            fwin.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
+                            return {{ found: true, mode: 'frame_window', scroll_x: fwin.scrollX || 0, scroll_y: fwin.scrollY || 0 }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+                const sc = findScrollContainer(el, dx, dy);
+                if (sc) {{
+                    if (typeof sc.scrollBy === 'function') sc.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
+                    else {{ sc.scrollLeft += dx; sc.scrollTop += dy; }}
+                    return {{ found: true, mode: 'container', scroll_x: sc.scrollLeft || 0, scroll_y: sc.scrollTop || 0 }};
+                }}
+                elWin.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
+                return {{ found: true, mode: elDoc !== document ? 'frame_window' : 'window', scroll_x: elWin.scrollX || 0, scroll_y: elWin.scrollY || 0 }};
             }}
             window.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
             return {{ found: true, mode: 'window', scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0 }};"#,
@@ -1110,15 +1164,16 @@ impl CdpBrowserSession {
             if (!el) return {{ found: false, kind: spec.kind || 'unknown' }};
             const tag = el.tagName.toLowerCase(), it = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
             const kind = spec.kind || (tag === 'select' ? 'select' : it === 'checkbox' ? 'checkbox' : it === 'radio' ? 'radio' : 'text');
+            const valLen = Array.from(String(spec.value ?? '')).length;
             scrollCenter(el);
             if (kind === 'select') {{
                 if (tag !== 'select') return {{ found: true, kind, done: true, ok: false, error: `expected <select>, got <${{tag}}>` }};
                 const opts = Array.from(el.options || []), i = findOpt(opts, spec.value);
-                if (i < 0) return {{ found: true, kind, done: true, ok: false, error: `option '${{spec.value}}' not found` }};
+                if (i < 0) return {{ found: true, kind, done: true, ok: false, value_len: valLen, error: `select option not found (value_len=${{valLen}})` }};
                 opts.forEach((o, k) => {{ o.selected = (k === i); }}); fireEv(el);
                 return opts[i].selected
                     ? {{ found: true, kind, done: true, ok: true, value: opts[i].value }}
-                    : {{ found: true, kind, done: true, ok: false, error: `select option '${{spec.value}}' did not remain selected` }};
+                    : {{ found: true, kind, done: true, ok: false, value_len: valLen, error: `select option did not remain selected (value_len=${{valLen}})` }};
             }}
             if (kind === 'radio' || it === 'radio') {{
                 let tgt = el;
@@ -1130,7 +1185,7 @@ impl CdpBrowserSession {
                     if (found) {{ tgt = found; matched = true; }}
                 }}
                 if (!matched) {{
-                    return {{ found: true, kind, matched: false, alreadyChecked: Boolean(el.checked), error: `radio option '${{spec.value}}' did not match element or group` }};
+                    return {{ found: true, kind, matched: false, alreadyChecked: Boolean(el.checked), value_len: valLen, error: `radio option did not match element or group (value_len=${{valLen}})` }};
                 }}
                 scrollCenter(tgt);
                 globalThis.__adbActiveFillTarget = tgt;
@@ -1142,7 +1197,7 @@ impl CdpBrowserSession {
                 const p = parseBool(spec.value);
                 const desired = p !== null ? p : ((spec.value === el.value || matchesLabel(el, spec.value)) ? true : null);
                 if (desired === null) {{
-                    return {{ found: true, kind, desired: null, alreadyChecked: Boolean(el.checked), error: `unrecognized checkbox value '${{spec.value}}'` }};
+                    return {{ found: true, kind, desired: null, alreadyChecked: Boolean(el.checked), value_len: valLen, error: `unrecognized checkbox value (value_len=${{valLen}})` }};
                 }}
                 globalThis.__adbActiveFillTarget = el;
                 const rect = visibleRect(el);
@@ -1171,6 +1226,7 @@ impl CdpBrowserSession {
         if bool_field(&info, "done") {
             let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&info, "ok") });
             if let Some(v) = info.get("value") { out["value"] = v.clone(); }
+            if let Some(vl) = info.get("value_len") { out["value_len"] = vl.clone(); }
             if let Some(e) = info.get("error") { out["error"] = e.clone(); }
             return Ok(out);
         }
@@ -1179,11 +1235,13 @@ impl CdpBrowserSession {
         match kind.as_str() {
             "radio" => {
                 if !bool_field(&info, "matched") {
-                    return Ok(json!({
+                    let mut out = json!({
                         "index": idx, "selector": label, "kind": kind, "ok": false,
                         "checked": bool_field(&info, "alreadyChecked"),
                         "error": str_field(&info, "error")
-                    }));
+                    });
+                    if let Some(vl) = info.get("value_len") { out["value_len"] = vl.clone(); }
+                    return Ok(out);
                 }
                 if !bool_field(&info, "alreadyChecked") {
                     if let Some((l, t, w, h)) = rect {
@@ -1203,11 +1261,13 @@ impl CdpBrowserSession {
             }
             "checkbox" => {
                 let Some(desired) = info.get("desired").and_then(Value::as_bool) else {
-                    return Ok(json!({
+                    let mut out = json!({
                         "index": idx, "selector": label, "kind": kind, "ok": false,
                         "checked": bool_field(&info, "alreadyChecked"),
                         "error": str_field(&info, "error")
-                    }));
+                    });
+                    if let Some(vl) = info.get("value_len") { out["value_len"] = vl.clone(); }
+                    return Ok(out);
                 };
                 if bool_field(&info, "alreadyChecked") != desired {
                     if let Some((l, t, w, h)) = rect {
@@ -1631,19 +1691,23 @@ impl CdpBrowserSession {
     async fn dispatch_named_key(&mut self, sid: &str, key_spec: &str) -> Result<(), CdpSessionError> {
         let (modifiers, base) = parse_key_modifiers(key_spec);
         let d = resolve_key_descriptor(base);
+        let send_enter_char = d.key == "Enter" && modifiers == 0;
+        let send_down_text = !send_enter_char && d.text.is_some();
         let mut down = json!({
-            "type": if d.text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "type": if send_down_text { "keyDown" } else { "rawKeyDown" },
             "key": d.key, "code": d.code, "windowsVirtualKeyCode": d.key_code, "nativeVirtualKeyCode": d.key_code, "modifiers": modifiers,
         });
-        if let Some(ref t) = d.text {
-            down["text"] = Value::String(t.clone());
-            down["unmodifiedText"] = Value::String(t.clone());
+        if send_down_text {
+            if let Some(ref t) = d.text {
+                down["text"] = Value::String(t.clone());
+                down["unmodifiedText"] = Value::String(t.clone());
+            }
         }
         self.page_cmd(sid, "Input.dispatchKeyEvent", down).await?;
-        if d.key == "Enter" && modifiers == 0 {
-            let _ = self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
+        if send_enter_char {
+            self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
                 "type": "char", "text": "\r", "unmodifiedText": "\r", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
-            })).await;
+            })).await?;
         }
         self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
             "type": "keyUp", "key": d.key, "code": d.code, "windowsVirtualKeyCode": d.key_code, "nativeVirtualKeyCode": d.key_code, "modifiers": modifiers,
@@ -3057,17 +3121,42 @@ const getViewportRect = (el) => {
         }
     }
     if (!r || (r.width === 0 && r.height === 0)) return null;
-    let offX = 0, offY = 0;
+    let left = r.left, top = r.top, width = r.width, height = r.height;
     for (const frameEl of getFrameChain(el)) {
         const fr = frameEl.getBoundingClientRect();
         const fwin = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
         const cs = fwin.getComputedStyle ? fwin.getComputedStyle(frameEl) : null;
+        const borderL = (frameEl.clientLeft || 0) || (cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0);
+        const borderT = (frameEl.clientTop || 0) || (cs ? (parseFloat(cs.borderTopWidth) || 0) : 0);
         const padL = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
         const padT = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
-        offX += fr.left + (frameEl.clientLeft || 0) + padL;
-        offY += fr.top + (frameEl.clientTop || 0) + padT;
+        const rawSx = frameEl.offsetWidth > 0 ? (fr.width / frameEl.offsetWidth) : 1;
+        const rawSy = frameEl.offsetHeight > 0 ? (fr.height / frameEl.offsetHeight) : 1;
+        const sx = (Number.isFinite(rawSx) && rawSx > 0) ? rawSx : 1;
+        const sy = (Number.isFinite(rawSy) && rawSy > 0) ? rawSy : 1;
+        left = fr.left + (borderL + padL + left) * sx;
+        top = fr.top + (borderT + padT + top) * sy;
+        width *= sx;
+        height *= sy;
     }
-    return { left: r.left + offX, top: r.top + offY, width: r.width, height: r.height };
+    return { left, top, width, height };
+};
+const hasTextDeep = (needle, root = document, visited = new Set()) => {
+    if (!root || !needle || visited.has(root)) return false;
+    visited.add(root);
+    const body = root.body || root;
+    const txt = body ? (body.innerText || body.textContent || '') : '';
+    if (txt.includes(needle)) return true;
+    for (const node of root.querySelectorAll('*')) {
+        if (node.shadowRoot && hasTextDeep(needle, node.shadowRoot, visited)) return true;
+        if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+            try {
+                const fdoc = node.contentDocument;
+                if (fdoc && hasTextDeep(needle, fdoc, visited)) return true;
+            } catch (_) {}
+        }
+    }
+    return false;
 };
 const getDeepActiveElement = () => {
     let cur = document.activeElement;
@@ -3111,13 +3200,17 @@ const fireEv = (el) => {
 };
 const findOpt = (opts, w) => opts.findIndex((o) => o.value === w || normText(o.text) === normText(w) || normText(o.label) === normText(w));"#;
 
-const SNAPSHOT_JS: &str = r#"(() => {
+const SNAPSHOT_JS: &str = r#"(startRefId) => {
     const MAX_LINES = 220, MAX_TEXT_LEN = 180;
     const refMap = new Map();
     globalThis.__adbRefs = refMap;
-    let nextRefId = (typeof globalThis.__adbNextRefId === 'number' && Number.isFinite(globalThis.__adbNextRefId) && globalThis.__adbNextRefId >= 1)
+    const prevWorld = (typeof globalThis.__adbNextRefId === 'number' && Number.isFinite(globalThis.__adbNextRefId) && globalThis.__adbNextRefId >= 1)
         ? Math.floor(globalThis.__adbNextRefId)
         : 1;
+    const fromHost = (typeof startRefId === 'number' && Number.isFinite(startRefId) && startRefId >= 1)
+        ? Math.floor(startRefId)
+        : 1;
+    let nextRefId = Math.max(prevWorld, fromHost);
     let refsAdded = 0;
     const shadowAncestors = new WeakSet();
     const markShadowAncestors = (host) => { for (let c = host; c; c = c.parentElement || (c.getRootNode && c.getRootNode().host) || null) shadowAncestors.add(c); };
@@ -3247,8 +3340,8 @@ const SNAPSHOT_JS: &str = r#"(() => {
     };
     if (document.body) walk(document.body);
     globalThis.__adbNextRefId = nextRefId;
-    return { url, title, refsCount: refsAdded, snapshot: lines.join('\n') };
-})()"#;
+    return { url, title, refsCount: refsAdded, nextRefId, snapshot: lines.join('\n') };
+}"#;
 
 #[cfg(test)]
 mod tests {
@@ -4593,5 +4686,79 @@ mod tests {
             }
         }
         session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_named_key_enter_does_not_double_emit_text_events() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.select_tab(None, Some("T1")).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+
+        session.press_key("Enter").await.unwrap();
+
+        let key_events: Vec<Value> = cdp.commands().into_iter()
+            .filter(|c| c["method"] == "Input.dispatchKeyEvent")
+            .map(|c| c["params"].clone())
+            .collect();
+        assert_eq!(key_events.len(), 3, "Enter must emit rawKeyDown + char + keyUp: {key_events:?}");
+        assert_eq!(key_events[0]["type"], json!("rawKeyDown"), "first Enter event must be rawKeyDown without text: {key_events:?}");
+        assert!(key_events[0].get("text").is_none(), "rawKeyDown for Enter must not carry text: {key_events:?}");
+        assert!(key_events[0].get("unmodifiedText").is_none(), "rawKeyDown for Enter must not carry unmodifiedText: {key_events:?}");
+        assert_eq!(key_events[1]["type"], json!("char"), "second Enter event must be char: {key_events:?}");
+        assert_eq!(key_events[1]["text"], json!("\r"));
+        assert_eq!(key_events[2]["type"], json!("keyUp"));
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_ref_counter_is_monotonic_across_tabs_and_navigations() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session.select_tab(None, Some("T1")).await.unwrap();
+
+        let s1 = session.snapshot().await.unwrap();
+        assert!(s1.text.contains("[ref=e1]"), "first snapshot should start at e1: {}", s1.text);
+
+        // Navigate (simulates new document / new isolated world)
+        session.navigate("https://fake.test/page2", Some(Duration::from_secs(5))).await.unwrap();
+        let s2 = session.snapshot().await.unwrap();
+        assert!(s2.text.contains("[ref=e2]"), "snapshot after navigation must continue at e2, not reset to e1: {}", s2.text);
+
+        // Open and switch to a new tab (completely separate isolated world)
+        session.new_tab(Some("about:blank"), false).await.unwrap();
+        let s3 = session.snapshot().await.unwrap();
+        assert!(s3.text.contains("[ref=e3]"), "snapshot on new tab must continue at e3, not reset to e1: {}", s3.text);
+
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn js_helpers_cover_scaled_iframe_wait_for_iframe_scroll_iframe_and_redacted_fill_errors() {
+        // #23: getViewportRect accounts for CSS transform scale via offsetWidth/offsetHeight with zero guard.
+        assert!(JS_DOM_HELPERS.contains("frameEl.offsetWidth"), "getViewportRect must compute scaleX via frameEl.offsetWidth");
+        assert!(JS_DOM_HELPERS.contains("frameEl.offsetHeight"), "getViewportRect must compute scaleY via frameEl.offsetHeight");
+
+        // #29: wait_for uses recursive same-origin iframe text traversal helper.
+        assert!(JS_DOM_HELPERS.contains("hasTextDeep"), "JS_DOM_HELPERS must provide hasTextDeep for same-origin iframes");
+
+        // #33: scroll targets ownerDocument.defaultView or nearest scrollable container.
+        let src = include_str!("cdp_session.rs");
+        assert!(src.contains("findScrollContainer"), "scroll must find nearest scrollable container within ownerDocument");
+        assert!(src.contains("frame_window"), "scroll must support scrolling iframe's contentWindow / ownerDocument.defaultView");
+
+        // #35: fill_form errors must never interpolate plaintext spec.value.
+        let fill_start = src.find("async fn fill_single_form_field").expect("fill_single_form_field");
+        let fill_end = src[fill_start..].find("pub async fn network_requests").expect("end of fill_single_form_field") + fill_start;
+        let fill_slice = &src[fill_start..fill_end];
+        assert!(!fill_slice.contains("'${{spec.value}}'"), "fill_single_form_field must not interpolate spec.value into error messages");
+        assert!(!fill_slice.contains("option '${{spec.value}}'"), "select error must not interpolate spec.value");
+        assert!(!fill_slice.contains("radio option '${{spec.value}}'"), "radio error must not interpolate spec.value");
+        assert!(!fill_slice.contains("checkbox value '${{spec.value}}'"), "checkbox error must not interpolate spec.value");
     }
 }

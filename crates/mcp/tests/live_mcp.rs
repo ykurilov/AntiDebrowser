@@ -31,6 +31,8 @@ const TEST_PAGE_HTML: &str = r#"<!doctype html>
     <label for="agree-box"><input id="agree-box" type="checkbox" /> Agree terms</label>
     <label for="bio-input">Bio</label>
     <input id="bio-input" type="text" placeholder="Short bio" value="" />
+    <label for="notes-area">Notes</label>
+    <textarea id="notes-area" placeholder="Multiline notes"></textarea>
     <label for="file-input">Upload file</label>
     <input id="file-input" type="file" />
     <button id="submit-btn" type="button">Greet</button>
@@ -119,6 +121,22 @@ const IFRAME_HOST_PAGE_HTML: &str = r#"<!doctype html>
   <div style="margin-top:90px;margin-left:70px">
     <iframe id="same-origin-frame" src="/iframe-child" style="width:420px;height:360px;border:6px solid #333;padding:10px"></iframe>
   </div>
+  <div style="margin-top:30px;margin-left:40px;height:140px">
+    <iframe id="scaled-frame" src="/iframe-scaled" style="width:420px;height:220px;border:8px solid #555;padding:12px;transform:scale(0.5);transform-origin:0 0"></iframe>
+  </div>
+</body></html>"#;
+
+const IFRAME_SCALED_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Scaled Iframe</title></head><body style="margin:0;padding:0">
+  <button id="scaled-btn" type="button" style="position:absolute;left:220px;top:110px;width:160px;height:50px">Scaled Frame Button</button>
+  <script>
+    window.__scaledClicked = false;
+    window.__scaledTrusted = false;
+    document.getElementById('scaled-btn').addEventListener('click', function (e) {
+      window.__scaledClicked = true;
+      window.__scaledTrusted = Boolean(e.isTrusted);
+    });
+  </script>
 </body></html>"#;
 
 const IFRAME_CHILD_PAGE_HTML: &str = r#"<!doctype html>
@@ -128,8 +146,12 @@ const IFRAME_CHILD_PAGE_HTML: &str = r#"<!doctype html>
   <input id="frame-num" type="number" placeholder="Frame Number" style="display:block;margin-top:12px;width:220px;height:28px" />
   <label for="frame-select">Frame Choice</label>
   <select id="frame-select" style="display:block;margin-top:12px"><option value="one">One</option><option value="two">Two</option></select>
+  <label><input id="frame-radio-a" type="radio" name="plan" value="alpha" /> Plan Alpha</label>
+  <label><input id="frame-radio-b" type="radio" name="plan" value="beta" /> Plan Beta</label>
   <label for="frame-file">Frame Upload</label>
   <input id="frame-file" type="file" style="display:block;margin-top:12px" />
+  <div id="frame-unique-text" style="margin-top:12px">Unique Iframe WaitFor Text</div>
+  <div style="height:1200px;margin-top:16px">Long scrollable iframe content</div>
   <script>
     window.__frameState = { hovered: false, clicked: false, clickTrusted: false, keydowns: [] };
     var btn = document.getElementById('frame-btn');
@@ -230,6 +252,12 @@ fn extract_all_refs(snapshot: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
+fn ref_num_bounds(refs: &std::collections::HashSet<String>) -> (u64, u64) {
+    let mut nums = refs.iter().filter_map(|r| r.strip_prefix('e')?.parse::<u64>().ok());
+    let first = nums.next().expect("non-empty numeric refs");
+    nums.fold((first, first), |(mn, mx), v| (mn.min(v), mx.max(v)))
+}
+
 async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -251,6 +279,8 @@ async fn start_fixture_http_server() -> (u16, CancellationToken, tokio::task::Jo
                             BLANK_TARGET_PAGE_HTML
                         } else if req_head.starts_with("GET /iframe-host") {
                             IFRAME_HOST_PAGE_HTML
+                        } else if req_head.starts_with("GET /iframe-scaled") {
+                            IFRAME_SCALED_PAGE_HTML
                         } else if req_head.starts_with("GET /iframe-child") {
                             IFRAME_CHILD_PAGE_HTML
                         } else {
@@ -368,6 +398,13 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(snap_text, "Greet") })).await["clicked"], true);
     assert_eq!(mcp.call_json("browser_wait_for", json!({ "selector": "#result", "text": "Hello, RustMCP!", "timeout_ms": 5000 })).await["matched"], true);
 
+    // 3a. #13 Single Enter in <textarea> produces exactly one newline (no double Enter).
+    assert_eq!(mcp.call_json("browser_type", json!({ "ref": extract_ref(snap_text, "Notes"), "text": "Line1", "clear": true })).await["typed"], true);
+    assert_eq!(mcp.call_json("browser_press_key", json!({ "key": "Enter" })).await["pressed"], true);
+    assert_eq!(mcp.call_json("browser_type", json!({ "text": "Line2" })).await["typed"], true);
+    let notes_val = mcp.call_json("browser_evaluate", json!({ "expression": "document.getElementById('notes-area').value" })).await;
+    assert_eq!(notes_val["value"], json!("Line1\nLine2"), "single Enter in <textarea> must insert exactly 1 newline: {notes_val}");
+
     // 3b. Stealth DOM & isTrusted checks: zero DOM ref attributes, zero attribute mutations, trusted click/type/fill_form, ref file upload
     let fill_res = mcp.call_json("browser_fill_form", json!({
         "fields": [
@@ -422,17 +459,64 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     let stale_click = mcp.call_raw("browser_click", json!({ "ref": stale_ref })).await;
     assert_eq!(stale_click["isError"], true, "clicking stale ref from previous snapshot must fail: {stale_click}");
 
-    // 3d. #33 Same-origin iframe (hover/click/type/select/upload/fill_form), #41 mismatch redaction, #42 Shift & Cyrillic.
+    // 3d. #22 Monotonic refs across navigation, #23 scaled iframe click, #29 wait_for(text) in iframe,
+    //     #33 scroll inside iframe, #35 fill_form select/radio/checkbox error redaction, #41/#42 checks.
     assert_eq!(mcp.call_json("browser_navigate", json!({ "url": format!("http://127.0.0.1:{site_port}/iframe-host") })).await["title"], "Iframe Host Lab");
     let fsnap = mcp.call("browser_snapshot", json!({})).await;
     let ftext = tool_text(&fsnap);
     assert!(ftext.contains("Frame Button"), "snapshot must include same-origin iframe elements:\n{ftext}");
+    assert!(ftext.contains("Scaled Frame Button"), "snapshot must include scaled same-origin iframe elements:\n{ftext}");
     assert!(!ftext.contains("Blocked Sandbox"), "sandboxed cross-origin iframe must be skipped safely:\n{ftext}");
+    let (_, max_ref_before_nav) = ref_num_bounds(&refs2);
+    let (min_ref_after_nav, max_ref_after_nav) = ref_num_bounds(&extract_all_refs(ftext));
+    assert!(min_ref_after_nav > max_ref_before_nav, "refs must stay monotonic across navigations: prev_max={max_ref_before_nav}, next_min={min_ref_after_nav}");
+
+    // #29: wait_for(text) traverses same-origin iframe.
+    assert_eq!(mcp.call_json("browser_wait_for", json!({ "text": "Unique Iframe WaitFor Text", "timeout_ms": 5000 })).await["matched"], true);
+
+    // #23: click inside transform: scale(0.5) iframe hits the button accurately.
+    assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(ftext, "Scaled Frame Button") })).await["clicked"], true);
+    let scaled_eval = mcp.call_json("browser_evaluate", json!({
+        "expression": "(() => { const w = document.getElementById('scaled-frame').contentWindow; return { clicked: w.__scaledClicked, trusted: w.__scaledTrusted }; })()"
+    })).await;
+    assert_eq!(scaled_eval["value"]["clicked"], json!(true), "click inside transform:scale(0.5) iframe missed button: {scaled_eval}");
+    assert_eq!(scaled_eval["value"]["trusted"], json!(true), "click inside scaled iframe must be trusted: {scaled_eval}");
+
+    // #33: browser_scroll on element inside same-origin iframe scrolls the iframe document.
+    let fscroll = mcp.call_json("browser_scroll", json!({
+        "ref": extract_ref(ftext, "Frame Button"),
+        "direction": "down",
+        "amount": 320
+    })).await;
+    assert_eq!(fscroll["scrolled"], json!(true), "iframe scroll failed: {fscroll}");
+    let frame_scroll_y = mcp.call_json("browser_evaluate", json!({
+        "expression": "document.getElementById('same-origin-frame').contentWindow.scrollY"
+    })).await;
+    assert!(frame_scroll_y["value"].as_f64().unwrap_or(0.0) > 0.0, "iframe window did not scroll: {frame_scroll_y} / {fscroll}");
+    // Reset iframe scroll back to top before clicking Frame Button.
+    let _ = mcp.call_json("browser_scroll", json!({ "ref": extract_ref(ftext, "Frame Button"), "direction": "up", "amount": 500 })).await;
 
     assert_eq!(mcp.call_json("browser_hover", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["hovered"], true);
     assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(ftext, "Frame Button") })).await["clicked"], true);
     assert_eq!(mcp.call_json("browser_type", json!({ "ref": extract_ref(ftext, "Frame Input"), "text": "Hi!Привет", "clear": true })).await["typed"], true);
     assert_eq!(mcp.call_json("browser_select_option", json!({ "ref": extract_ref(ftext, "Frame Choice"), "values": ["two"] })).await["selected"], true);
+
+    // #35: fill_form errors for select and radio must NOT echo plaintext secret values.
+    let secret_select = "SecretSelectOpt!987";
+    let secret_radio = "SecretRadioOpt!654";
+    let redacted_fill = mcp.call_json("browser_fill_form", json!({
+        "fields": [
+            { "ref": extract_ref(ftext, "Frame Choice"), "value": secret_select, "kind": "select" },
+            { "ref": extract_ref(ftext, "Plan Alpha"), "value": secret_radio, "kind": "radio" }
+        ]
+    })).await;
+    assert_eq!(redacted_fill["all_succeeded"], json!(false), "invalid select/radio must fail: {redacted_fill}");
+    assert_eq!(redacted_fill["failed_count"], json!(2));
+    let redacted_str = redacted_fill.to_string();
+    assert!(!redacted_str.contains(secret_select), "select error leaked secret value: {redacted_str}");
+    assert!(!redacted_str.contains(secret_radio), "radio error leaked secret value: {redacted_str}");
+    assert_eq!(redacted_fill["results"][0]["value_len"], json!(secret_select.chars().count()));
+    assert_eq!(redacted_fill["results"][1]["value_len"], json!(secret_radio.chars().count()));
 
     let iframe_upload = std::env::temp_dir().join(format!("antidebrowser-iframe-upload-{}.txt", Uuid::new_v4()));
     fs::write(&iframe_upload, b"iframe upload").unwrap();
@@ -520,12 +604,18 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     let blank_tid = blank_res["tab_id"].as_str().expect("blank tab_id").to_owned();
     assert_eq!(blank_res["url"].as_str().unwrap(), format!("http://127.0.0.1:{site_port}/blank-target"));
     let blank_snap = mcp.call("browser_snapshot", json!({})).await;
-    assert!(tool_text(&blank_snap).contains("Blank Target Reached"));
+    let blank_text = tool_text(&blank_snap);
+    assert!(blank_text.contains("Blank Target Reached"));
+    let (_, max_modal_ref) = ref_num_bounds(&extract_all_refs(mtext));
+    assert!(max_modal_ref > max_ref_after_nav, "modal refs must continue growing after iframe page");
     mcp.call("browser_tabs", json!({ "action": "close", "target_id": blank_tid })).await;
 
-    // 5. Background tab open/list/close
-    let new_tid = mcp.call_json("browser_tabs", json!({ "action": "new", "url": "about:blank" })).await["tab"]["target_id"].as_str().unwrap().to_owned();
+    // 5. Background tab open/list/close + #22 monotonic refs across tabs
+    let new_tid = mcp.call_json("browser_tabs", json!({ "action": "new", "url": format!("http://127.0.0.1:{site_port}/") })).await["tab"]["target_id"].as_str().unwrap().to_owned();
     assert!(mcp.call_json("browser_tabs", json!({ "action": "list" })).await["tabs"].as_array().unwrap().len() >= 2);
+    let new_tab_snap = mcp.call("browser_snapshot", json!({})).await;
+    let (min_new_tab_ref, _) = ref_num_bounds(&extract_all_refs(tool_text(&new_tab_snap)));
+    assert!(min_new_tab_ref > max_modal_ref, "refs on newly opened tab must stay monotonic: prev_max={max_modal_ref}, new_tab_min={min_new_tab_ref}");
     mcp.call("browser_tabs", json!({ "action": "close", "target_id": new_tid })).await;
 
     // 6. keep_open stays windowed & alive on close and EOF; normal profile closes on close and EOF
