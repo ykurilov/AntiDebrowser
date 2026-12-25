@@ -132,6 +132,8 @@ pub fn run() -> i32 {
         .invoke_handler(tauri::generate_handler![
             commands::ping, commands::get_bootstrap, commands::list_profiles, commands::create_profile,
             commands::update_profile, commands::trash_profile, commands::restore_profile, commands::purge_profile,
+            commands::list_profile_backups, commands::create_profile_backup,
+            commands::restore_profile_backup, commands::delete_profile_backup,
             commands::clone_profile, commands::set_keep_open, commands::start_profile, commands::stop_profile,
             commands::focus_profile, commands::get_runtime_views, commands::generate_fingerprint_preview,
             commands::capture_profile_fingerprint, commands::parse_proxy_input, commands::check_proxy_spec,
@@ -1026,5 +1028,55 @@ mod tests {
         assert!(del.deleted);
         assert_eq!(del.affected_profiles, 1);
         assert_eq!(state.store.get_profile(&p.id).unwrap().unwrap().proxy_id, None);
+    }
+
+    #[tokio::test]
+    async fn profile_backup_ipc_create_list_restore_delete_and_purge_cleanup() {
+        let tmp = TempDataDir::new("profile-backups-ipc");
+        let state = tmp.open_state();
+
+        let p = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Backup Test".into(),
+                ..Default::default()
+            },
+        );
+        let def_dir = state.profiles_root().join(&p.id).join("Default");
+        std::fs::create_dir_all(def_dir.join("Sessions")).unwrap();
+        std::fs::write(def_dir.join("Preferences"), br#"{"stage":1}"#).unwrap();
+        std::fs::write(def_dir.join("Sessions/Session_1"), b"tab-data").unwrap();
+
+        assert!(commands::list_profile_backups_impl(&state, &p.id).await.unwrap().is_empty());
+
+        let bk = commands::create_profile_backup_impl(&state, &p.id, Some("Снимок v1".into()))
+            .await
+            .unwrap();
+        assert_eq!(bk.note, "Снимок v1");
+        assert!(bk.has_sessions);
+
+        let listed = commands::list_profile_backups_impl(&state, &p.id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, bk.id);
+
+        // Mutate and restore
+        std::fs::write(def_dir.join("Preferences"), br#"{"stage":2}"#).unwrap();
+        let res = commands::restore_profile_backup_impl(&state, &p.id, &bk.id).await.unwrap();
+        assert_eq!(res.restored_backup_id, bk.id);
+        assert!(res.safety_backup_id.is_some());
+        assert!(!res.stopped_running_profile);
+        assert_eq!(std::fs::read_to_string(def_dir.join("Preferences")).unwrap(), r#"{"stage":1}"#);
+
+        // Delete original backup; safety backup still exists
+        assert!(commands::delete_profile_backup_impl(&state, &p.id, &bk.id).await.unwrap());
+        assert!(!commands::delete_profile_backup_impl(&state, &p.id, &bk.id).await.unwrap());
+        assert_eq!(commands::list_profile_backups_impl(&state, &p.id).await.unwrap().len(), 1);
+
+        // Purge profile removes all remaining backups on disk
+        let backups_dir = state.data_dir.join("backups").join(&p.id);
+        assert!(backups_dir.is_dir());
+        commands::trash_profile_impl(&state, &p.id).await.unwrap();
+        commands::purge_profile_impl(&state, &p.id).await.unwrap();
+        assert!(!backups_dir.exists());
     }
 }

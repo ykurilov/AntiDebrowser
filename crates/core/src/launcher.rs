@@ -634,6 +634,31 @@ impl Launcher {
         reap_orphan_holders(&user_data_dir).await?;
         finish_pending_cleanup_if_marked(&user_data_dir, &profile.close_cleanup).await?;
 
+        // Daily automatic backup while profile files are completely idle (non-fatal on error).
+        let backup_data_dir = self.inner.data_dir.clone();
+        let backup_profile_id = profile_id.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            crate::backup::maybe_create_daily_auto_backup(&backup_data_dir, &backup_profile_id)
+        })
+        .await
+        {
+            Ok(Ok(Some(info))) => {
+                tracing::info!(
+                    profile_id,
+                    backup_id = %info.id,
+                    size_bytes = info.size_bytes,
+                    "created daily auto backup before profile launch"
+                );
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(profile_id, error = %err, "daily auto backup failed; continuing launch");
+            }
+            Err(err) => {
+                tracing::warn!(profile_id, error = %err, "daily auto backup task panicked; continuing launch");
+            }
+        }
+
         if let Some(err) = self.launch_cancel_error(&launch_cancel) {
             return Err(err);
         }

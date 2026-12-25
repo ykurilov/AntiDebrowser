@@ -115,6 +115,33 @@ let credentials: T.CredentialSummary[] = [
   },
 ];
 
+let profileBackups: T.ProfileBackupInfo[] = [
+  {
+    id: "bk_20261224_100000_000_a1b2c3d4",
+    profile_id: "prof-agents-sg",
+    kind: "auto",
+    note: "",
+    created_at: (NOW - 86400) * 1000,
+    size_bytes: 2_450_000,
+    files_count: 18,
+    has_cookies: true,
+    has_logins: true,
+    has_sessions: true,
+  },
+  {
+    id: "bk_20261225_083000_000_e5f60718",
+    profile_id: "prof-agents-sg",
+    kind: "manual",
+    note: "После входа в Google и Suno",
+    created_at: (NOW - 7200) * 1000,
+    size_bytes: 2_610_000,
+    files_count: 19,
+    has_cookies: true,
+    has_logins: true,
+    has_sessions: true,
+  },
+];
+
 let mcpClients: T.McpClientInstallStatus[] = [
   { id: "claude", name: "Claude Code", config_path: "~/.claude.json", config_exists: true, installed: true, command_matches: true, current_command: MCP_BIN },
   { id: "codex", name: "Codex", config_path: "~/.codex/config.toml", config_exists: true, installed: false, command_matches: false, current_command: null },
@@ -283,7 +310,73 @@ export const mockApi = {
     profiles[idx] = { ...profiles[idx]!, trashed_at: 0 };
     return clone(profiles[idx]!);
   },
-  async purgeProfile(id: string) { profiles = profiles.filter((p) => p.id !== id); delete views[id]; },
+  async purgeProfile(id: string) {
+    profiles = profiles.filter((p) => p.id !== id);
+    delete views[id];
+    profileBackups = profileBackups.filter((b) => b.profile_id !== id);
+  },
+
+  async listProfileBackups(profileId: string): Promise<T.ProfileBackupInfo[]> {
+    return clone(
+      profileBackups
+        .filter((b) => b.profile_id === profileId)
+        .sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id)),
+    );
+  },
+  async createProfileBackup(profileId: string, note?: string | null): Promise<T.ProfileBackupInfo> {
+    byId(profileId);
+    await delay(150);
+    const now = Date.now();
+    const info: T.ProfileBackupInfo = {
+      id: `bk_${now}_${Math.random().toString(16).slice(2, 10)}`,
+      profile_id: profileId,
+      kind: "manual",
+      note: note?.trim() ?? "",
+      created_at: now,
+      size_bytes: 2_380_000,
+      files_count: 17,
+      has_cookies: true,
+      has_logins: true,
+      has_sessions: true,
+    };
+    profileBackups = [info, ...profileBackups];
+    return clone(info);
+  },
+  async restoreProfileBackup(profileId: string, backupId: string): Promise<T.RestoreBackupResult> {
+    byId(profileId);
+    const target = profileBackups.find((b) => b.profile_id === profileId && b.id === backupId);
+    if (!target) throw new Error(`Снимок '${backupId}' не найден`);
+    let stopped = false;
+    if (views[profileId]?.state === "running") {
+      await mockApi.stopProfile(profileId);
+      stopped = true;
+    }
+    await delay(180);
+    const now = Date.now();
+    const safety: T.ProfileBackupInfo = {
+      id: `bk_${now}_pre_${Math.random().toString(16).slice(2, 8)}`,
+      profile_id: profileId,
+      kind: "pre_restore",
+      note: `Автоснимок до отката к ${backupId}`,
+      created_at: now,
+      size_bytes: 2_410_000,
+      files_count: 18,
+      has_cookies: true,
+      has_logins: true,
+      has_sessions: true,
+    };
+    profileBackups = [safety, ...profileBackups];
+    return {
+      restored_backup_id: backupId,
+      safety_backup_id: safety.id,
+      stopped_running_profile: stopped,
+    };
+  },
+  async deleteProfileBackup(profileId: string, backupId: string): Promise<boolean> {
+    const before = profileBackups.length;
+    profileBackups = profileBackups.filter((b) => !(b.profile_id === profileId && b.id === backupId));
+    return profileBackups.length < before;
+  },
 
   async cloneProfile(id: string, newName: string, mode: T.CloneMode): Promise<T.Profile> {
     const src = profiles[byId(id)]!;

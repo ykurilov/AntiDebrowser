@@ -5,6 +5,26 @@ export type ProxyStatus = "working" | "unstable" | "failed" | "unavailable";
 export type PlatformOs = "macos" | "windows" | "linux";
 export type WebRtcPolicy = "disable_non_proxied_udp" | "default_public_interface_only" | "disabled";
 export type CloneMode = "settings_only" | "with_session_data";
+export type BackupKind = "auto" | "manual" | "pre_restore";
+
+export interface ProfileBackupInfo {
+  id: string;
+  profile_id: string;
+  kind: BackupKind;
+  note: string;
+  created_at: number;
+  size_bytes: number;
+  files_count: number;
+  has_cookies: boolean;
+  has_logins: boolean;
+  has_sessions: boolean;
+}
+
+export interface RestoreBackupResult {
+  restored_backup_id: string;
+  safety_backup_id: string | null;
+  stopped_running_profile: boolean;
+}
 export type ProfileLifecycleState = "stopped" | "starting" | "running" | "stopping" | "error";
 export type RuntimeKind = "chrome_for_testing" | "stock_chromium" | "patched_chromium";
 export type ThemePreference = "system" | "light" | "dark";

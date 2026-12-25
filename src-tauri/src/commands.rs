@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use antidebrowser_core::backup::{
+    self, BackupError, BackupKind, ProfileBackupInfo, RestoreBackupResult,
+};
 use antidebrowser_core::extensions::{
     compute_extension_id_from_dir_path, install_extension_from_archive,
     install_extension_from_dir, install_extension_from_webstore as core_install_webstore,
@@ -141,6 +144,20 @@ impl From<ProxyParseError> for CommandError {
 
 impl From<std::io::Error> for CommandError {
     fn from(err: std::io::Error) -> Self { Self(format!("Ошибка файловой системы: {err}")) }
+}
+
+impl From<BackupError> for CommandError {
+    fn from(err: BackupError) -> Self {
+        Self(match err {
+            BackupError::ProfileId(e) => format!("Некорректный ID профиля: {e}"),
+            BackupError::InvalidBackupId(id) => format!("Некорректный ID снимка '{id}'"),
+            BackupError::NotFound(id) => format!("Снимок '{id}' не найден"),
+            BackupError::EmptyProfile(_) => "У профиля ещё нет сохранённых данных для снимка — сначала откройте его хотя бы один раз".into(),
+            BackupError::CorruptManifest(d) => format!("Повреждён манифест снимка: {d}"),
+            BackupError::Sqlite(d) => format!("Ошибка резервного копирования базы SQLite: {d}"),
+            BackupError::Io(e) => format!("Ошибка файловой системы при работе со снимком: {e}"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -343,7 +360,99 @@ pub(crate) async fn purge_profile_impl(state: &AppState, profile_id: &str) -> Re
     state.launcher.wait_for_cache_clear(profile_id).await;
     let busy = state.launcher.is_profile_busy(profile_id).await;
     state.store.purge_trashed_profile(profile_id, &state.profiles_root(), busy)?;
+    let _ = backup::delete_all_profile_backups(&state.data_dir, profile_id);
     Ok(())
+}
+
+pub(crate) async fn list_profile_backups_impl(
+    state: &AppState,
+    profile_id: &str,
+) -> Result<Vec<ProfileBackupInfo>, CommandError> {
+    let data_dir = state.data_dir.clone();
+    let pid = profile_id.to_owned();
+    tokio::task::spawn_blocking(move || backup::list_profile_backups(&data_dir, &pid))
+        .await
+        .map_err(|e| CommandError::msg(format!("Сбой чтения списка снимков: {e}")))?
+        .map_err(CommandError::from)
+}
+
+pub(crate) async fn create_profile_backup_impl(
+    state: &AppState,
+    profile_id: &str,
+    note: Option<String>,
+) -> Result<ProfileBackupInfo, CommandError> {
+    if state.store.get_profile(profile_id)?.is_none() {
+        return Err(CommandError::msg(format!("Профиль '{profile_id}' не найден")));
+    }
+    let data_dir = state.data_dir.clone();
+    let pid = profile_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        backup::create_profile_backup(&data_dir, &pid, BackupKind::Manual, note.as_deref())
+    })
+    .await
+    .map_err(|e| CommandError::msg(format!("Сбой создания снимка профиля: {e}")))?
+    .map_err(CommandError::from)
+}
+
+pub(crate) async fn restore_profile_backup_impl(
+    state: &AppState,
+    profile_id: &str,
+    backup_id: &str,
+) -> Result<RestoreBackupResult, CommandError> {
+    if state.store.get_profile(profile_id)?.is_none() {
+        return Err(CommandError::msg(format!("Профиль '{profile_id}' не найден")));
+    }
+    backup::validate_backup_id(backup_id)?;
+
+    let mut stopped_running_profile = false;
+    let lock = state.launcher.get_profile_lock(profile_id);
+    let _guard = loop {
+        if state.launcher.is_profile_busy(profile_id).await {
+            let outcome = state.launcher.stop_profile(profile_id, false).await?;
+            if outcome.closed {
+                stopped_running_profile = true;
+            }
+        }
+        let guard = lock.lock().await;
+        if state.launcher.is_profile_busy(profile_id).await {
+            drop(guard);
+            let outcome = state.launcher.stop_profile(profile_id, false).await?;
+            if outcome.closed {
+                stopped_running_profile = true;
+            }
+            continue;
+        }
+        break guard;
+    };
+
+    state.launcher.wait_for_cache_clear(profile_id).await;
+
+    let data_dir = state.data_dir.clone();
+    let pid = profile_id.to_owned();
+    let bid = backup_id.to_owned();
+    let mut res = tokio::task::spawn_blocking(move || {
+        backup::restore_profile_backup(&data_dir, &pid, &bid)
+    })
+    .await
+    .map_err(|e| CommandError::msg(format!("Сбой отката профиля: {e}")))?
+    .map_err(CommandError::from)?;
+
+    res.stopped_running_profile = stopped_running_profile;
+    Ok(res)
+}
+
+pub(crate) async fn delete_profile_backup_impl(
+    state: &AppState,
+    profile_id: &str,
+    backup_id: &str,
+) -> Result<bool, CommandError> {
+    let data_dir = state.data_dir.clone();
+    let pid = profile_id.to_owned();
+    let bid = backup_id.to_owned();
+    tokio::task::spawn_blocking(move || backup::delete_profile_backup(&data_dir, &pid, &bid))
+        .await
+        .map_err(|e| CommandError::msg(format!("Сбой удаления снимка профиля: {e}")))?
+        .map_err(CommandError::from)
 }
 
 pub(crate) async fn clone_profile_impl(
@@ -942,6 +1051,26 @@ pub async fn restore_profile(state: State<'_, AppState>, profile_id: String) -> 
 #[tauri::command]
 pub async fn purge_profile(state: State<'_, AppState>, profile_id: String) -> Result<(), CommandError> {
     purge_profile_impl(&state, &profile_id).await
+}
+
+#[tauri::command]
+pub async fn list_profile_backups(state: State<'_, AppState>, profile_id: String) -> Result<Vec<ProfileBackupInfo>, CommandError> {
+    list_profile_backups_impl(&state, &profile_id).await
+}
+
+#[tauri::command]
+pub async fn create_profile_backup(state: State<'_, AppState>, profile_id: String, note: Option<String>) -> Result<ProfileBackupInfo, CommandError> {
+    create_profile_backup_impl(&state, &profile_id, note).await
+}
+
+#[tauri::command]
+pub async fn restore_profile_backup(state: State<'_, AppState>, profile_id: String, backup_id: String) -> Result<RestoreBackupResult, CommandError> {
+    restore_profile_backup_impl(&state, &profile_id, &backup_id).await
+}
+
+#[tauri::command]
+pub async fn delete_profile_backup(state: State<'_, AppState>, profile_id: String, backup_id: String) -> Result<bool, CommandError> {
+    delete_profile_backup_impl(&state, &profile_id, &backup_id).await
 }
 
 #[tauri::command]

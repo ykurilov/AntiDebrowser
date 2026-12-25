@@ -3,6 +3,7 @@ import { ArrowDownCircle, Loader2 } from "lucide-react";
 import { api, formatError, isTauriRuntime } from "./api/client";
 import { CloneProfileModal } from "./components/CloneProfileModal";
 import { ExtensionsWorkspace } from "./components/ExtensionsWorkspace";
+import { ProfileBackupsModal } from "./components/ProfileBackupsModal";
 import { ProfileFormModal } from "./components/ProfileFormModal";
 import { ProfileList } from "./components/ProfileList";
 import { ProxiesWorkspace } from "./components/ProxiesWorkspace";
@@ -66,6 +67,7 @@ export function App() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [cloneTarget, setCloneTarget] = useState<T.Profile | null>(null);
+  const [backupsTarget, setBackupsTarget] = useState<T.Profile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
   const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
@@ -276,7 +278,7 @@ export function App() {
   }, [touchRuntime, syncFromBackend]);
 
   useEffect(() => {
-    const anyModalOpen = Boolean(createOpen || editingProfileId || cloneTarget || settingsOpen);
+    const anyModalOpen = Boolean(createOpen || editingProfileId || cloneTarget || backupsTarget || settingsOpen);
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         if (anyModalOpen) return;
@@ -285,13 +287,13 @@ export function App() {
         if (anyModalOpen || loading || !bootstrappedRef.current) return;
         e.preventDefault(); setEditingProfileId(null); setCreateOpen(true);
       } else if (e.key === "Escape") {
-        if (createOpen || editingProfileId || cloneTarget) return;
+        if (createOpen || editingProfileId || cloneTarget || backupsTarget) return;
         if (settingsOpen) setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createOpen, editingProfileId, cloneTarget, settingsOpen, loading]);
+  }, [createOpen, editingProfileId, cloneTarget, backupsTarget, settingsOpen, loading]);
 
   const activeProfiles = useMemo(() => profiles.filter((p) => p.trashed_at === 0), [profiles]);
   const trashedProfiles = useMemo(() => profiles.filter((p) => p.trashed_at > 0), [profiles]);
@@ -809,6 +811,7 @@ export function App() {
             onFocusProfile={(id) => void runAction("Не удалось вывести окно на передний план", () => api.focusProfile(id))}
             onEditProfile={(p) => { setCreateOpen(false); setEditingProfileId(p.id); }}
             onCloneProfile={setCloneTarget}
+            onBackupsProfile={setBackupsTarget}
             onTrashProfile={(p) => void runAction("Не удалось переместить в корзину", async () => {
               bumpSyncEpoch();
               const trashed = await api.trashProfile(p.id);
@@ -893,6 +896,19 @@ export function App() {
           isRunning={["running", "starting", "stopping"].includes(runtimeById[cloneTarget.id]?.state ?? "stopped")}
           onClose={() => setCloneTarget((cur) => (cur?.id === cloneTarget.id ? null : cur))}
           onClone={handleCloneProfile}
+        />
+      )}
+
+      {backupsTarget && (
+        <ProfileBackupsModal
+          key={backupsTarget.id}
+          profile={backupsTarget}
+          isRunning={["running", "starting", "stopping"].includes(runtimeById[backupsTarget.id]?.state ?? "stopped")}
+          onClose={() => setBackupsTarget((cur) => (cur?.id === backupsTarget.id ? null : cur))}
+          onRestored={(stoppedRunning) => {
+            if (stoppedRunning) void syncFromBackend();
+          }}
+          onNotify={notify}
         />
       )}
 

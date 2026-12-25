@@ -538,6 +538,13 @@ impl Store {
         if has_dir {
             remove_purged_dir_with_retries(doomed);
         }
+        if profiles_root.file_name().and_then(|n| n.to_str()) == Some("profiles") {
+            if let Some(data_dir) = profiles_root.parent() {
+                if let Err(err) = crate::backup::delete_all_profile_backups(data_dir, id) {
+                    tracing::warn!(profile_id = id, error = %err, "failed to remove profile backups on purge");
+                }
+            }
+        }
         Ok(())
     }
 

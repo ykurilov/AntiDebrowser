@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, AppWindow, Copy, Loader2, Pencil, Pin, Play, Plus, RefreshCw,
+  AlertTriangle, AppWindow, Copy, History, Loader2, Pencil, Pin, Play, Plus, RefreshCw,
   RotateCcw, ShieldCheck, ShieldOff, Square, Star, Trash2,
 } from "lucide-react";
 import type { CloseCleanupPolicy, Profile, ProfileRuntimeView, SavedProxyView, ViewMode } from "../types";
@@ -35,6 +35,7 @@ interface ProfileListProps {
   onFocusProfile: (profileId: string) => void;
   onEditProfile: (profile: Profile) => void;
   onCloneProfile: (profile: Profile) => void;
+  onBackupsProfile: (profile: Profile) => void;
   onTrashProfile: (profile: Profile) => void;
   onRestoreProfile: (profile: Profile) => void;
   onPurgeProfile: (profile: Profile) => void;
@@ -44,7 +45,7 @@ interface ProfileListProps {
 
 export function ProfileList({
   profiles, savedProxiesById = {}, runtimeById, defaultAgentProfileId = null, viewMode, isTrashView, hasActiveFilters,
-  onStartProfile, onStopProfile, onFocusProfile, onEditProfile, onCloneProfile,
+  onStartProfile, onStopProfile, onFocusProfile, onEditProfile, onCloneProfile, onBackupsProfile,
   onTrashProfile, onRestoreProfile, onPurgeProfile, onResetFilters, onCreateProfile,
 }: ProfileListProps) {
   if (profiles.length === 0) {
@@ -99,7 +100,7 @@ export function ProfileList({
     <ProfileActions
       isRunning={isRunning} isBusy={isBusy} isTrashView={isTrashView} compact={compact}
       onStart={() => onStartProfile(p.id)} onStop={() => onStopProfile(p.id)} onFocus={() => onFocusProfile(p.id)}
-      onEdit={() => onEditProfile(p)} onClone={() => onCloneProfile(p)} onTrash={() => onTrashProfile(p)}
+      onEdit={() => onEditProfile(p)} onClone={() => onCloneProfile(p)} onBackups={() => onBackupsProfile(p)} onTrash={() => onTrashProfile(p)}
       onRestore={() => onRestoreProfile(p)} onPurge={() => onPurgeProfile(p)}
     />
   );
@@ -284,11 +285,11 @@ function ProxyInline({ presentation }: { presentation: ReturnType<typeof getProx
 
 function ProfileActions({
   isRunning, isBusy, isTrashView, compact = false,
-  onStart, onStop, onFocus, onEdit, onClone, onTrash, onRestore, onPurge,
+  onStart, onStop, onFocus, onEdit, onClone, onBackups, onTrash, onRestore, onPurge,
 }: {
   isRunning: boolean; isBusy: boolean; isTrashView: boolean; compact?: boolean;
   onStart: () => void; onStop: () => void; onFocus: () => void; onEdit: () => void;
-  onClone: () => void; onTrash: () => void; onRestore: () => void; onPurge: () => void;
+  onClone: () => void; onBackups: () => void; onTrash: () => void; onRestore: () => void; onPurge: () => void;
 }) {
   if (isTrashView) {
     return (
@@ -313,6 +314,7 @@ function ProfileActions({
       )}
       <div className="lg-pill-group">
         <button type="button" onClick={onEdit} title="Редактировать профиль" aria-label="Редактировать профиль"><Pencil className="w-3 h-3" /></button>
+        <button type="button" onClick={onBackups} title="Снимки профиля" aria-label="Снимки профиля"><History className="w-3 h-3" /></button>
         <button type="button" onClick={onClone} title="Клонировать профиль" aria-label="Клонировать профиль"><Copy className="w-3 h-3" /></button>
         <button type="button" onClick={onTrash} title={trashLabel} aria-label={trashLabel} disabled={isRunning || isBusy} className="hover:!text-[var(--danger-text)] hover:!bg-[var(--danger-soft)]">
           <Trash2 className="w-3 h-3" />
