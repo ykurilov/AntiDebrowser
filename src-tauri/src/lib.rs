@@ -1256,4 +1256,191 @@ mod tests {
         commands::purge_profile_impl(&state, &p.id).await.unwrap();
         assert!(!backups_dir.exists());
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn purge_profile_preserves_backups_when_purge_trashed_profile_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDataDir::new("purge-preserves-backups-on-err");
+        let state = tmp.open_state();
+
+        let p = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Backup Preserve".into(),
+                ..Default::default()
+            },
+        );
+        let def_dir = state.profiles_root().join(&p.id).join("Default");
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::write(def_dir.join("Preferences"), br#"{"keep":true}"#).unwrap();
+
+        let bk = commands::create_profile_backup_impl(&state, &p.id, Some("Важный снимок".into()))
+            .await
+            .unwrap();
+        commands::trash_profile_impl(&state, &p.id).await.unwrap();
+
+        let profiles_root = state.profiles_root();
+        let orig_mode = std::fs::metadata(&profiles_root).unwrap().permissions().mode();
+        let mut ro_perms = std::fs::metadata(&profiles_root).unwrap().permissions();
+        ro_perms.set_mode(0o500);
+        std::fs::set_permissions(&profiles_root, ro_perms).unwrap();
+
+        let purge_res = commands::purge_profile_impl(&state, &p.id).await;
+
+        let mut rw_perms = std::fs::metadata(&profiles_root).unwrap().permissions();
+        rw_perms.set_mode(orig_mode);
+        std::fs::set_permissions(&profiles_root, rw_perms).unwrap();
+
+        assert!(purge_res.is_err(), "purge must fail when profiles_root is read-only");
+        assert!(state.store.get_profile(&p.id).unwrap().is_some(), "profile must remain in store");
+
+        let backups_after = commands::list_profile_backups_impl(&state, &p.id).await.unwrap();
+        assert_eq!(backups_after.len(), 1, "backups must be restored after failed purge");
+        assert_eq!(backups_after[0].id, bk.id);
+
+        // No leftover .purging-* quarantine directories
+        let backups_root = state.data_dir.join("backups");
+        let leftover_quarantine = std::fs::read_dir(&backups_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".purging-"));
+        assert!(!leftover_quarantine, "quarantine dir must be restored, not left behind");
+
+        // Retrying after unlocking succeeds and cleans up backups
+        commands::purge_profile_impl(&state, &p.id).await.unwrap();
+        assert!(!backups_root.join(&p.id).exists());
+    }
+
+    #[tokio::test]
+    async fn check_all_saved_proxies_continues_past_corrupted_record() {
+        let tmp = TempDataDir::new("check-all-corrupt-proxy");
+        let state = tmp.open_state();
+
+        let bad = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Corrupt Proxy".into(),
+                proxy_input: Some("socks5://user:secret@198.51.100.10:1080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+
+        // Bind and immediately drop a local port so check_proxy fails fast with ConnectionRefused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let good = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Healthy Record Proxy".into(),
+                proxy_input: Some(format!("http://127.0.0.1:{unused_port}")),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(good.last_check.is_none());
+
+        // Corrupt the encrypted password of the first saved proxy directly in SQLite.
+        let db_path = state.data_dir.join("antidebrowser.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE saved_proxies SET password = 'enc:v1:corrupted-ciphertext' WHERE id = ?1",
+                rusqlite::params![&bad.id],
+            )
+            .unwrap();
+        }
+        assert!(state.store.get_saved_proxy(&bad.id).is_err());
+
+        let err = commands::check_all_saved_proxies_impl(&state)
+            .await
+            .unwrap_err()
+            .into_string();
+        assert!(err.contains("Corrupt Proxy"), "error should mention corrupt proxy: {err}");
+
+        // The second proxy must still have been checked and its last_check persisted.
+        let refreshed_good = state.store.get_saved_proxy_view(&good.id).unwrap().unwrap();
+        assert!(
+            refreshed_good.last_check.is_some(),
+            "healthy saved proxy must still be checked when an earlier proxy fails to decrypt"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_saved_proxy_waits_for_linked_profile_locks() {
+        let tmp = TempDataDir::new("delete-proxy-locks");
+        let state = tmp.open_state();
+
+        let created = commands::create_saved_proxy_impl(
+            &state,
+            SavedProxyCreateCommandInput {
+                name: "Locked Proxy".into(),
+                proxy_input: Some("socks5://u:p@198.51.100.55:1080".into()),
+                default_scheme: None,
+                spec: None,
+                scheme: None,
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+
+        let p1 = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Linked A".into(),
+                proxy_id: Some(created.id.clone()),
+                ..Default::default()
+            },
+        );
+        let _p2 = mk_profile(
+            &state,
+            ProfileCreateInput {
+                name: "Linked B".into(),
+                proxy_id: Some(created.id.clone()),
+                ..Default::default()
+            },
+        );
+
+        let lock1 = state.launcher.get_profile_lock(&p1.id);
+        let guard1 = lock1.lock_owned().await;
+
+        let delete_fut = commands::delete_saved_proxy_impl(&state, &created.id);
+        tokio::pin!(delete_fut);
+
+        let finished_while_locked = tokio::select! {
+            _ = &mut delete_fut => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => false,
+        };
+        assert!(
+            !finished_while_locked,
+            "delete_saved_proxy_impl must wait for linked profile locks before deleting"
+        );
+
+        drop(guard1);
+        let del = delete_fut.await.unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.affected_profiles, 2);
+    }
 }

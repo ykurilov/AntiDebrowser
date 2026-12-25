@@ -1,4 +1,4 @@
-import { useMemo, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import {
   AlertCircle, AlertTriangle, CheckCircle2, Eye, Globe, Loader2, Lock, Pencil, Plus,
   RefreshCw, RotateCcw, Search, ShieldCheck, Trash2, Wifi, X,
@@ -393,6 +393,7 @@ export function ProxiesWorkspace({
 
       {modalMode && (
         <SavedProxyFormModal
+          key={modalMode === "edit" && editingProxy ? editingProxy.id : "create"}
           mode={modalMode}
           proxy={editingProxy}
           onClose={() => { setModalMode(null); setEditingProxy(null); }}
@@ -408,7 +409,7 @@ export function ProxiesWorkspace({
           }}
           onChecked={(updated) => {
             onSavedProxiesChanged((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-            setEditingProxy(updated);
+            setEditingProxy((prev) => (prev && prev.id === updated.id ? updated : prev));
           }}
           onNotify={onNotify}
         />
@@ -447,6 +448,17 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const activeProxyIdRef = useRef<string | null>(proxy?.id ?? null);
+  activeProxyIdRef.current = proxy?.id ?? null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const hasUnsavedProxySpecChanges = Boolean(
     revealed && (
       editScheme !== revealed.scheme ||
@@ -460,10 +472,12 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
 
   const handleReveal = async () => {
     if (!proxy || revealing) return;
+    const targetProxyId = proxy.id;
     setRevealing(true);
     setError(null);
     try {
-      const data = await api.revealSavedProxy(proxy.id);
+      const data = await api.revealSavedProxy(targetProxyId);
+      if (!mountedRef.current || activeProxyIdRef.current !== targetProxyId) return;
       setRevealed(data);
       setEditScheme(data.scheme);
       setEditHost(data.host);
@@ -472,18 +486,23 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
       setEditPassword("");
       setClearExistingPassword(false);
     } catch (err) {
+      if (!mountedRef.current || activeProxyIdRef.current !== targetProxyId) return;
       setError(formatError(err));
     } finally {
-      setRevealing(false);
+      if (mountedRef.current && activeProxyIdRef.current === targetProxyId) {
+        setRevealing(false);
+      }
     }
   };
 
   const handleCheck = async () => {
     if (!proxy || checking) return;
+    const targetProxyId = proxy.id;
     setChecking(true);
     setError(null);
     try {
-      const updated = await api.checkSavedProxy(proxy.id);
+      const updated = await api.checkSavedProxy(targetProxyId);
+      if (!mountedRef.current || activeProxyIdRef.current !== targetProxyId) return;
       onChecked(updated);
       const st = savedProxyStatusMeta(updated);
       if (updated.last_check?.region_changed_from) {
@@ -500,9 +519,12 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
         );
       }
     } catch (err) {
+      if (!mountedRef.current || activeProxyIdRef.current !== targetProxyId) return;
       setError(formatError(err));
     } finally {
-      setChecking(false);
+      if (mountedRef.current && activeProxyIdRef.current === targetProxyId) {
+        setChecking(false);
+      }
     }
   };
 

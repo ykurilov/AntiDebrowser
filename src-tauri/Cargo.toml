@@ -28,6 +28,7 @@ tokio-util.workspace = true
 dirs.workspace = true
 rand.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-uuid.workspace = true
+rusqlite.workspace = true
