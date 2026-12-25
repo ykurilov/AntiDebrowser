@@ -28,14 +28,42 @@ const TEST_PAGE_HTML: &str = r#"<!doctype html>
   <form id="greet-form" onsubmit="event.preventDefault();">
     <label for="name-input">Your name</label>
     <input id="name-input" type="text" placeholder="Your name" value="OldValue" />
+    <label for="agree-box"><input id="agree-box" type="checkbox" /> Agree terms</label>
+    <label for="bio-input">Bio</label>
+    <input id="bio-input" type="text" placeholder="Short bio" value="" />
+    <label for="file-input">Upload file</label>
+    <input id="file-input" type="file" />
     <button id="submit-btn" type="button">Greet</button>
   </form>
   <div id="result">Waiting...</div>
   <script>
-    document.getElementById('submit-btn').addEventListener('click', function () {
+    window.__attrMutations = [];
+    window.__trustedLog = { click: [], input: [], keydown: [], checkboxClick: [] };
+    new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        if (records[i].type === 'attributes') {
+          window.__attrMutations.push(records[i].attributeName);
+        }
+      }
+    }).observe(document.documentElement, { attributes: true, subtree: true });
+
+    document.getElementById('submit-btn').addEventListener('click', function (e) {
+      window.__trustedLog.click.push(Boolean(e.isTrusted));
       var v = document.getElementById('name-input').value;
       document.getElementById('result').textContent = 'Hello, ' + v + '!';
       console.log('GREETED:' + v);
+    });
+    document.getElementById('name-input').addEventListener('input', function (e) {
+      window.__trustedLog.input.push(Boolean(e.isTrusted));
+    });
+    document.getElementById('name-input').addEventListener('keydown', function (e) {
+      window.__trustedLog.keydown.push(Boolean(e.isTrusted));
+    });
+    document.getElementById('bio-input').addEventListener('input', function (e) {
+      window.__trustedLog.input.push(Boolean(e.isTrusted));
+    });
+    document.getElementById('agree-box').addEventListener('click', function (e) {
+      window.__trustedLog.checkboxClick.push(Boolean(e.isTrusted));
     });
   </script>
 </body></html>"#;
@@ -294,6 +322,38 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     assert_eq!(mcp.call_json("browser_type", json!({ "ref": extract_ref(snap_text, "Your name"), "text": "RustMCP", "clear": true })).await["typed"], true);
     assert_eq!(mcp.call_json("browser_click", json!({ "ref": extract_ref(snap_text, "Greet") })).await["clicked"], true);
     assert_eq!(mcp.call_json("browser_wait_for", json!({ "selector": "#result", "text": "Hello, RustMCP!", "timeout_ms": 5000 })).await["matched"], true);
+
+    // 3b. Stealth DOM & isTrusted checks: zero DOM ref attributes, zero attribute mutations, trusted click/type/fill_form, ref file upload
+    let fill_res = mcp.call_json("browser_fill_form", json!({
+        "fields": [
+            { "ref": extract_ref(snap_text, "textbox \"Bio\""), "value": "Human bio" },
+            { "ref": extract_ref(snap_text, "Agree terms"), "value": "true", "kind": "checkbox" }
+        ]
+    })).await;
+    assert_eq!(fill_res["all_succeeded"], true, "browser_fill_form failed: {fill_res}");
+
+    let upload_tmp = std::env::temp_dir().join(format!("antidebrowser-live-upload-{}.txt", Uuid::new_v4()));
+    fs::write(&upload_tmp, b"stealth upload").unwrap();
+    let upload_res = mcp.call_json("browser_file_upload", json!({
+        "ref": extract_ref(snap_text, "Upload file"),
+        "paths": [upload_tmp.to_string_lossy()]
+    })).await;
+    let _ = fs::remove_file(&upload_tmp);
+    assert_eq!(upload_res["uploaded"], true, "browser_file_upload by ref failed: {upload_res}");
+
+    let stealth_eval = mcp.call_json("browser_evaluate", json!({
+        "expression": concat!("({ dataAdbRefCount: document.querySelectorAll('[data-adb", "-ref]').length, attrMutations: window.__attrMutations, trustedLog: window.__trustedLog, bio: document.getElementById('bio-input').value, agreed: document.getElementById('agree-box').checked, uploadedFile: document.getElementById('file-input').files[0] ? document.getElementById('file-input').files[0].name : null })")
+    })).await;
+    assert_eq!(stealth_eval["value"]["dataAdbRefCount"], 0, "DOM must contain 0 ref attributes: {stealth_eval}");
+    assert_eq!(stealth_eval["value"]["attrMutations"], json!([]), "MutationObserver must see 0 attribute mutations: {stealth_eval}");
+    assert_eq!(stealth_eval["value"]["bio"], "Human bio");
+    assert_eq!(stealth_eval["value"]["agreed"], true);
+    assert!(stealth_eval["value"]["uploadedFile"].as_str().unwrap_or("").starts_with("antidebrowser-live-upload-"));
+    for key in ["click", "input", "keydown", "checkboxClick"] {
+        let arr = stealth_eval["value"]["trustedLog"][key].as_array().expect("trustedLog array");
+        assert!(!arr.is_empty(), "expected non-empty trustedLog.{key}: {stealth_eval}");
+        assert!(arr.iter().all(|v| v.as_bool() == Some(true)), "all {key} events must have isTrusted === true: {stealth_eval}");
+    }
 
     let eval = mcp.call_json("browser_evaluate", json!({ "expression": "({ result: document.getElementById('result').textContent, webdriver: navigator.webdriver })" })).await;
     assert_eq!((eval["value"]["result"].as_str(), eval["value"]["webdriver"].as_bool()), (Some("Hello, RustMCP!"), Some(false)));

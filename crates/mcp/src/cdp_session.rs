@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use antidebrowser_core::cdp::fetch_cdp_version;
 use antidebrowser_core::local_api::default_data_dir;
-use antidebrowser_core::models::{PacingConfig, PacingMode};
+use antidebrowser_core::models::{GeolocationConfig, PacingConfig, PacingMode};
 use antidebrowser_core::process_macos::strip_windows_verbatim_prefix;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -38,6 +38,8 @@ const DEFAULT_SCROLL_AMOUNT: i32 = 600;
 const WAIT_CHECK_MAX_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_EVENT_DRAIN: Duration = Duration::from_millis(10);
 const DCL_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ISOLATED_WORLD_NAME: &str = "antidebrowser_internal";
+const HUMAN_CHAR_TYPING_LIMIT: usize = 120;
 
 macro_rules! with_scoped_focus {
     ($self:expr, $sid:expr, $body:block) => {{
@@ -256,6 +258,9 @@ struct SessionState {
     owned_tab_ids: HashSet<String>,
     attached_sessions: HashMap<String, String>,
     session_to_target: HashMap<String, String>,
+    isolated_worlds: HashMap<String, i64>,
+    last_mouse_pos: Option<(f64, f64)>,
+    geolocation_override: Option<GeolocationConfig>,
     console_logs: HashMap<String, VecDeque<ConsoleEntry>>,
     console_replay_capture: Option<(String, Vec<ConsoleEntry>)>,
     pending_dialogs: HashMap<String, DialogInfo>,
@@ -310,6 +315,8 @@ impl CdpBrowserSession {
     }
     pub fn set_blocked_data_dir(&mut self, dir: PathBuf) { self.st.blocked_data_dir = Some(dir); }
     pub fn set_isolate_user_tabs(&mut self, isolate: bool) { self.st.isolate_user_tabs = isolate; }
+    pub fn set_geolocation_override(&mut self, geo: Option<GeolocationConfig>) { self.st.geolocation_override = geo; }
+    pub fn last_mouse_pos(&self) -> Option<(f64, f64)> { self.st.last_mouse_pos }
     pub fn mark_action_completed(&mut self) { self.st.last_action_at = Some(Instant::now()); }
     pub fn last_action_at(&self) -> Option<Instant> { self.st.last_action_at }
     pub fn set_last_action_at(&mut self, ts: Option<Instant>) {
@@ -519,6 +526,7 @@ impl CdpBrowserSession {
         self.discard_stale_load_events(&sid).await;
 
         let send_rem = deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_millis(1));
+        self.st.isolated_worlds.remove(&sid);
         let nav = self.send_command("Page.navigate", json!({ "url": target_url }), Some(&sid), send_rem).await?;
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.mark_action_completed();
@@ -563,6 +571,7 @@ impl CdpBrowserSession {
             && cur_url.split('#').next() == prev_url.split('#').next();
         self.discard_stale_load_events(&sid).await;
         let send_rem = deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_millis(1));
+        self.st.isolated_worlds.remove(&sid);
         self.send_command("Page.navigateToHistoryEntry", json!({ "entryId": prev_id }), Some(&sid), send_rem).await?;
         let outcome = if is_hash_only {
             if self.has_pending_dialog_for_session(&sid) { NavSettleOutcome::PendingDialog } else { NavSettleOutcome::Settled }
@@ -642,7 +651,7 @@ impl CdpBrowserSession {
             });
         }
 
-        let val = self.eval_js(&sid, SNAPSHOT_JS, DEFAULT_CMD_TIMEOUT).await?;
+        let val = self.eval_isolated_js(&sid, SNAPSHOT_JS, DEFAULT_CMD_TIMEOUT).await?;
         let (url, title) = (str_field(&val, "url").to_owned(), str_field(&val, "title").to_owned());
         let refs_count = val.get("refsCount").and_then(Value::as_u64).unwrap_or(0) as usize;
         let mut text = str_field(&val, "snapshot").to_owned();
@@ -658,17 +667,19 @@ impl CdpBrowserSession {
     }
 
     pub async fn click(&mut self, ref_id: Option<&str>, selector: Option<&str>) -> Result<Value, CdpSessionError> {
-        let sel = build_element_selector(ref_id, selector)?;
+        let target = resolve_element_target(ref_id, selector)?;
+        let label = target.display_label();
         let (target_id, sid) = self.ensure_active_session().await?;
         let mode = self.pace_before_action(None).await;
         self.acquire_scoped_focus(&sid).await?;
         let click_outcome = async {
-            let (x, y, tag) = self.locate_and_scroll_element(&sid, &sel).await?;
-            if let Some(url) = self.detect_target_blank_link(&sid, &sel, x, y).await {
-                return Ok::<_, CdpSessionError>((x, y, tag, Some(url)));
+            let el_box = self.locate_and_scroll_element(&sid, &target).await?;
+            let (x, y) = pick_human_click_point(el_box.left, el_box.top, el_box.width, el_box.height);
+            if let Some(url) = self.detect_target_blank_link(&sid, &target, x, y).await {
+                return Ok::<_, CdpSessionError>((x, y, el_box.tag, Some(url)));
             }
             self.dispatch_mouse_click(&sid, x, y, mode).await?;
-            Ok((x, y, tag, None))
+            Ok((x, y, el_box.tag, None))
         }
         .await;
         self.release_scoped_focus(&sid).await;
@@ -682,14 +693,14 @@ impl CdpBrowserSession {
                 "target_id": tab.target_id,
                 "source_target_id": target_id,
                 "url": url,
-                "selector": sel,
+                "selector": label,
                 "tag": tag,
                 "x": x,
                 "y": y
             }));
         }
         self.mark_action_completed();
-        Ok(json!({ "clicked": true, "target_id": target_id, "selector": sel, "tag": tag, "x": x, "y": y }))
+        Ok(json!({ "clicked": true, "target_id": target_id, "selector": label, "tag": tag, "x": x, "y": y }))
     }
 
     pub async fn type_text(
@@ -700,25 +711,32 @@ impl CdpBrowserSession {
         clear: bool,
         submit: bool,
     ) -> Result<Value, CdpSessionError> {
-        let sel = opt_selector(ref_id, selector)?;
+        let target = opt_element_target(ref_id, selector)?;
+        let label = target.as_ref().map(ElementTarget::display_label);
         let (target_id, sid) = self.ensure_active_session().await?;
         let mode = self.pace_before_action(None).await;
         with_scoped_focus!(self, &sid, {
-            if let Some(ref s) = sel {
-                let (x, y, _) = self.locate_and_scroll_element(&sid, s).await?;
+            if let Some(ref t) = target {
+                let el_box = self.locate_and_scroll_element(&sid, t).await?;
+                let (x, y) = pick_human_click_point(el_box.left, el_box.top, el_box.width, el_box.height);
                 self.dispatch_mouse_click(&sid, x, y, mode).await?;
-                self.focus_element_js(&sid, s, clear).await?;
-                if clear { let _ = self.dispatch_named_key(&sid, "Backspace").await; }
+                self.focus_and_select_element(&sid, Some(t), clear).await?;
+                if clear {
+                    let _ = self.dispatch_named_key(&sid, "Backspace").await;
+                    let _ = self.clear_remaining_if_needed(&sid, Some(t)).await;
+                }
             } else if clear {
-                let _ = self.eval_dom_js(&sid, "const el = document.activeElement; if (!el) return false; setVal(el, ''); fireEv(el); return true;", DEFAULT_CMD_TIMEOUT).await;
+                self.focus_and_select_element(&sid, None, true).await?;
+                let _ = self.dispatch_named_key(&sid, "Backspace").await;
+                let _ = self.clear_remaining_if_needed(&sid, None).await;
             }
             if !text.is_empty() {
-                self.page_cmd(&sid, "Input.insertText", json!({ "text": text })).await?;
+                self.dispatch_human_text(&sid, text, mode).await?;
             }
             if submit {
                 self.dispatch_named_key(&sid, "Enter").await?;
             }
-            Ok(json!({ "typed": true, "target_id": target_id, "selector": sel, "chars": text.chars().count(), "submitted": submit }))
+            Ok(json!({ "typed": true, "target_id": target_id, "selector": label, "chars": text.chars().count(), "submitted": submit }))
         })
     }
 
@@ -782,7 +800,7 @@ impl CdpBrowserSession {
                 }));
             }
             let check_timeout = deadline.saturating_duration_since(Instant::now()).min(WAIT_CHECK_MAX_TIMEOUT).max(Duration::from_millis(1));
-            match self.eval_dom_js(&sid, &body, check_timeout).await {
+            match self.eval_isolated_dom_js(&sid, &body, check_timeout).await {
                 Ok(Value::Bool(true)) => {
                     return Ok(json!({ "matched": true, "target_id": target_id, "selector": sel_clean, "text": txt_clean, "elapsed_ms": started.elapsed().as_millis() as u64 }));
                 }
@@ -852,60 +870,67 @@ impl CdpBrowserSession {
 
     pub async fn file_upload(&mut self, paths: &[String], ref_id: Option<&str>, selector: Option<&str>) -> Result<Value, CdpSessionError> {
         let canonical = validate_upload_paths_for_data_dir(paths, self.st.blocked_data_dir.as_deref())?;
-        let resolved_sel = opt_selector(ref_id, selector)?;
+        let resolved_target = opt_element_target(ref_id, selector)?;
         let (target_id, sid) = self.ensure_active_session().await?;
         self.pace_before_action(None).await;
 
-        let doc = self.page_cmd(&sid, "DOM.getDocument", json!({ "depth": 0 })).await?;
-        let root_id = doc.pointer("/root/nodeId").and_then(Value::as_i64)
-            .ok_or_else(|| proto_err("DOM.getDocument", "missing root.nodeId"))?;
-
-        let (node_id, used_selector) = if let Some(sel) = resolved_sel {
-            let mut nid = self.page_cmd(&sid, "DOM.querySelector", json!({ "nodeId": root_id, "selector": sel })).await?
-                .get("nodeId").and_then(Value::as_i64).unwrap_or(0);
-            if nid == 0 { nid = self.resolve_node_id_deep(&sid, &sel).await?.unwrap_or(0); }
-            if nid == 0 { return Err(CdpSessionError::ElementNotFound(sel)); }
-            (nid, sel)
+        let (object_id, used_selector) = if let Some(target) = resolved_target {
+            let label = target.display_label();
+            let expr = format!(
+                "(() => {{ {QUERY_SELECTOR_DEEP_JS} {RESOLVE_TARGET_JS} return resolveTarget({}); }})()",
+                target.to_js_spec(),
+            );
+            let Some(oid) = self.eval_isolated_object(&sid, &expr, DEFAULT_CMD_TIMEOUT).await? else {
+                return Err(CdpSessionError::ElementNotFound(label));
+            };
+            (oid, label)
         } else {
             let default_sel = r#"input[type="file"]"#.to_owned();
-            let light_ids: Vec<i64> = self.page_cmd(&sid, "DOM.querySelectorAll", json!({ "nodeId": root_id, "selector": default_sel })).await?
-                .get("nodeIds").and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_i64).filter(|&i| i != 0).collect()).unwrap_or_default();
             let deep_count = self.count_elements_deep(&sid, &default_sel).await.ok().flatten();
-            let nid = match deep_count {
+            match deep_count {
                 Some(0) => return Err(CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into())),
-                Some(1) => match light_ids.as_slice() {
-                    [only] => *only,
-                    _ => self.resolve_node_id_deep(&sid, &default_sel).await?
-                        .ok_or_else(|| CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into()))?,
-                },
-                Some(many) => return Err(CdpSessionError::InvalidArgument(format!("found {many} <input type=\"file\"> elements on page; specify 'ref' or 'selector'"))),
-                None => match light_ids.as_slice() {
-                    [] => self.resolve_node_id_deep(&sid, &default_sel).await?
-                        .ok_or_else(|| CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into()))?,
-                    [only] => *only,
-                    many => return Err(CdpSessionError::InvalidArgument(format!("found {} <input type=\"file\"> elements on page; specify 'ref' or 'selector'", many.len()))),
-                },
+                Some(many) if many > 1 => {
+                    return Err(CdpSessionError::InvalidArgument(format!(
+                        "found {many} <input type=\"file\"> elements on page; specify 'ref' or 'selector'"
+                    )));
+                }
+                _ => {}
+            }
+            let expr = format!(
+                "(() => {{ {QUERY_SELECTOR_DEEP_JS} return querySelectorDeep({}); }})()",
+                serde_json::to_string(&default_sel)?,
+            );
+            let Some(oid) = self.eval_isolated_object(&sid, &expr, DEFAULT_CMD_TIMEOUT).await? else {
+                return Err(CdpSessionError::ElementNotFound("no <input type=\"file\"> element found on page".into()));
             };
-            (nid, default_sel)
+            (oid, default_sel)
         };
 
-        if !is_file_input_node(&self.page_cmd(&sid, "DOM.describeNode", json!({ "nodeId": node_id })).await?) {
+        let described_res = self.page_cmd(&sid, "DOM.describeNode", json!({ "objectId": object_id })).await;
+        let _ = self.send_command("Runtime.releaseObject", json!({ "objectId": object_id }), Some(&sid), Duration::from_secs(2)).await;
+        let described = described_res?;
+        if !is_file_input_node(&described) {
             return Err(CdpSessionError::InvalidArgument(format!("element '{used_selector}' is not an <input type=\"file\">")));
         }
-        self.page_cmd(&sid, "DOM.setFileInputFiles", json!({ "nodeId": node_id, "files": canonical })).await?;
+        let backend_node_id = described
+            .pointer("/node/backendNodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| proto_err("DOM.describeNode", "missing node.backendNodeId"))?;
+        self.page_cmd(&sid, "DOM.setFileInputFiles", json!({ "backendNodeId": backend_node_id, "files": canonical })).await?;
         self.mark_action_completed();
         Ok(json!({ "uploaded": true, "target_id": target_id, "selector": used_selector, "files": canonical }))
     }
 
     pub async fn hover(&mut self, ref_id: Option<&str>, selector: Option<&str>) -> Result<Value, CdpSessionError> {
-        let sel = build_element_selector(ref_id, selector)?;
+        let target = resolve_element_target(ref_id, selector)?;
+        let label = target.display_label();
         let (target_id, sid) = self.ensure_active_session().await?;
-        self.pace_before_action(None).await;
+        let mode = self.pace_before_action(None).await;
         with_scoped_focus!(self, &sid, {
-            let (x, y, tag) = self.locate_and_scroll_element(&sid, &sel).await?;
-            self.page_cmd(&sid, "Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" })).await?;
-            Ok(json!({ "hovered": true, "target_id": target_id, "selector": sel, "tag": tag, "x": x, "y": y }))
+            let el_box = self.locate_and_scroll_element(&sid, &target).await?;
+            let (x, y) = pick_human_click_point(el_box.left, el_box.top, el_box.width, el_box.height);
+            self.dispatch_mouse_move(&sid, x, y, mode).await?;
+            Ok(json!({ "hovered": true, "target_id": target_id, "selector": label, "tag": el_box.tag, "x": x, "y": y }))
         })
     }
 
@@ -913,12 +938,13 @@ impl CdpBrowserSession {
         if values.is_empty() {
             return Err(CdpSessionError::InvalidArgument("values must not be empty".into()));
         }
-        let sel = build_element_selector(ref_id, selector)?;
+        let target = resolve_element_target(ref_id, selector)?;
+        let label = target.display_label();
         let (target_id, sid) = self.ensure_active_session().await?;
         self.pace_before_action(None).await;
 
         let body = format!(
-            r#"const el = querySelectorDeep({sel});
+            r#"const el = resolveTarget({spec});
             if (!el) return {{ found: false }};
             if (el.tagName.toLowerCase() !== 'select') return {{ found: true, isSelect: false, tag: el.tagName.toLowerCase() }};
             scrollCenter(el);
@@ -939,13 +965,13 @@ impl CdpBrowserSession {
             opts.forEach((o, i) => {{ o.selected = matched.includes(i); }});
             fireEv(el);
             return {{ found: true, isSelect: true, matchedValues: matched.map((i) => opts[i].value), matchedLabels: matched.map((i) => normText(opts[i].text)) }};"#,
-            sel = serde_json::to_string(&sel)?, vals = serde_json::to_string(values)?,
+            spec = target.to_js_spec(), vals = serde_json::to_string(values)?,
         );
         with_scoped_focus!(self, &sid, {
-            let val = self.eval_dom_js(&sid, &body, DEFAULT_CMD_TIMEOUT).await?;
-            if !bool_field(&val, "found") { return Err(CdpSessionError::ElementNotFound(sel.clone())); }
+            let val = self.eval_isolated_dom_js(&sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+            if !bool_field(&val, "found") { return Err(CdpSessionError::ElementNotFound(label.clone())); }
             if !bool_field(&val, "isSelect") {
-                return Err(CdpSessionError::InvalidArgument(format!("element '{sel}' is <{}>, expected <select>", str_field(&val, "tag"))));
+                return Err(CdpSessionError::InvalidArgument(format!("element '{label}' is <{}>, expected <select>", str_field(&val, "tag"))));
             }
             let matched = val.get("matchedValues").and_then(Value::as_array).cloned().unwrap_or_default();
             if matched.is_empty() {
@@ -953,14 +979,14 @@ impl CdpBrowserSession {
                 let avail = val.get("available").cloned().unwrap_or_else(|| json!([]));
                 if !missing.is_empty() {
                     return Err(CdpSessionError::InvalidArgument(format!(
-                        "requested <option> values not found in '{sel}': missing={missing:?}; available={avail}"
+                        "requested <option> values not found in '{label}': missing={missing:?}; available={avail}"
                     )));
                 }
                 return Err(CdpSessionError::InvalidArgument(format!(
-                    "no matching <option> found in '{sel}' for {values:?}; available={avail}"
+                    "no matching <option> found in '{label}' for {values:?}; available={avail}"
                 )));
             }
-            Ok(json!({ "selected": true, "target_id": target_id, "selector": sel, "values": matched, "labels": val.get("matchedLabels").cloned().unwrap_or_else(|| json!([])) }))
+            Ok(json!({ "selected": true, "target_id": target_id, "selector": label, "values": matched, "labels": val.get("matchedLabels").cloned().unwrap_or_else(|| json!([])) }))
         })
     }
 
@@ -973,17 +999,19 @@ impl CdpBrowserSession {
         if amount.is_some_and(|a| a <= 0) {
             return Err(CdpSessionError::InvalidArgument("amount must be a positive integer".into()));
         }
-        let resolved_sel = opt_selector(ref_id, selector)?;
+        let resolved_target = opt_element_target(ref_id, selector)?;
+        let resolved_label = resolved_target.as_ref().map(ElementTarget::display_label);
         let (target_id, sid) = self.ensure_active_session().await?;
         self.pace_before_action(None).await;
 
         let amt = amount.unwrap_or(DEFAULT_SCROLL_AMOUNT);
-        let dir = if resolved_sel.is_some() { dir_clean } else { Some(dir_clean.unwrap_or("down")) };
+        let dir = if resolved_target.is_some() { dir_clean } else { Some(dir_clean.unwrap_or("down")) };
         let (dx, dy) = match dir { Some("up") => (0, -amt), Some("down") => (0, amt), Some("left") => (-amt, 0), Some("right") => (amt, 0), _ => (0, 0) };
+        let spec_json = resolved_target.as_ref().map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
-            r#"const sel = {sel}, dir = {dir}, dx = {dx}, dy = {dy};
-            if (sel !== null) {{
-                const el = querySelectorDeep(sel);
+            r#"const spec = {spec}, dir = {dir}, dx = {dx}, dy = {dy};
+            if (spec !== null) {{
+                const el = resolveTarget(spec);
                 if (!el) return {{ found: false }};
                 if (dir === null) {{ scrollCenter(el); return {{ found: true, mode: 'into_view', scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0 }}; }}
                 if (typeof el.scrollBy === 'function') el.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
@@ -992,16 +1020,16 @@ impl CdpBrowserSession {
             }}
             window.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});
             return {{ found: true, mode: 'window', scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0 }};"#,
-            sel = serde_json::to_string(&resolved_sel)?, dir = serde_json::to_string(&dir)?,
+            spec = spec_json, dir = serde_json::to_string(&dir)?,
         );
-        let val = self.eval_dom_js(&sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+        let val = self.eval_isolated_dom_js(&sid, &body, DEFAULT_CMD_TIMEOUT).await?;
         self.mark_action_completed();
         if !bool_field(&val, "found") {
-            return Err(CdpSessionError::ElementNotFound(resolved_sel.unwrap_or_default()));
+            return Err(CdpSessionError::ElementNotFound(resolved_label.unwrap_or_default()));
         }
         Ok(json!({
             "scrolled": true, "target_id": target_id, "mode": val.get("mode").and_then(Value::as_str).unwrap_or("window"),
-            "direction": dir, "amount": dir.map(|_| amt), "selector": resolved_sel,
+            "direction": dir, "amount": dir.map(|_| amt), "selector": resolved_label,
             "scroll_x": val.get("scroll_x").cloned().unwrap_or_else(|| json!(0)),
             "scroll_y": val.get("scroll_y").cloned().unwrap_or_else(|| json!(0)),
         }))
@@ -1024,111 +1052,223 @@ impl CdpBrowserSession {
         }
         let mut prepared = Vec::with_capacity(fields.len());
         for (idx, f) in fields.iter().enumerate() {
-            let sel = build_element_selector(f.ref_id.as_deref(), f.selector.as_deref())
+            let target = resolve_element_target(f.ref_id.as_deref(), f.selector.as_deref())
                 .map_err(|e| CdpSessionError::InvalidArgument(format!("field[{idx}]: {e}")))?;
             let kind = match f.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(k @ ("text" | "checkbox" | "radio" | "select")) => Some(k),
+                Some(k @ ("text" | "checkbox" | "radio" | "select")) => Some(k.to_owned()),
                 Some(other) => return Err(CdpSessionError::InvalidArgument(format!("field[{idx}]: invalid kind '{other}'; expected text|checkbox|radio|select"))),
                 None => None,
             };
-            prepared.push(json!({ "index": idx, "selector": sel, "value": f.value, "kind": kind }));
+            prepared.push((idx, target, f.value.clone(), kind));
         }
 
         let (target_id, sid) = self.ensure_active_session().await?;
         let mode = self.pace_before_action(None).await;
-        let fill_body = |batch: &[Value]| -> Result<String, CdpSessionError> {
-            Ok(format!(
-                r#"const parseBool = (v) => {{ const l = String(v || '').trim().toLowerCase(); return ['true','1','yes','on','checked'].includes(l) ? true : ['false','0','no','off','unchecked',''].includes(l) ? false : null; }};
-                const getFieldLabel = (node) => {{
-                    const aria = normText(node.getAttribute('aria-label')); if (aria) return aria;
-                    const rn = node.getRootNode ? node.getRootNode() : document;
-                    if (node.id) {{ try {{ const s = `label[for="${{CSS.escape(node.id)}}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) {{ const t = normText(l.innerText || l.textContent); if (t) return t; }} }} catch (_) {{}} }}
-                    const pl = node.closest ? node.closest('label') : null; if (pl) {{ const t = normText(pl.innerText || pl.textContent); if (t) return t; }}
-                    return '';
-                }};
-                const matchesLabel = (node, want) => {{ const l = getFieldLabel(node), w = normText(want); return Boolean(l && w && l.toLowerCase() === w.toLowerCase()); }};
-                const results = [];
-                for (const spec of {specs}) {{
-                    const el = querySelectorDeep(spec.selector);
-                    if (!el) {{ results.push({{ index: spec.index, selector: spec.selector, kind: spec.kind || 'unknown', ok: false, error: 'element not found' }}); continue; }}
-                    const tag = el.tagName.toLowerCase(), it = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-                    const kind = spec.kind || (tag === 'select' ? 'select' : it === 'checkbox' ? 'checkbox' : it === 'radio' ? 'radio' : 'text');
-                    try {{
-                        scrollCenter(el); if (typeof el.focus === 'function') el.focus();
-                        if (kind === 'radio' || it === 'radio') {{
-                            let target = el;
-                            let matched = (spec.value === el.value || spec.value === '' || matchesLabel(el, spec.value) || parseBool(spec.value) === true);
-                            if (!matched && el.name) {{
-                                const scope = el.form || (el.getRootNode ? el.getRootNode() : document);
-                                const group = Array.from(scope.querySelectorAll('input[type="radio"]')).filter((r) => r.name === el.name);
-                                const found = group.find((r) => r.value === spec.value) || group.find((r) => matchesLabel(r, spec.value));
-                                if (found) {{ target = found; matched = true; }}
-                            }}
-                            if (!matched) {{
-                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, checked: Boolean(el.checked), error: `radio option '${{spec.value}}' did not match element or group` }});
-                                continue;
-                            }}
-                            scrollCenter(target);
-                            if (!target.checked) target.click();
-                            const checked = Boolean(target.checked);
-                            results.push(checked
-                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, checked: true, value: target.value }}
-                                : {{ index: spec.index, selector: spec.selector, kind, ok: false, checked: false, error: 'radio input is not checked' }});
-                        }} else if (kind === 'checkbox') {{
-                            const p = parseBool(spec.value);
-                            const desired = p !== null ? p : ((spec.value === el.value || matchesLabel(el, spec.value)) ? true : null);
-                            if (desired === null) {{
-                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, checked: Boolean(el.checked), error: `unrecognized checkbox value '${{spec.value}}'` }});
-                                continue;
-                            }}
-                            if (Boolean(el.checked) !== desired) el.click();
-                            const actualChecked = Boolean(el.checked);
-                            results.push(actualChecked === desired
-                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, checked: actualChecked }}
-                                : {{ index: spec.index, selector: spec.selector, kind, ok: false, checked: actualChecked, error: `checkbox state mismatch: expected ${{desired}}, got ${{actualChecked}}` }});
-                        }} else if (kind === 'select') {{
-                            if (tag !== 'select') {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `expected <select>, got <${{tag}}>` }}); continue; }}
-                            const opts = Array.from(el.options || []), i = findOpt(opts, spec.value);
-                            if (i < 0) {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: `option '${{spec.value}}' not found` }}); continue; }}
-                            opts.forEach((o, k) => {{ o.selected = (k === i); }}); fireEv(el);
-                            results.push(opts[i].selected
-                                ? {{ index: spec.index, selector: spec.selector, kind, ok: true, value: opts[i].value }}
-                                : {{ index: spec.index, selector: spec.selector, kind, ok: false, error: `select option '${{spec.value}}' did not remain selected` }});
-                        }} else {{
-                            setVal(el, spec.value); fireEv(el);
-                            const actual = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
-                                ? String(el.value ?? '')
-                                : (el.isContentEditable ? String(el.textContent ?? '') : spec.value);
-                            if (actual !== spec.value) {{
-                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, expected: spec.value, actual, error: `field value mismatch: expected ${{JSON.stringify(spec.value)}}, got ${{JSON.stringify(actual)}}` }});
-                            }} else {{
-                                results.push({{ index: spec.index, selector: spec.selector, kind, ok: true }});
-                            }}
-                        }}
-                    }} catch (err) {{ results.push({{ index: spec.index, selector: spec.selector, kind, ok: false, error: String(err) }}); }}
-                }}
-                return results;"#,
-                specs = serde_json::to_string(batch)?,
-            ))
-        };
 
         with_scoped_focus!(self, &sid, {
-            let results = if mode == PacingMode::Fast || prepared.len() <= 1 {
-                self.eval_dom_js(&sid, &fill_body(&prepared)?, DEFAULT_CMD_TIMEOUT).await?.as_array().cloned().unwrap_or_default()
-            } else {
-                let mut collected = Vec::with_capacity(prepared.len());
-                for (i, item) in prepared.iter().enumerate() {
-                    if i > 0 { sleep_if_nonzero(fill_form_field_delay(mode)).await; }
-                    if let Some(arr) = self.eval_dom_js(&sid, &fill_body(std::slice::from_ref(item))?, DEFAULT_CMD_TIMEOUT).await?.as_array() {
-                        collected.extend(arr.iter().cloned());
-                    }
+            let mut results = Vec::with_capacity(prepared.len());
+            for (pos, (idx, target, value, explicit_kind)) in prepared.iter().enumerate() {
+                if pos > 0 && mode != PacingMode::Fast {
+                    sleep_if_nonzero(fill_form_field_delay(mode)).await;
                 }
-                collected
-            };
+                let label = target.display_label();
+                let res = Box::pin(self.fill_single_form_field(&sid, *idx, target, &label, value, explicit_kind.as_deref(), mode)).await?;
+                results.push(res);
+            }
             let filled = results.iter().filter(|r| bool_field(r, "ok")).count();
             let failed = results.len().saturating_sub(filled);
             Ok(json!({ "target_id": target_id, "all_succeeded": failed == 0 && filled == fields.len(), "filled_count": filled, "failed_count": failed, "results": results }))
         })
+    }
+
+    async fn fill_single_form_field(
+        &mut self,
+        sid: &str,
+        idx: usize,
+        target: &ElementTarget,
+        label: &str,
+        value: &str,
+        explicit_kind: Option<&str>,
+        mode: PacingMode,
+    ) -> Result<Value, CdpSessionError> {
+        let spec = json!({ "target": target.to_js_spec(), "value": value, "kind": explicit_kind });
+        let inspect_body = format!(
+            r#"// __adbFieldInspect
+            const spec = {spec};
+            const parseBool = (v) => {{ const l = String(v || '').trim().toLowerCase(); return ['true','1','yes','on','checked'].includes(l) ? true : ['false','0','no','off','unchecked',''].includes(l) ? false : null; }};
+            const getFieldLabel = (node) => {{
+                const aria = normText(node.getAttribute('aria-label')); if (aria) return aria;
+                const rn = node.getRootNode ? node.getRootNode() : document;
+                if (node.id) {{ try {{ const s = `label[for="${{CSS.escape(node.id)}}"]`, l = (rn?.querySelector?.(s)) || document.querySelector(s); if (l) {{ const t = normText(l.innerText || l.textContent); if (t) return t; }} }} catch (_) {{}} }}
+                const pl = node.closest ? node.closest('label') : null; if (pl) {{ const t = normText(pl.innerText || pl.textContent); if (t) return t; }}
+                return '';
+            }};
+            const matchesLabel = (node, want) => {{ const l = getFieldLabel(node), w = normText(want); return Boolean(l && w && l.toLowerCase() === w.toLowerCase()); }};
+            const visibleRect = (node) => {{
+                let r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+                if (!r || (r.width === 0 && r.height === 0)) {{
+                    for (const cr of (node.getClientRects ? node.getClientRects() : [])) if (cr.width > 0 && cr.height > 0) {{ r = cr; break; }}
+                }}
+                return (r && r.width > 0 && r.height > 0) ? {{ left: r.left, top: r.top, width: r.width, height: r.height }} : null;
+            }};
+            const el = resolveTarget(spec.target);
+            if (!el) return {{ found: false, kind: spec.kind || 'unknown' }};
+            const tag = el.tagName.toLowerCase(), it = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+            const kind = spec.kind || (tag === 'select' ? 'select' : it === 'checkbox' ? 'checkbox' : it === 'radio' ? 'radio' : 'text');
+            scrollCenter(el);
+            if (kind === 'select') {{
+                if (tag !== 'select') return {{ found: true, kind, done: true, ok: false, error: `expected <select>, got <${{tag}}>` }};
+                const opts = Array.from(el.options || []), i = findOpt(opts, spec.value);
+                if (i < 0) return {{ found: true, kind, done: true, ok: false, error: `option '${{spec.value}}' not found` }};
+                opts.forEach((o, k) => {{ o.selected = (k === i); }}); fireEv(el);
+                return opts[i].selected
+                    ? {{ found: true, kind, done: true, ok: true, value: opts[i].value }}
+                    : {{ found: true, kind, done: true, ok: false, error: `select option '${{spec.value}}' did not remain selected` }};
+            }}
+            if (kind === 'radio' || it === 'radio') {{
+                let tgt = el;
+                let matched = (spec.value === el.value || spec.value === '' || matchesLabel(el, spec.value) || parseBool(spec.value) === true);
+                if (!matched && el.name) {{
+                    const scope = el.form || (el.getRootNode ? el.getRootNode() : document);
+                    const group = Array.from(scope.querySelectorAll('input[type="radio"]')).filter((r) => r.name === el.name);
+                    const found = group.find((r) => r.value === spec.value) || group.find((r) => matchesLabel(r, spec.value));
+                    if (found) {{ tgt = found; matched = true; }}
+                }}
+                if (!matched) {{
+                    return {{ found: true, kind, matched: false, alreadyChecked: Boolean(el.checked), error: `radio option '${{spec.value}}' did not match element or group` }};
+                }}
+                scrollCenter(tgt);
+                globalThis.__adbActiveFillTarget = tgt;
+                const rect = visibleRect(tgt);
+                if (!tgt.checked && !rect) {{ tgt.click(); }}
+                return {{ found: true, kind, matched: true, alreadyChecked: Boolean(tgt.checked), rect, radioValue: tgt.value }};
+            }}
+            if (kind === 'checkbox') {{
+                const p = parseBool(spec.value);
+                const desired = p !== null ? p : ((spec.value === el.value || matchesLabel(el, spec.value)) ? true : null);
+                if (desired === null) {{
+                    return {{ found: true, kind, desired: null, alreadyChecked: Boolean(el.checked), error: `unrecognized checkbox value '${{spec.value}}'` }};
+                }}
+                globalThis.__adbActiveFillTarget = el;
+                const rect = visibleRect(el);
+                const cur = Boolean(el.checked);
+                if (cur !== desired && !rect) {{ el.click(); }}
+                return {{ found: true, kind, desired, alreadyChecked: cur, rect }};
+            }}
+            globalThis.__adbActiveFillTarget = el;
+            const rect = visibleRect(el);
+            const curVal = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+                ? String(el.value ?? '')
+                : (el.isContentEditable ? String(el.textContent ?? '') : '');
+            if (!rect) {{
+                if (typeof el.focus === 'function') el.focus();
+                setVal(el, spec.value); fireEv(el);
+            }}
+            return {{ found: true, kind, currentValue: curVal, rect }};"#,
+            spec = spec,
+        );
+
+        let info = self.eval_isolated_dom_js(sid, &inspect_body, DEFAULT_CMD_TIMEOUT).await?;
+        let kind = info.get("kind").and_then(Value::as_str).or(explicit_kind).unwrap_or("unknown").to_owned();
+        if !bool_field(&info, "found") {
+            return Ok(json!({ "index": idx, "selector": label, "kind": kind, "ok": false, "error": "element not found" }));
+        }
+        if bool_field(&info, "done") {
+            let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&info, "ok") });
+            if let Some(v) = info.get("value") { out["value"] = v.clone(); }
+            if let Some(e) = info.get("error") { out["error"] = e.clone(); }
+            return Ok(out);
+        }
+
+        let rect = info.get("rect").and_then(parse_rect_value);
+        match kind.as_str() {
+            "radio" => {
+                if !bool_field(&info, "matched") {
+                    return Ok(json!({
+                        "index": idx, "selector": label, "kind": kind, "ok": false,
+                        "checked": bool_field(&info, "alreadyChecked"),
+                        "error": str_field(&info, "error")
+                    }));
+                }
+                if !bool_field(&info, "alreadyChecked") {
+                    if let Some((l, t, w, h)) = rect {
+                        let (x, y) = pick_human_click_point(l, t, w, h);
+                        self.dispatch_mouse_click(sid, x, y, mode).await?;
+                    }
+                }
+                let verify = self.eval_isolated_dom_js(
+                    sid,
+                    "// __adbFieldVerify\nconst el = globalThis.__adbActiveFillTarget; delete globalThis.__adbActiveFillTarget; if (!el) return { ok: false, checked: false, error: 'radio element lost' }; const c = Boolean(el.checked); return c ? { ok: true, checked: true, value: el.value } : { ok: false, checked: false, error: 'radio input is not checked' };",
+                    DEFAULT_CMD_TIMEOUT,
+                ).await?;
+                let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&verify, "ok"), "checked": bool_field(&verify, "checked") });
+                if let Some(v) = verify.get("value") { out["value"] = v.clone(); }
+                if let Some(e) = verify.get("error") { out["error"] = e.clone(); }
+                Ok(out)
+            }
+            "checkbox" => {
+                let Some(desired) = info.get("desired").and_then(Value::as_bool) else {
+                    return Ok(json!({
+                        "index": idx, "selector": label, "kind": kind, "ok": false,
+                        "checked": bool_field(&info, "alreadyChecked"),
+                        "error": str_field(&info, "error")
+                    }));
+                };
+                if bool_field(&info, "alreadyChecked") != desired {
+                    if let Some((l, t, w, h)) = rect {
+                        let (x, y) = pick_human_click_point(l, t, w, h);
+                        self.dispatch_mouse_click(sid, x, y, mode).await?;
+                    }
+                }
+                let verify = self.eval_isolated_dom_js(
+                    sid,
+                    &format!(
+                        "// __adbFieldVerify\nconst desired = {desired}; const el = globalThis.__adbActiveFillTarget; delete globalThis.__adbActiveFillTarget; if (!el) return {{ ok: false, checked: false, error: 'checkbox element lost' }}; const c = Boolean(el.checked); return c === desired ? {{ ok: true, checked: c }} : {{ ok: false, checked: c, error: `checkbox state mismatch: expected ${{desired}}, got ${{c}}` }};"
+                    ),
+                    DEFAULT_CMD_TIMEOUT,
+                ).await?;
+                let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&verify, "ok"), "checked": bool_field(&verify, "checked") });
+                if let Some(e) = verify.get("error") { out["error"] = e.clone(); }
+                Ok(out)
+            }
+            _ => {
+                if let Some((l, t, w, h)) = rect {
+                    let (x, y) = pick_human_click_point(l, t, w, h);
+                    self.dispatch_mouse_click(sid, x, y, mode).await?;
+                    let has_existing = !str_field(&info, "currentValue").is_empty();
+                    self.focus_and_select_active_fill_target(sid, has_existing).await?;
+                    if has_existing {
+                        let _ = self.dispatch_named_key(sid, "Backspace").await;
+                        let _ = self.clear_remaining_if_needed(sid, Some(target)).await;
+                    }
+                    if !value.is_empty() {
+                        self.dispatch_human_text(sid, value, mode).await?;
+                    }
+                }
+                let verify_body = format!(
+                    r#"// __adbFieldVerify
+                    const expected = {expected};
+                    const el = globalThis.__adbActiveFillTarget || resolveTarget({target_spec});
+                    delete globalThis.__adbActiveFillTarget;
+                    if (!el) return {{ ok: false, error: 'element lost' }};
+                    const actual = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+                        ? String(el.value ?? '')
+                        : (el.isContentEditable ? String(el.textContent ?? '') : expected);
+                    if (actual !== expected) {{
+                        return {{ ok: false, expected, actual, error: `field value mismatch: expected ${{JSON.stringify(expected)}}, got ${{JSON.stringify(actual)}}` }};
+                    }}
+                    return {{ ok: true }};"#,
+                    expected = serde_json::to_string(value)?,
+                    target_spec = target.to_js_spec(),
+                );
+                let verify = self.eval_isolated_dom_js(sid, &verify_body, DEFAULT_CMD_TIMEOUT).await?;
+                let mut out = json!({ "index": idx, "selector": label, "kind": kind, "ok": bool_field(&verify, "ok") });
+                if let Some(e) = verify.get("expected") { out["expected"] = e.clone(); }
+                if let Some(a) = verify.get("actual") { out["actual"] = a.clone(); }
+                if let Some(e) = verify.get("error") { out["error"] = e.clone(); }
+                Ok(out)
+            }
+        }
     }
 
     pub async fn network_requests(&mut self, action: &str, filter: Option<&str>, limit: Option<usize>) -> Result<Value, CdpSessionError> {
@@ -1227,9 +1367,18 @@ impl CdpBrowserSession {
             .ok_or_else(|| proto_err("Target.attachToTarget", "missing sessionId"))?.to_owned();
         self.st.attached_sessions.insert(target_id.to_owned(), sid.clone());
         self.st.session_to_target.insert(sid.clone(), target_id.to_owned());
+        self.st.isolated_worlds.remove(&sid);
         // Never enable Emulation.setFocusEmulationEnabled or Runtime.enable here.
         self.send_command("Page.enable", json!({}), Some(&sid), ATTACH_TIMEOUT).await?;
         let _ = self.send_command("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), Some(&sid), ATTACH_TIMEOUT).await;
+        if let Some(geo) = self.st.geolocation_override.clone() {
+            let _ = self.send_command(
+                "Emulation.setGeolocationOverride",
+                json!({ "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": geo.accuracy }),
+                Some(&sid),
+                ATTACH_TIMEOUT,
+            ).await;
+        }
         Ok(sid)
     }
 
@@ -1249,9 +1398,10 @@ impl CdpBrowserSession {
         }
     }
 
-    async fn locate_and_scroll_element(&mut self, sid: &str, selector: &str) -> Result<(f64, f64, String), CdpSessionError> {
+    async fn locate_and_scroll_element(&mut self, sid: &str, target: &ElementTarget) -> Result<ElementBox, CdpSessionError> {
+        let label = target.display_label();
         let body = format!(
-            r#"const el = querySelectorDeep({sel});
+            r#"const el = resolveTarget({spec});
             if (!el) return {{ found: false }};
             scrollCenter(el);
             let rect = el.getBoundingClientRect();
@@ -1259,66 +1409,104 @@ impl CdpBrowserSession {
                 for (const r of (el.getClientRects ? el.getClientRects() : [])) if (r.width > 0 && r.height > 0) {{ rect = r; break; }}
             }}
             if (!rect || (rect.width === 0 && rect.height === 0)) return {{ found: true, visible: false, tag: el.tagName.toLowerCase() }};
-            return {{ found: true, visible: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, tag: el.tagName.toLowerCase() }};"#,
-            sel = serde_json::to_string(selector)?,
+            return {{ found: true, visible: true, left: rect.left, top: rect.top, width: rect.width, height: rect.height, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, tag: el.tagName.toLowerCase() }};"#,
+            spec = target.to_js_spec(),
         );
-        let val = self.eval_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
-        if !bool_field(&val, "found") { return Err(CdpSessionError::ElementNotFound(selector.to_owned())); }
+        let val = self.eval_isolated_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+        if !bool_field(&val, "found") { return Err(CdpSessionError::ElementNotFound(label)); }
         if !bool_field(&val, "visible") {
-            return Err(CdpSessionError::ElementNotFound(format!("{selector} (element has zero bounding box / is hidden)")));
+            return Err(CdpSessionError::ElementNotFound(format!("{label} (element has zero bounding box / is hidden)")));
         }
-        Ok((
-            val.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-            val.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-            val.get("tag").and_then(Value::as_str).unwrap_or("element").to_owned(),
-        ))
+        let (left, top, width, height) = if let Some((l, t, w, h)) = parse_rect_value(&val) {
+            (l, t, w, h)
+        } else {
+            let cx = val.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let cy = val.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            ((cx - 10.0).max(0.0), (cy - 10.0).max(0.0), 20.0, 20.0)
+        };
+        Ok(ElementBox {
+            left,
+            top,
+            width,
+            height,
+            tag: val.get("tag").and_then(Value::as_str).unwrap_or("element").to_owned(),
+        })
     }
 
     async fn count_elements_deep(&mut self, sid: &str, selector: &str) -> Result<Option<usize>, CdpSessionError> {
         let expr = format!("(() => {{ {QUERY_SELECTOR_ALL_DEEP_JS} return querySelectorAllDeep({}).length; }})()", serde_json::to_string(selector)?);
-        let val = self.eval_js(sid, &expr, DEFAULT_CMD_TIMEOUT).await?;
+        let val = self.eval_isolated_js(sid, &expr, DEFAULT_CMD_TIMEOUT).await?;
         Ok(val.as_u64().map(|n| n as usize))
     }
 
-    async fn resolve_node_id_deep(&mut self, sid: &str, selector: &str) -> Result<Option<i64>, CdpSessionError> {
-        let expr = format!("(() => {{ {QUERY_SELECTOR_DEEP_JS} return querySelectorDeep({}); }})()", serde_json::to_string(selector)?);
-        let eval_res = self.page_cmd(sid, "Runtime.evaluate", json!({ "expression": expr, "awaitPromise": false, "returnByValue": false })).await?;
-        let Some(object_id) = eval_res.pointer("/result/objectId").and_then(Value::as_str) else { return Ok(None) };
-        let req_res = self.page_cmd(sid, "DOM.requestNode", json!({ "objectId": object_id })).await;
-        let _ = self.send_command("Runtime.releaseObject", json!({ "objectId": object_id }), Some(sid), Duration::from_secs(2)).await;
-        Ok(req_res?.get("nodeId").and_then(Value::as_i64).filter(|&id| id != 0))
-    }
-
-    async fn focus_element_js(&mut self, sid: &str, selector: &str, clear: bool) -> Result<(), CdpSessionError> {
+    async fn focus_and_select_element(&mut self, sid: &str, target: Option<&ElementTarget>, select_all: bool) -> Result<(), CdpSessionError> {
+        let spec_json = target.map_or(Value::Null, ElementTarget::to_js_spec);
         let body = format!(
-            "const el = querySelectorDeep({}); if (!el) return false; if (typeof el.focus === 'function') el.focus();\
-             if ({clear}) {{ if (typeof el.select === 'function') el.select(); setVal(el, ''); fireEv(el); }} return true;",
-            serde_json::to_string(selector)?,
+            r#"const spec = {spec_json};
+            const el = spec !== null ? resolveTarget(spec) : document.activeElement;
+            if (!el) return false;
+            if (typeof el.focus === 'function') el.focus();
+            if ({select_all}) {{
+                if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (_) {{}} }}
+                else if (el.isContentEditable) {{
+                    try {{
+                        const r = document.createRange();
+                        r.selectNodeContents(el);
+                        const s = window.getSelection();
+                        if (s) {{ s.removeAllRanges(); s.addRange(r); }}
+                    }} catch (_) {{}}
+                }}
+            }}
+            return true;"#
         );
-        let _ = self.eval_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+        let _ = self.eval_isolated_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
         Ok(())
     }
 
-    async fn detect_target_blank_link(&mut self, sid: &str, selector: &str, x: f64, y: f64) -> Option<String> {
-        let frame_tree = self
-            .send_command("Page.getFrameTree", json!({}), Some(sid), Duration::from_secs(3))
-            .await
-            .ok()?;
-        let frame_id = ptr_str(&frame_tree, "/frameTree/frame/id")?;
-        let world = self
-            .send_command(
-                "Page.createIsolatedWorld",
-                json!({ "frameId": frame_id, "worldName": "antidebrowser_internal" }),
-                Some(sid),
-                Duration::from_secs(3),
-            )
-            .await
-            .ok()?;
-        let ctx_id = world.get("executionContextId").and_then(Value::as_i64)?;
-        let sel_json = serde_json::to_string(selector).ok()?;
+    async fn focus_and_select_active_fill_target(&mut self, sid: &str, select_all: bool) -> Result<(), CdpSessionError> {
+        let body = format!(
+            r#"const el = globalThis.__adbActiveFillTarget || document.activeElement;
+            if (!el) return false;
+            if (typeof el.focus === 'function') el.focus();
+            if ({select_all}) {{
+                if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (_) {{}} }}
+                else if (el.isContentEditable) {{
+                    try {{
+                        const r = document.createRange();
+                        r.selectNodeContents(el);
+                        const s = window.getSelection();
+                        if (s) {{ s.removeAllRanges(); s.addRange(r); }}
+                    }} catch (_) {{}}
+                }}
+            }}
+            return true;"#
+        );
+        let _ = self.eval_isolated_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+        Ok(())
+    }
+
+    async fn clear_remaining_if_needed(&mut self, sid: &str, target: Option<&ElementTarget>) -> Result<(), CdpSessionError> {
+        let spec_json = target.map_or(Value::Null, ElementTarget::to_js_spec);
+        let body = format!(
+            r#"const spec = {spec_json};
+            const el = spec !== null ? resolveTarget(spec) : (globalThis.__adbActiveFillTarget || document.activeElement);
+            if (!el) return false;
+            const cur = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || 'value' in el)
+                ? String(el.value ?? '')
+                : (el.isContentEditable ? String(el.textContent ?? '') : '');
+            if (cur.length > 0) {{ setVal(el, ''); fireEv(el); }}
+            return true;"#
+        );
+        let _ = self.eval_isolated_dom_js(sid, &body, DEFAULT_CMD_TIMEOUT).await?;
+        Ok(())
+    }
+
+    async fn detect_target_blank_link(&mut self, sid: &str, target: &ElementTarget, x: f64, y: f64) -> Option<String> {
+        let spec_json = target.to_js_spec();
         let expr = format!(
             r#"(() => {{
                 {QUERY_SELECTOR_DEEP_JS}
+                {RESOLVE_TARGET_JS}
                 const findAnchor = (node) => {{
                     let cur = node;
                     while (cur) {{
@@ -1334,7 +1522,7 @@ impl CdpBrowserSession {
                     }}
                     return null;
                 }};
-                const el = querySelectorDeep({sel_json}) || (typeof document.elementFromPoint === 'function' ? document.elementFromPoint({x}, {y}) : null);
+                const el = resolveTarget({spec_json}) || (typeof document.elementFromPoint === 'function' ? document.elementFromPoint({x}, {y}) : null);
                 if (!el) return {{ intercept: false }};
                 const a = (el.closest ? el.closest('a[href]') : null) || findAnchor(el);
                 if (!a) return {{ intercept: false }};
@@ -1348,37 +1536,90 @@ impl CdpBrowserSession {
                 return {{ intercept: true, url: resolved }};
             }})()"#
         );
-        let eval_res = self
-            .send_command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expr,
-                    "contextId": ctx_id,
-                    "awaitPromise": false,
-                    "returnByValue": true
-                }),
-                Some(sid),
-                Duration::from_secs(3),
-            )
-            .await
-            .ok()?;
-        if eval_res.get("exceptionDetails").is_some() {
-            return None;
-        }
-        let val = eval_res.pointer("/result/value")?;
-        if !bool_field(val, "intercept") {
+        let val = self.eval_isolated_js(sid, &expr, Duration::from_secs(3)).await.ok()?;
+        if !bool_field(&val, "intercept") {
             return None;
         }
         let raw_url = val.get("url").and_then(Value::as_str)?;
         validate_blank_link_url(raw_url)
     }
 
+    async fn dispatch_mouse_move(&mut self, sid: &str, x: f64, y: f64, mode: PacingMode) -> Result<(), CdpSessionError> {
+        let (start, steps) = {
+            let mut rng = rand::thread_rng();
+            let start = self.st.last_mouse_pos.unwrap_or_else(|| {
+                let dx = rng.gen_range(-110.0..=110.0);
+                let dy = rng.gen_range(-90.0..=90.0);
+                ((x + dx).max(1.0), (y + dy).max(1.0))
+            });
+            (start, rng.gen_range(3..=5))
+        };
+        let points = build_mouse_trajectory(start, (x, y), steps);
+        for (idx, (px, py)) in points.into_iter().enumerate() {
+            if idx > 0 {
+                sleep_if_nonzero(mouse_move_step_delay(mode)).await;
+            }
+            self.page_cmd(sid, "Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": px, "y": py, "button": "none" })).await?;
+        }
+        self.st.last_mouse_pos = Some((x, y));
+        Ok(())
+    }
+
     async fn dispatch_mouse_click(&mut self, sid: &str, x: f64, y: f64, mode: PacingMode) -> Result<(), CdpSessionError> {
-        self.page_cmd(sid, "Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" })).await?;
+        let res = Box::pin(self.dispatch_mouse_move(sid, x, y, mode)).await;
+        res?;
         sleep_if_nonzero(click_pre_press_delay(mode)).await;
         self.page_cmd(sid, "Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 })).await?;
         sleep_if_nonzero(click_hold_delay(mode)).await;
         self.page_cmd(sid, "Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
+        Ok(())
+    }
+
+    async fn dispatch_human_text(&mut self, sid: &str, text: &str, mode: PacingMode) -> Result<(), CdpSessionError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let char_count = text.chars().count();
+        if char_count <= HUMAN_CHAR_TYPING_LIMIT {
+            for (idx, ch) in text.chars().enumerate() {
+                if idx > 0 {
+                    sleep_if_nonzero(typing_char_delay(mode)).await;
+                }
+                if ch == '\n' {
+                    self.dispatch_named_key(sid, "Enter").await?;
+                } else if ch == '\t' {
+                    self.dispatch_named_key(sid, "Tab").await?;
+                } else {
+                    let s = ch.to_string();
+                    let d = resolve_key_descriptor(&s);
+                    self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
+                        "type": "rawKeyDown",
+                        "key": d.key,
+                        "code": d.code,
+                        "windowsVirtualKeyCode": d.key_code,
+                        "nativeVirtualKeyCode": d.key_code,
+                        "modifiers": 0,
+                    })).await?;
+                    self.page_cmd(sid, "Input.insertText", json!({ "text": s })).await?;
+                    self.page_cmd(sid, "Input.dispatchKeyEvent", json!({
+                        "type": "keyUp",
+                        "key": d.key,
+                        "code": d.code,
+                        "windowsVirtualKeyCode": d.key_code,
+                        "nativeVirtualKeyCode": d.key_code,
+                        "modifiers": 0,
+                    })).await?;
+                }
+            }
+        } else {
+            let chunks = split_typing_chunks(text);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                if idx > 0 {
+                    sleep_if_nonzero(typing_chunk_delay(mode)).await;
+                }
+                self.page_cmd(sid, "Input.insertText", json!({ "text": chunk })).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1405,9 +1646,87 @@ impl CdpBrowserSession {
         Ok(())
     }
 
-    async fn eval_dom_js(&mut self, sid: &str, body: &str, timeout: Duration) -> Result<Value, CdpSessionError> {
-        let expr = format!("(() => {{\n{QUERY_SELECTOR_DEEP_JS}\n{JS_DOM_HELPERS}\n{body}\n}})()");
-        self.eval_js(sid, &expr, timeout).await
+    async fn ensure_isolated_world(&mut self, sid: &str) -> Result<i64, CdpSessionError> {
+        if let Some(&ctx_id) = self.st.isolated_worlds.get(sid) {
+            return Ok(ctx_id);
+        }
+        let frame_tree = self.send_command("Page.getFrameTree", json!({}), Some(sid), ATTACH_TIMEOUT).await?;
+        let frame_id = ptr_str(&frame_tree, "/frameTree/frame/id")
+            .ok_or_else(|| proto_err("Page.getFrameTree", "missing frameTree.frame.id"))?
+            .to_owned();
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": ISOLATED_WORLD_NAME }),
+                Some(sid),
+                ATTACH_TIMEOUT,
+            )
+            .await?;
+        let ctx_id = world
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| proto_err("Page.createIsolatedWorld", "missing executionContextId"))?;
+        self.st.isolated_worlds.insert(sid.to_owned(), ctx_id);
+        Ok(ctx_id)
+    }
+
+    async fn eval_isolated_js(&mut self, sid: &str, expression: &str, timeout: Duration) -> Result<Value, CdpSessionError> {
+        for attempt in 0..2 {
+            let ctx_id = self.ensure_isolated_world(sid).await?;
+            match self
+                .send_command(
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "contextId": ctx_id, "awaitPromise": true, "returnByValue": true }),
+                    Some(sid),
+                    timeout,
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some(exc) = res.get("exceptionDetails") {
+                        return Err(CdpSessionError::JsException(format_exception_details(exc)));
+                    }
+                    return Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null));
+                }
+                Err(CdpSessionError::Protocol { ref message, .. }) if attempt == 0 && is_stale_context_error(message) => {
+                    self.st.isolated_worlds.remove(sid);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(proto_err("Runtime.evaluate", "isolated execution context invalidated"))
+    }
+
+    async fn eval_isolated_object(&mut self, sid: &str, expression: &str, timeout: Duration) -> Result<Option<String>, CdpSessionError> {
+        for attempt in 0..2 {
+            let ctx_id = self.ensure_isolated_world(sid).await?;
+            match self
+                .send_command(
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "contextId": ctx_id, "awaitPromise": false, "returnByValue": false }),
+                    Some(sid),
+                    timeout,
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some(exc) = res.get("exceptionDetails") {
+                        return Err(CdpSessionError::JsException(format_exception_details(exc)));
+                    }
+                    return Ok(res.pointer("/result/objectId").and_then(Value::as_str).map(str::to_owned));
+                }
+                Err(CdpSessionError::Protocol { ref message, .. }) if attempt == 0 && is_stale_context_error(message) => {
+                    self.st.isolated_worlds.remove(sid);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(proto_err("Runtime.evaluate", "isolated execution context invalidated"))
+    }
+
+    async fn eval_isolated_dom_js(&mut self, sid: &str, body: &str, timeout: Duration) -> Result<Value, CdpSessionError> {
+        let expr = format!("(() => {{\n{QUERY_SELECTOR_DEEP_JS}\n{RESOLVE_TARGET_JS}\n{JS_DOM_HELPERS}\n{body}\n}})()");
+        self.eval_isolated_js(sid, &expr, timeout).await
     }
 
     async fn eval_js(&mut self, sid: &str, expression: &str, timeout: Duration) -> Result<Value, CdpSessionError> {
@@ -1582,6 +1901,13 @@ impl CdpBrowserSession {
     }
 
     fn handle_incoming_event(&mut self, msg: Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+            && ptr_str(&msg, "/params/frame/parentId").is_none()
+        {
+            if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
+                self.st.isolated_worlds.remove(sid);
+            }
+        }
         if is_load_event(&msg) {
             push_ring(&mut self.st.buffered_events, MAX_BUFFERED_LOAD_EVENTS, msg);
         } else {
@@ -1594,6 +1920,7 @@ impl CdpBrowserSession {
         match method {
             "Target.detachedFromTarget" => if let Some(sid) = ptr_str(msg, "/params/sessionId") {
                 if let Some(tid) = self.st.session_to_target.remove(sid) { self.st.attached_sessions.remove(&tid); }
+                self.st.isolated_worlds.remove(sid);
                 self.st.focus_tracker.clear_target(sid);
             },
             "Target.targetDestroyed" => if let Some(tid) = ptr_str(msg, "/params/targetId") {
@@ -1648,6 +1975,7 @@ impl CdpBrowserSession {
     fn cleanup_target_state(&mut self, target_id: &str) {
         if let Some(sid) = self.st.attached_sessions.remove(target_id) {
             self.st.session_to_target.remove(&sid);
+            self.st.isolated_worlds.remove(&sid);
             self.st.focus_tracker.clear_target(&sid);
         }
         self.st.owned_tab_ids.remove(target_id);
@@ -1700,8 +2028,143 @@ pub(crate) fn effective_pacing_mode(
 
 pub(crate) fn inter_action_delay(mode: PacingMode) -> Duration { pacing_delay(mode, 400..=900, 2000..=3200) }
 fn click_pre_press_delay(mode: PacingMode) -> Duration { pacing_delay(mode, 25..=60, 45..=95) }
-fn click_hold_delay(mode: PacingMode) -> Duration { pacing_delay(mode, 35..=85, 55..=125) }
+fn click_hold_delay(mode: PacingMode) -> Duration {
+    let range = match mode {
+        PacingMode::Fast => 25..=45,
+        PacingMode::Normal => 35..=65,
+        PacingMode::Careful => 45..=75,
+    };
+    Duration::from_millis(rand::thread_rng().gen_range(range))
+}
+fn mouse_move_step_delay(mode: PacingMode) -> Duration {
+    let range = match mode {
+        PacingMode::Fast => 2..=5,
+        PacingMode::Normal | PacingMode::Careful => 6..=18,
+    };
+    Duration::from_millis(rand::thread_rng().gen_range(range))
+}
+fn typing_char_delay(mode: PacingMode) -> Duration {
+    let range = match mode {
+        PacingMode::Fast => 4..=12,
+        PacingMode::Normal => 20..=60,
+        PacingMode::Careful => 45..=105,
+    };
+    Duration::from_millis(rand::thread_rng().gen_range(range))
+}
+fn typing_chunk_delay(mode: PacingMode) -> Duration {
+    let range = match mode {
+        PacingMode::Fast => 8..=20,
+        PacingMode::Normal => 25..=65,
+        PacingMode::Careful => 60..=130,
+    };
+    Duration::from_millis(rand::thread_rng().gen_range(range))
+}
 fn fill_form_field_delay(mode: PacingMode) -> Duration { pacing_delay(mode, 180..=420, 450..=900) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ElementTarget {
+    Ref(String),
+    Selector(String),
+}
+
+impl ElementTarget {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Ref(r) => format!("ref={r}"),
+            Self::Selector(s) => s.clone(),
+        }
+    }
+
+    fn to_js_spec(&self) -> Value {
+        match self {
+            Self::Ref(r) => json!({ "ref": r }),
+            Self::Selector(s) => json!({ "selector": s }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ElementBox {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    tag: String,
+}
+
+fn parse_rect_value(v: &Value) -> Option<(f64, f64, f64, f64)> {
+    let left = v.get("left").and_then(Value::as_f64)?;
+    let top = v.get("top").and_then(Value::as_f64)?;
+    let width = v.get("width").and_then(Value::as_f64)?;
+    let height = v.get("height").and_then(Value::as_f64)?;
+    (width > 0.0 && height > 0.0).then_some((left, top, width, height))
+}
+
+pub(crate) fn pick_human_click_point(left: f64, top: f64, width: f64, height: f64) -> (f64, f64) {
+    let mut rng = rand::thread_rng();
+    let w = width.max(0.0);
+    let h = height.max(0.0);
+    let jitter_x = rng.gen_range(-0.15..=0.15) * w;
+    let jitter_y = rng.gen_range(-0.15..=0.15) * h;
+    let margin_x = 2.0_f64.min(w / 2.0);
+    let margin_y = 2.0_f64.min(h / 2.0);
+    let min_x = left + margin_x;
+    let max_x = (left + w - margin_x).max(min_x);
+    let min_y = top + margin_y;
+    let max_y = (top + h - margin_y).max(min_y);
+    let x = (left + w / 2.0 + jitter_x).clamp(min_x, max_x);
+    let y = (top + h / 2.0 + jitter_y).clamp(min_y, max_y);
+    (x, y)
+}
+
+pub(crate) fn build_mouse_trajectory(from: (f64, f64), to: (f64, f64), steps: usize) -> Vec<(f64, f64)> {
+    let steps = steps.clamp(3, 5);
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let mut rng = rand::thread_rng();
+    let curve = if dist > 1.0 {
+        let sign = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+        sign * rng.gen_range(0.06..=0.16) * dist.min(260.0)
+    } else {
+        0.0
+    };
+    let (nx, ny) = if dist > 1.0 { (-dy / dist, dx / dist) } else { (0.0, 0.0) };
+    let ctrl = (
+        (from.0 + to.0) / 2.0 + nx * curve,
+        (from.1 + to.1) / 2.0 + ny * curve,
+    );
+
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 1..=steps {
+        let t = i as f64 / (steps + 1) as f64;
+        let omt = 1.0 - t;
+        let px = (omt * omt * from.0 + 2.0 * omt * t * ctrl.0 + t * t * to.0).max(0.0);
+        let py = (omt * omt * from.1 + 2.0 * omt * t * ctrl.1 + t * t * to.1).max(0.0);
+        pts.push((px, py));
+    }
+    pts.push(to);
+    pts
+}
+
+pub(crate) fn split_typing_chunks(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut rng = rand::thread_rng();
+    while i < chars.len() {
+        let size = rng.gen_range(12..=24).min(chars.len() - i);
+        out.push(chars[i..i + size].iter().collect());
+        i += size;
+    }
+    out
+}
+
+fn is_stale_context_error(msg: &str) -> bool {
+    msg.contains("Cannot find context with specified id")
+        || msg.contains("Execution context was destroyed")
+        || msg.contains("Unique context id not found")
+}
 
 fn push_ring<T>(buf: &mut VecDeque<T>, max: usize, item: T) {
     if buf.len() >= max { buf.pop_front(); }
@@ -1735,19 +2198,26 @@ fn resolve_tab_choice(tabs: &[TabInfo], index: Option<usize>, target_id: Option<
     Err(CdpSessionError::InvalidArgument("either 'index' or 'target_id' must be specified".into()))
 }
 
-fn opt_selector(ref_id: Option<&str>, selector: Option<&str>) -> Result<Option<String>, CdpSessionError> {
-    (ref_id.is_some() || selector.is_some()).then(|| build_element_selector(ref_id, selector)).transpose()
+fn opt_element_target(ref_id: Option<&str>, selector: Option<&str>) -> Result<Option<ElementTarget>, CdpSessionError> {
+    (ref_id.is_some() || selector.is_some()).then(|| resolve_element_target(ref_id, selector)).transpose()
 }
 
-fn build_element_selector(ref_id: Option<&str>, selector: Option<&str>) -> Result<String, CdpSessionError> {
-    if let Some(raw) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let cleaned = raw.trim_start_matches("[ref=").trim_end_matches(']').trim_start_matches("ref=").trim();
-        if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            return Err(CdpSessionError::InvalidArgument(format!("invalid element ref '{raw}'")));
-        }
-        return Ok(format!(r#"[data-adb-ref="{cleaned}"]"#));
+fn normalize_ref_id(raw: &str) -> Result<String, CdpSessionError> {
+    let cleaned = raw.trim().trim_start_matches("[ref=").trim_end_matches(']').trim_start_matches("ref=").trim();
+    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(CdpSessionError::InvalidArgument(format!("invalid element ref '{raw}'")));
     }
-    selector.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    Ok(cleaned.to_owned())
+}
+
+fn resolve_element_target(ref_id: Option<&str>, selector: Option<&str>) -> Result<ElementTarget, CdpSessionError> {
+    if let Some(raw) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ElementTarget::Ref(normalize_ref_id(raw)?));
+    }
+    selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ElementTarget::Selector(s.to_owned()))
         .ok_or_else(|| CdpSessionError::InvalidArgument("either 'ref' or 'selector' must be provided".into()))
 }
 
@@ -2484,6 +2954,18 @@ const QUERY_SELECTOR_ALL_DEEP_JS: &str = r#"const querySelectorAllDeep = (sel, r
     return out;
 };"#;
 
+const RESOLVE_TARGET_JS: &str = r#"const resolveTarget = (spec) => {
+    if (!spec) return null;
+    if (spec.ref) {
+        const map = globalThis.__adbRefs;
+        if (!(map instanceof Map)) return null;
+        const el = map.get(spec.ref) || null;
+        return (el && el.isConnected) ? el : null;
+    }
+    if (spec.selector) return querySelectorDeep(spec.selector);
+    return null;
+};"#;
+
 const JS_DOM_HELPERS: &str = r#"const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
 const scrollCenter = (el) => { try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) { try { el.scrollIntoView(); } catch (_) {} } };
 const setVal = (el, v) => {
@@ -2499,14 +2981,15 @@ const findOpt = (opts, w) => opts.findIndex((o) => o.value === w || normText(o.t
 
 const SNAPSHOT_JS: &str = r#"(() => {
     const MAX_LINES = 220, MAX_TEXT_LEN = 180;
+    const refMap = new Map();
+    globalThis.__adbRefs = refMap;
     const shadowAncestors = new WeakSet();
     const markShadowAncestors = (host) => { for (let c = host; c; c = c.parentElement || (c.getRootNode && c.getRootNode().host) || null) shadowAncestors.add(c); };
-    const clearRefsDeep = (root) => {
+    const scanShadowHosts = (root) => {
         if (!root) return;
-        for (const o of root.querySelectorAll('[data-adb-ref]')) o.removeAttribute('data-adb-ref');
-        for (const n of root.querySelectorAll('*')) if (n.shadowRoot) { markShadowAncestors(n); clearRefsDeep(n.shadowRoot); }
+        for (const n of root.querySelectorAll('*')) if (n.shadowRoot) { markShadowAncestors(n); scanShadowHosts(n.shadowRoot); }
     };
-    clearRefsDeep(document);
+    scanShadowHosts(document);
 
     const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const trunc = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
@@ -2567,7 +3050,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
             if (['script','style','noscript','template','svg'].includes(tag) || prunesSubtree(el)) continue;
             const vis = isSelfVisible(el), role = interactiveRole(el);
             if (role && vis) {
-                const ref = `e${++refCounter}`; el.setAttribute('data-adb-ref', ref);
+                const ref = `e${++refCounter}`; refMap.set(ref, el);
                 const label = trunc(getLabel(el), MAX_TEXT_LEN), extras = [];
                 if (tag === 'input' || tag === 'textarea') {
                     const t = (el.getAttribute('type') || 'text').toLowerCase();
@@ -2652,11 +3135,12 @@ mod tests {
         let src = include_str!("cdp_session.rs");
         assert!(!src.contains(concat!("\"Page.", "bringToFront\"")));
         assert!(!src.contains(concat!("\"Target.", "activateTarget\"")));
+        assert!(!src.contains(concat!("data-adb", "-ref")), "cdp_session.rs must not reference DOM ref attributes");
 
-        assert_eq!(build_element_selector(Some("e5"), None).unwrap(), r#"[data-adb-ref="e5"]"#);
-        assert_eq!(build_element_selector(Some("[ref=e12]"), None).unwrap(), r#"[data-adb-ref="e12"]"#);
-        assert_eq!(build_element_selector(None, Some("#submit-btn")).unwrap(), "#submit-btn");
-        assert!(build_element_selector(None, None).is_err() && build_element_selector(Some("e1\"; alert(1)"), None).is_err());
+        assert_eq!(resolve_element_target(Some("e5"), None).unwrap(), ElementTarget::Ref("e5".into()));
+        assert_eq!(resolve_element_target(Some("[ref=e12]"), None).unwrap(), ElementTarget::Ref("e12".into()));
+        assert_eq!(resolve_element_target(None, Some("#submit-btn")).unwrap(), ElementTarget::Selector("#submit-btn".into()));
+        assert!(resolve_element_target(None, None).is_err() && resolve_element_target(Some("e1\"; alert(1)"), None).is_err());
 
         assert!(validate_upload_paths(&[]).is_err() && validate_upload_paths(&["".into()]).is_err());
         let missing = std::env::temp_dir().join(format!("adb-missing-{}", uuid::Uuid::new_v4()));
@@ -2667,9 +3151,10 @@ mod tests {
         assert_eq!(validate_upload_paths(&[tmp.to_string_lossy().into_owned()]).unwrap().len(), 1);
         let _ = std::fs::remove_file(&tmp);
 
-        for needle in ["prunesSubtree", "isSelfVisible", "el.inert === true", "style.display === 'contents'", "el.shadowRoot", "clearRefsDeep"] {
+        for needle in ["prunesSubtree", "isSelfVisible", "el.inert === true", "style.display === 'contents'", "el.shadowRoot", "globalThis.__adbRefs", "scanShadowHosts"] {
             assert!(SNAPSHOT_JS.contains(needle), "SNAPSHOT_JS missing {needle}");
         }
+        assert!(!SNAPSHOT_JS.contains("setAttribute"), "SNAPSHOT_JS must never mutate DOM attributes");
         assert!(QUERY_SELECTOR_DEEP_JS.contains("querySelectorDeep") && QUERY_SELECTOR_DEEP_JS.contains("node.shadowRoot"));
     }
 
@@ -2837,7 +3322,8 @@ mod tests {
         let res = session.file_upload(&[tmp.to_string_lossy().into_owned()], None, None).await.unwrap();
         assert_eq!(res["uploaded"], true);
         let set_cmd = cdp.commands().into_iter().find(|c| c["method"] == "DOM.setFileInputFiles").unwrap();
-        assert_eq!(set_cmd["params"]["nodeId"], 99);
+        assert_eq!(set_cmd["params"]["backendNodeId"], 99);
+        assert!(set_cmd["params"].get("nodeId").is_none());
         let _ = std::fs::remove_file(&tmp);
         session.disconnect().await;
     }
@@ -3250,7 +3736,8 @@ mod tests {
             .find_map(|c| (c["method"] == "Runtime.evaluate").then(|| c["params"]["expression"].as_str().map(str::to_owned)).flatten())
             .unwrap();
         assert!(fill_js.contains("input[type=\"radio\"]"), "fill_form must search radio group by name");
-        assert!(fill_js.contains(".click()"), "fill_form must use .click() for React controlled radio/checkbox");
+        assert!(cdp_f.methods().contains(&"Input.dispatchMouseEvent".into()), "visible fill_form text field must use real CDP mouse click");
+        assert!(cdp_f.methods().contains(&"Input.insertText".into()), "visible fill_form text field must type via real CDP Input");
         s_f.disconnect().await;
 
         // 2. select_option multiple: missing value must fail without mutating DOM.
@@ -3723,6 +4210,127 @@ mod tests {
         }
         assert_eq!(validate_blank_link_url("https://example.com/path?a=1#frag").as_deref(), Some("https://example.com/path?a=1#frag"));
         assert_eq!(validate_blank_link_url("http://127.0.0.1:8080/page").as_deref(), Some("http://127.0.0.1:8080/page"));
+
+        session.disconnect().await;
+    }
+
+    #[test]
+    fn human_click_point_trajectory_and_typing_chunks_invariants() {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for _ in 0..40 {
+            let (x, y) = pick_human_click_point(100.0, 200.0, 80.0, 40.0);
+            assert!((102.0..=178.0).contains(&x), "x={x} out of safe bounds");
+            assert!((202.0..=238.0).contains(&y), "y={y} out of safe bounds");
+            xs.push(x);
+            ys.push(y);
+        }
+        assert!(xs.iter().any(|&v| (v - 140.0).abs() > 0.01), "x must not always hit exact center");
+        assert!(ys.iter().any(|&v| (v - 220.0).abs() > 0.01), "y must not always hit exact center");
+
+        // Tiny element (< 4px) clamps safely without panicking.
+        let (tx, ty) = pick_human_click_point(10.0, 20.0, 2.0, 2.0);
+        assert!((10.0..=12.0).contains(&tx) && (20.0..=22.0).contains(&ty));
+
+        // Trajectory produces steps intermediate points + final endpoint.
+        let path = build_mouse_trajectory((10.0, 20.0), (300.0, 400.0), 4);
+        assert_eq!(path.len(), 5);
+        assert_eq!(*path.last().unwrap(), (300.0, 400.0));
+
+        // Chunk splitting preserves full UTF-8/Cyrillic string in 12..=24 char chunks.
+        let long_text = "Привет, мир! ".repeat(20);
+        let chunks = split_typing_chunks(&long_text);
+        assert!(chunks.len() > 1);
+        for c in &chunks[..chunks.len() - 1] {
+            let len = c.chars().count();
+            assert!((12..=24).contains(&len), "chunk len={len} out of 12..=24");
+        }
+        assert_eq!(chunks.concat(), long_text);
+    }
+
+    #[tokio::test]
+    async fn stealth_mcp_actions_never_call_runtime_enable_and_use_isolated_world_and_human_input() {
+        use crate::test_support::{FakeCdp, FakeCdpOptions};
+
+        let cdp = FakeCdp::start(FakeCdpOptions::default()).await;
+        let mut session = CdpBrowserSession::connect(&cdp.ws_url, None).await.unwrap();
+        session.set_pacing_config(PacingConfig { default_mode: PacingMode::Fast, domain_rules: vec![] });
+        session.set_geolocation_override(Some(GeolocationConfig {
+            latitude: 52.52,
+            longitude: 13.405,
+            accuracy: 42.0,
+            manual: false,
+        }));
+        session.select_tab(None, Some("T1")).await.unwrap();
+
+        let snap = session.snapshot().await.unwrap();
+        assert_eq!(snap.refs_count, 1);
+
+        let click_res = session.click(Some("e1"), None).await.unwrap();
+        assert_eq!(click_res["clicked"], true);
+        assert!(session.last_mouse_pos().is_some(), "click must remember last_mouse_pos");
+
+        let hover_res = session.hover(Some("e1"), None).await.unwrap();
+        assert_eq!(hover_res["hovered"], true);
+
+        let type_short = session.type_text(Some("e1"), None, "Hi!", false, false).await.unwrap();
+        assert_eq!(type_short["typed"], true);
+
+        let long_str = "a".repeat(145);
+        let type_long = session.type_text(None, None, &long_str, false, false).await.unwrap();
+        assert_eq!(type_long["typed"], true);
+
+        let fill_res = session.fill_form(&[FormFieldInput {
+            ref_id: Some("e1".into()),
+            selector: None,
+            value: "FormVal".into(),
+            kind: Some("text".into()),
+        }]).await.unwrap();
+        assert_eq!(fill_res["all_succeeded"], true);
+
+        let sel_res = session.select_option(Some("e1"), None, &["A".into()]).await.unwrap();
+        assert_eq!(sel_res["selected"], true);
+
+        let scroll_res = session.scroll(Some("down"), Some(200), Some("e1"), None).await.unwrap();
+        assert_eq!(scroll_res["scrolled"], true);
+
+        let tmp = std::env::temp_dir().join(format!("adb-ref-up-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"ref-upload").unwrap();
+        let up_res = session.file_upload(&[tmp.to_string_lossy().into_owned()], Some("e1"), None).await.unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(up_res["uploaded"], true);
+
+        let _shot = session.take_screenshot(false).await.unwrap();
+
+        let methods = cdp.methods();
+        assert!(!methods.contains(&"Runtime.enable".into()), "normal MCP actions must NEVER call Runtime.enable");
+        assert!(methods.contains(&"Page.createIsolatedWorld".into()), "internal scripts must run in isolated world");
+        assert!(methods.contains(&"Emulation.setGeolocationOverride".into()), "attach_target must apply geolocation override");
+
+        // All Runtime.evaluate calls in this flow must target the isolated world (contextId = 77).
+        let eval_cmds: Vec<Value> = cdp.commands().into_iter().filter(|c| c["method"] == "Runtime.evaluate").collect();
+        assert!(!eval_cmds.is_empty());
+        assert!(eval_cmds.iter().all(|c| c.pointer("/params/contextId").and_then(Value::as_i64) == Some(77)),
+            "all internal MCP Runtime.evaluate calls must run in isolated world");
+
+        // file_upload by ref must pass backendNodeId = 77 (from OBJ_REF_FILE) without DOM.querySelector.
+        let set_files = cdp.commands().into_iter().find(|c| c["method"] == "DOM.setFileInputFiles").unwrap();
+        assert_eq!(set_files["params"]["backendNodeId"], 77);
+        assert!(!methods.contains(&"DOM.querySelector".into()));
+
+        // Mouse trajectory: multiple mouseMoved events before mousePressed.
+        let moved_count = cdp.commands().into_iter()
+            .filter(|c| c["method"] == "Input.dispatchMouseEvent" && c.pointer("/params/type").and_then(Value::as_str) == Some("mouseMoved"))
+            .count();
+        assert!(moved_count >= 12, "expected multi-step mouseMoved trajectories, got {moved_count}");
+
+        // Short text "Hi!" typed per character (3 single-char insertText calls), long text chunked (>1 chunk, <=13 chunks).
+        let insert_texts: Vec<String> = cdp.commands().into_iter()
+            .filter(|c| c["method"] == "Input.insertText")
+            .filter_map(|c| c.pointer("/params/text").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(insert_texts.iter().take(3).eq(["H", "i", "!"].iter()), "short text must be typed per char: {insert_texts:?}");
+        assert!(insert_texts.iter().any(|s| s.len() >= 12 && s.len() <= 24), "long text must be sent in 12..=24 char chunks");
 
         session.disconnect().await;
     }
