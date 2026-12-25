@@ -2217,6 +2217,7 @@ impl Launcher {
         let mut adopted_digest = launch.persona_digest.clone();
         if let (Some(ref p), Some(ref cur)) = (&profile_opt, &cur_digest) {
             if adopted_digest != *cur
+                && (launch.debug_port == 0) == p.block_agent_access
                 && !p.block_agent_access
                 && !p.fingerprint.screen_override
                 && compute_legacy_persona_digests(
@@ -2423,12 +2424,12 @@ impl Launcher {
     }
 
     fn sync_profile_fingerprint_from_geo(&self, profile_id: &str, profile: &mut Profile, geo: &GeoIpInfo) {
-        let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
         let mut fp = profile.fingerprint.clone();
         let mut changed = false;
         if !fp.timezone_manual {
+            let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return;
+            };
             let next_locale = locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
             let next_languages = locale::languages_for_locale(&next_locale);
             if fp.timezone != tz || fp.locale != next_locale || fp.languages != next_languages {
@@ -2437,19 +2438,28 @@ impl Launcher {
                 fp.languages = next_languages;
                 changed = true;
             }
-        }
-        if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
-            if let Some((latitude, longitude)) = geo
-                .latitude
-                .zip(geo.longitude)
-                .or_else(|| locale::approx_coordinates_for_timezone(tz))
-            {
-                let next_geo = Some(GeolocationConfig {
-                    latitude,
-                    longitude,
-                    accuracy: 100.0,
-                    manual: false,
-                });
+            if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+                if let Some((latitude, longitude)) = geo
+                    .latitude
+                    .zip(geo.longitude)
+                    .or_else(|| locale::approx_coordinates_for_timezone(tz))
+                {
+                    let next_geo = Some(GeolocationConfig {
+                        latitude,
+                        longitude,
+                        accuracy: 100.0,
+                        manual: false,
+                    });
+                    if fp.geolocation != next_geo {
+                        fp.geolocation = next_geo;
+                        changed = true;
+                    }
+                }
+            }
+        } else if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+            // Manual timezone: never pull proxy country coordinates; keep auto-geolocation aligned with manual timezone.
+            if let Some(next_geo) = crate::fingerprint::geolocation_for_timezone(fp.seed, &fp.timezone) {
+                let next_geo = Some(next_geo);
                 if fp.geolocation != next_geo {
                     fp.geolocation = next_geo;
                     changed = true;
@@ -2712,38 +2722,37 @@ impl Launcher {
             });
         }
         if let Some(ref spid) = profile.proxy_id {
-            if let Ok(Some(saved)) = self.inner.store.get_saved_proxy(spid) {
-                if let Some(ref chk) = saved.last_check {
-                    if chk.status == ProxyStatus::Failed && is_fatal_proxy_failure(chk.failure_reason) {
-                        let detail = if chk.diagnostic_message.trim().is_empty() {
-                            chk.failure_reason
-                                .map(|r| r.user_message_ru())
-                                .unwrap_or("прокси не прошёл проверку")
-                        } else {
-                            chk.diagnostic_message.trim()
-                        };
-                        return Err(LauncherError::ProxyQuarantined {
-                            profile_id: profile.id.clone(),
-                            reason: format!("Прокси «{}» не прошёл проверку: {detail}", saved.name),
-                        });
+            match self.inner.store.get_saved_proxy(spid) {
+                Ok(Some(saved)) => {
+                    if let Some(ref chk) = saved.last_check {
+                        if chk.status == ProxyStatus::Failed
+                            && crate::models::is_fatal_proxy_failure(chk.failure_reason)
+                        {
+                            let detail = if chk.diagnostic_message.trim().is_empty() {
+                                chk.failure_reason
+                                    .map(|r| r.user_message_ru())
+                                    .unwrap_or("прокси не прошёл проверку")
+                            } else {
+                                chk.diagnostic_message.trim()
+                            };
+                            return Err(LauncherError::ProxyQuarantined {
+                                profile_id: profile.id.clone(),
+                                reason: format!("Прокси «{}» не прошёл проверку: {detail}", saved.name),
+                            });
+                        }
                     }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(LauncherError::ProxyQuarantined {
+                        profile_id: profile.id.clone(),
+                        reason: format!("Не удалось прочитать библиотечный прокси: {err}"),
+                    });
                 }
             }
         }
         Ok(())
     }
-}
-
-fn is_fatal_proxy_failure(reason: Option<crate::models::ProxyFailureReason>) -> bool {
-    use crate::models::ProxyFailureReason;
-    matches!(
-        reason,
-        Some(
-            ProxyFailureReason::AuthenticationFailed
-            | ProxyFailureReason::PaymentRequired
-            | ProxyFailureReason::ForbiddenByProxy
-        )
-    )
 }
 
 fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
@@ -5927,10 +5936,15 @@ mod tests {
 
         let surv_dir = tmp.0.join("profiles").join(&surv_prof.id);
         std::fs::create_dir_all(&surv_dir).unwrap();
+        let unused_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let launch_rec = LaunchRecord {
             profile_id: surv_prof.id.clone(),
             pid: std::process::id(),
-            debug_port: 0,
+            debug_port: unused_port,
             relay_port: None,
             ws_url: String::new(),
             started_at: 100,
@@ -5957,5 +5971,159 @@ mod tests {
         assert!(!view.needs_restart, "legacy persona_digest must be migrated silently without false needs_restart");
         let updated_launch = store.get_launch(&surv_prof.id).unwrap().unwrap();
         assert_eq!(updated_launch.persona_digest, current_digest);
+    }
+
+    #[tokio::test]
+    async fn audit11_bypass_quarantine_manual_tz_geo_legacy_block_agent_and_unreadable_saved_proxy() {
+        let tmp = TempDirGuard::new("audit11-launcher");
+        let store = Arc::new(Store::open(&tmp.0.join("store.sqlite")).unwrap());
+        let launcher = Launcher::new(store.clone(), tmp.0.clone());
+
+        // #5: ProxyBypassed on saved proxy MUST quarantine launch
+        let saved = store.create_saved_proxy(crate::models::SavedProxyCreateInput {
+            name: "Bypassed Proxy".into(),
+            spec: ProxySpec {
+                scheme: ProxyScheme::Http,
+                host: "198.51.100.88".into(),
+                port: 8080,
+                username: "u".into(),
+                password: crate::models::RedactedString::new("p"),
+                has_password: true,
+            },
+            note: String::new(),
+        }).unwrap();
+        let mut linked = store.create_profile(ProfileCreateInput {
+            name: "Linked Bypass".into(),
+            proxy_id: Some(saved.id.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        store.save_saved_proxy_check(&saved.id, &ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(crate::models::ProxyFailureReason::ProxyBypassed),
+            diagnostic_message: "IP leak".into(),
+            exit_ip: Some("1.2.3.4".into()), direct_ip: Some("1.2.3.4".into()),
+            rotating: false, latency_ms: Some(10), geo: None, attempts: vec![],
+            checked_at: Utc::now().timestamp_millis(), udp_supported: None,
+            region_changed_from: None, last_known_country_code: None,
+        }).unwrap();
+        assert!(
+            matches!(launcher.validate_launchable(&linked), Err(LauncherError::ProxyQuarantined { .. })),
+            "ProxyBypassed on saved proxy MUST quarantine launch"
+        );
+
+        // #11: sync_profile_fingerprint_from_geo with timezone_manual == true must NOT pull proxy country coords,
+        // and must sync auto-geo from the manual timezone instead.
+        linked.fingerprint.timezone = "America/New_York".into();
+        linked.fingerprint.timezone_manual = true;
+        linked.fingerprint.geolocation = Some(GeolocationConfig {
+            latitude: 52.52,
+            longitude: 13.405,
+            accuracy: 100.0,
+            manual: false,
+        });
+        linked = store.update_profile(&linked.id, ProfileUpdateInput {
+            fingerprint: Some(linked.fingerprint.clone()),
+            ..Default::default()
+        }).unwrap();
+        let nl_geo = GeoIpInfo {
+            ip: "198.51.100.88".into(),
+            country_code: Some("NL".into()),
+            country_name: Some("Netherlands".into()),
+            region: None,
+            city: Some("Amsterdam".into()),
+            timezone: Some("Europe/Amsterdam".into()),
+            locale: Some("nl-NL".into()),
+            isp: None,
+            latitude: Some(52.3676),
+            longitude: Some(4.9041),
+            source: "test".into(),
+        };
+        let linked_id = linked.id.clone();
+        launcher.sync_profile_fingerprint_from_geo(&linked_id, &mut linked, &nl_geo);
+        assert_eq!(linked.fingerprint.timezone, "America/New_York");
+        assert_eq!(
+            linked.fingerprint.geolocation,
+            crate::fingerprint::geolocation_for_timezone(linked.fingerprint.seed, "America/New_York"),
+            "timezone_manual=true must sync auto-geo to manual timezone, NOT proxy country"
+        );
+
+        // Manual geolocation stays untouched even when timezone_manual == true
+        let custom_geo = Some(GeolocationConfig {
+            latitude: 35.6762,
+            longitude: 139.6503,
+            accuracy: 25.0,
+            manual: true,
+        });
+        linked.fingerprint.geolocation = custom_geo.clone();
+        linked = store.update_profile(&linked.id, ProfileUpdateInput {
+            fingerprint: Some(linked.fingerprint.clone()),
+            ..Default::default()
+        }).unwrap();
+        launcher.sync_profile_fingerprint_from_geo(&linked_id, &mut linked, &nl_geo);
+        assert_eq!(linked.fingerprint.geolocation, custom_geo);
+
+        // #27: validate_launchable must NOT swallow Vault/Store errors from get_saved_proxy(spid)
+        {
+            let conn = rusqlite::Connection::open(tmp.0.join("store.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE saved_proxies SET password = 'enc:v1:broken_vault_cipher' WHERE id = ?1",
+                rusqlite::params![&saved.id],
+            ).unwrap();
+        }
+        let err_unreadable = launcher
+            .validate_launchable(&linked)
+            .expect_err("unreadable saved proxy must NOT pass validate_launchable");
+        assert!(
+            matches!(err_unreadable, LauncherError::ProxyQuarantined { .. } | LauncherError::Store(_)),
+            "expected ProxyQuarantined or Store error for unreadable saved proxy, got: {err_unreadable:?}"
+        );
+
+        // #15: adopt_survivor must NOT migrate legacy persona_digest if (debug_port == 0) != block_agent_access
+        let surv_prof = store.create_profile(ProfileCreateInput {
+            name: "Mismatch DebugPort Survivor".into(),
+            block_agent_access: false,
+            ..Default::default()
+        }, 136, 8).unwrap();
+        let legacy_digests = compute_legacy_persona_digests(
+            &surv_prof.fingerprint,
+            None,
+            surv_prof.webrtc_policy,
+            &surv_prof.extensions,
+        );
+        let surv_dir = tmp.0.join("profiles").join(&surv_prof.id);
+        std::fs::create_dir_all(&surv_dir).unwrap();
+        let launch_rec = LaunchRecord {
+            profile_id: surv_prof.id.clone(),
+            pid: std::process::id(),
+            debug_port: 0, // Mismatch: block_agent_access == false, yet survivor has no debug_port!
+            relay_port: None,
+            ws_url: String::new(),
+            started_at: 100,
+            binary_path: FAKE_BROWSER_BINARY.into(),
+            binary_sha256: String::new(),
+            user_data_dir: surv_dir.to_string_lossy().into_owned(),
+            persona_digest: legacy_digests[0].clone(),
+            persona_json: serde_json::to_string(&surv_prof.fingerprint).unwrap(),
+            headless: true,
+        };
+        store.upsert_launch(&launch_rec).unwrap();
+        let view = launcher
+            .adopt_survivor(
+                launch_rec,
+                ProcessInfo {
+                    pid: std::process::id(),
+                    exe_path: FAKE_BROWSER_BINARY.into(),
+                    argv: vec![],
+                },
+                Some(surv_prof.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            view.needs_restart,
+            "survivor with debug_port==0 for block_agent_access==false must NOT migrate legacy digest"
+        );
+        let updated_launch = store.get_launch(&surv_prof.id).unwrap().unwrap();
+        assert_eq!(updated_launch.persona_digest, legacy_digests[0]);
     }
 }

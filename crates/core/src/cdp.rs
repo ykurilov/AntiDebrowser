@@ -1410,61 +1410,95 @@ async fn fill_credential_in_session(
             .is_ok();
 
         let step_res: Result<(), CdpError> = async {
-            // Step 1: Username — scrollIntoView -> rect -> native click -> el.select() -> Backspace -> insertText -> verify.
+            // Step 1: Username — scrollIntoView -> rect -> native click -> el.select()/clear -> Backspace -> insertText -> strict verify.
             if !username_filled && has_user && effective_mode != CredentialFillMode::PasswordOnly && !credential.username.is_empty() {
                 let u_lit = js_lit(&credential.username)?;
                 let prep_expr = format!(
                     r#"(() => {{
   const st = globalThis.__adbCredState;
-  if (!st || !st.userEl) return {{ missing: true }};
+  if (!st || !st.userEl || !st.userEl.isConnected) return {{ missing: true }};
   const rc = st.rectOf(st.userEl);
   if (rc) return {{ x: rc.x, y: rc.y }};
-  st.setVal(st.userEl, {u_lit});
-  return {{ fallbackFilled: String(st.userEl.value || '').length > 0 }};
+  const expected = {u_lit};
+  st.setVal(st.userEl, expected);
+  return {{ fallbackFilled: String(st.userEl.value || '') === expected, fallbackAttempted: true }};
 }})()"#
                 );
                 let prep = eval_isolated_json(conn, sid, context_id, &prep_expr, deadline).await?;
+                if prep.get("missing").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "username_not_found: username input is no longer connected".into(),
+                    });
+                }
                 if prep.get("fallbackFilled").and_then(Value::as_bool).unwrap_or(false) {
                     username_filled = true;
+                } else if prep.get("fallbackAttempted").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(CdpError::Protocol {
+                        method: "Runtime.evaluate".into(),
+                        message: "username_insert_failed: username field value did not match expected value".into(),
+                    });
                 } else if let Some((x, y)) = extract_xy(&prep) {
                     cdp_native_click(conn, sid, x, y, deadline).await?;
-                    let _ = eval_isolated_json(
+                    let clear_res = eval_isolated_json(
                         conn,
                         sid,
                         context_id,
                         r#"(() => {
   const st = globalThis.__adbCredState;
-  if (st && st.userEl && typeof st.userEl.select === 'function') { try { st.userEl.select(); } catch (_) {} }
+  if (!st || !st.userEl || !st.userEl.isConnected) return { ok: false };
+  const cur = String(st.userEl.value || '');
+  if (cur.length > 0) {
+    let allSelected = false;
+    if (typeof st.userEl.select === 'function') {
+      try {
+        st.userEl.select();
+        allSelected = st.userEl.selectionStart === 0 && st.userEl.selectionEnd === cur.length;
+      } catch (_) {}
+    }
+    if (!allSelected) {
+      st.setVal(st.userEl, '');
+      try { st.userEl.focus(); } catch (_) {}
+    }
+  } else if (typeof st.userEl.select === 'function') {
+    try { st.userEl.select(); } catch (_) {}
+  }
   return { ok: true };
 })()"#,
                         deadline,
                     )
                     .await?;
+                    if !clear_res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(CdpError::Protocol {
+                            method: "Runtime.evaluate".into(),
+                            message: "username_not_found: username input detached before native input".into(),
+                        });
+                    }
                     cdp_native_backspace_and_insert(conn, sid, &credential.username, deadline).await?;
                     let verify_expr = format!(
                         r#"(() => {{
   const st = globalThis.__adbCredState;
-  if (!st || !st.userEl) return {{ filled: false }};
+  if (!st || !st.userEl || !st.userEl.isConnected) return {{ filled: false }};
   const expected = {u_lit};
-  if (String(st.userEl.value || '') === expected || String(st.userEl.value || '').length > 0) {{
+  if (String(st.userEl.value || '') === expected) {{
     return {{ filled: true }};
   }}
   st.setVal(st.userEl, expected);
-  return {{ filled: String(st.userEl.value || '').length > 0 }};
+  return {{ filled: String(st.userEl.value || '') === expected }};
 }})()"#
                     );
                     let ver = eval_isolated_json(conn, sid, context_id, &verify_expr, deadline).await?;
                     if !ver.get("filled").and_then(Value::as_bool).unwrap_or(false) {
                         return Err(CdpError::Protocol {
                             method: "Runtime.evaluate".into(),
-                            message: "username_insert_failed: username field remained empty after native input".into(),
+                            message: "username_insert_failed: username field value did not match expected value after native input".into(),
                         });
                     }
                     username_filled = true;
                 }
             }
 
-            // Step 2: Password — re-verify origin -> scrollIntoView -> rect -> native click -> verify activeElement === pwEl && type === 'password' -> pwEl.select() -> Backspace -> insertText -> verify length.
+            // Step 2: Password — re-verify origin -> scrollIntoView -> rect -> native click -> verify activeElement === pwEl && type === 'password' -> pwEl.select()/clear -> Backspace -> insertText -> verify exact UTF-16 length.
             if !password_filled && has_pw && effective_mode != CredentialFillMode::UsernameOnly {
                 let prep_pw = eval_isolated_json(
                     conn,
@@ -1511,14 +1545,33 @@ async fn fill_credential_in_session(
                     context_id,
                     r#"(() => {
   const st = globalThis.__adbCredState;
-  if (!st || !st.pwEl || !st.isPwInput(st.pwEl)) return { focused: false };
-  let active = document.activeElement;
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-    active = active.shadowRoot.activeElement;
-  }
-  const ok = active === st.pwEl && st.isPwInput(st.pwEl);
-  if (ok && typeof st.pwEl.select === 'function') {
-    try { st.pwEl.select(); } catch (_) {}
+  if (!st || !st.pwEl || !st.pwEl.isConnected || !st.isPwInput(st.pwEl)) return { focused: false };
+  const deepActive = () => {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  };
+  let ok = deepActive() === st.pwEl && st.isPwInput(st.pwEl);
+  if (ok) {
+    const cur = String(st.pwEl.value || '');
+    if (cur.length > 0) {
+      let allSelected = false;
+      if (typeof st.pwEl.select === 'function') {
+        try {
+          st.pwEl.select();
+          allSelected = st.pwEl.selectionStart === 0 && st.pwEl.selectionEnd === cur.length;
+        } catch (_) {}
+      }
+      if (!allSelected) {
+        st.setVal(st.pwEl, '');
+        try { st.pwEl.focus(); } catch (_) {}
+        ok = deepActive() === st.pwEl && st.isPwInput(st.pwEl);
+      }
+    } else if (typeof st.pwEl.select === 'function') {
+      try { st.pwEl.select(); } catch (_) {}
+    }
   }
   return { focused: ok };
 })()"#,
@@ -1541,17 +1594,20 @@ async fn fill_credential_in_session(
                     context_id,
                     r#"(() => {
   const st = globalThis.__adbCredState;
-  const len = (st && st.pwEl) ? String(st.pwEl.value || '').length : 0;
+  const len = (st && st.pwEl && st.pwEl.isConnected) ? String(st.pwEl.value || '').length : 0;
   return { len };
 })()"#,
                     deadline,
                 )
                 .await?;
                 let actual_len = verify_pw.get("len").and_then(Value::as_u64).unwrap_or(0);
-                if !pw_plain.is_empty() && actual_len == 0 {
+                let expected_len = pw_plain.encode_utf16().count() as u64;
+                if actual_len != expected_len {
                     return Err(CdpError::Protocol {
                         method: "Runtime.evaluate".into(),
-                        message: "password_insert_failed: password field remained empty after native input".into(),
+                        message: format!(
+                            "password_insert_failed: password field length mismatch after native input (expected {expected_len}, got {actual_len})"
+                        ),
                     });
                 }
                 password_filled = true;
@@ -2059,12 +2115,16 @@ fn build_credential_fill_js(
 
     const rectOf = (el) => {{
       if (!el) return null;
-      try {{ if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (_) {{}}
+      try {{ if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
       const r = el.getBoundingClientRect();
       if (!r || !(r.width > 0 && r.height > 0)) return null;
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
-      if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0) return null;
+      if (
+        !Number.isFinite(cx) || !Number.isFinite(cy)
+        || cx < 0 || cy < 0
+        || cx > window.innerWidth || cy > window.innerHeight
+      ) return null;
       return {{ x: Math.round(cx * 100) / 100, y: Math.round(cy * 100) / 100 }};
     }};
     const setVal = (el, val) => {{
@@ -3915,5 +3975,64 @@ mod tests {
         let sent = tokio::time::timeout(Duration::from_secs(2), done_rx).await.unwrap().unwrap();
         assert!(sent.iter().any(|m| m.contains("\"Target.detachFromTarget\"") && m.contains("\"sess-sw-1\"")));
         assert!(sent.iter().all(|m| !(m.contains("\"Emulation.setGeolocationOverride\"") && m.contains("\"sess-sw-1\""))));
+    }
+
+    #[tokio::test]
+    async fn audit11_cdp_strict_username_password_utf16_length_and_instant_scroll() {
+        let cred = CredentialRecord {
+            id: "c_audit11_001".into(),
+            profile_id: "p_0123456789ab".into(),
+            label: "StrictApp".into(),
+            origin_pattern: "app.example.com".into(),
+            username: "user@example.com".into(),
+            password: crate::models::RedactedString::new("a🔑b"), // UTF-8 len=6, chars=3, UTF-16 len=4
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // 1. Password length mismatch (e.g. maxlength truncated or leftover chars) -> Err without submitting or leaking secret
+        let (p_pw_bad, rx_pw_bad) = spawn_stepwise_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            |idx, _| match idx {
+                0 => json!({ "hasUser": false, "hasPw": true, "needsSubmitProbe": true, "step": "password_only", "actualOrigin": "https://app.example.com" }),
+                1 => json!({ "href": "https://app.example.com/login", "ok": true, "x": 100.0, "y": 150.0 }),
+                2 => json!({ "focused": true }),
+                3 => json!({ "len": 3 }), // wrong UTF-16 length (expected 4)
+                _ => json!({}),
+            },
+        ).await;
+        let err_pw = fill_credential_via_cdp(p_pw_bad, Some("page-1"), &cred, None, None, true, CredentialFillMode::PasswordOnly, Duration::from_secs(5)).await;
+        assert!(
+            matches!(err_pw, Err(CdpError::Protocol { ref message, .. }) if message.contains("password_insert_failed") && !message.contains("a🔑b")),
+            "expected password_insert_failed without leaking password, got {err_pw:?}"
+        );
+        let sent_pw_bad = rx_pw_bad.await.unwrap();
+        assert!(sent_pw_bad.iter().all(|m| !m.contains("\"key\":\"Enter\"")), "must not submit on password length mismatch");
+
+        // 2. Exact UTF-16 length (4 for "a🔑b") succeeds, and verify generated JS invariants (#12 & #17)
+        let (p_ok, rx_ok) = spawn_stepwise_mock_cdp(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+            |idx, _| match idx {
+                0 => json!({ "hasUser": true, "hasPw": true, "needsSubmitProbe": false, "step": "both", "actualOrigin": "https://app.example.com" }),
+                1 => json!({ "x": 100.0, "y": 100.0 }),
+                2 => json!({ "ok": true }),
+                3 => json!({ "filled": true }),
+                4 => json!({ "href": "https://app.example.com/login", "ok": true, "x": 100.0, "y": 150.0 }),
+                5 => json!({ "focused": true }),
+                6 => json!({ "len": 4 }), // exact UTF-16 length of "a🔑b"
+                _ => json!({}),
+            },
+        ).await;
+        let res_ok = fill_credential_via_cdp(p_ok, Some("page-1"), &cred, None, None, false, CredentialFillMode::Auto, Duration::from_secs(5)).await.unwrap();
+        assert!(res_ok.filled && res_ok.username_filled && res_ok.password_filled);
+        let sent_ok = rx_ok.await.unwrap();
+        assert!(sent_ok.iter().any(|m| m.contains("behavior: 'instant'")), "rectOf must use behavior: 'instant'");
+        assert!(sent_ok.iter().any(|m| m.contains("window.innerWidth") && m.contains("window.innerHeight")), "rectOf must check viewport bounds");
+        assert!(sent_ok.iter().any(|m| m.contains("st.userEl.isConnected")), "username step must check userEl.isConnected");
+        assert!(sent_ok.iter().any(|m| m.contains("selectionStart") && m.contains("st.setVal(st.userEl, '')")), "username step must handle email input clearing");
+        assert!(sent_ok.iter().all(|m| !m.contains("|| String(st.userEl.value || '').length > 0")), "verify_expr must NOT accept arbitrary non-empty username");
     }
 }
