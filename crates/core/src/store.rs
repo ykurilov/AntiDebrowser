@@ -18,7 +18,7 @@ use crate::models::{
     AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
     CredentialUpdateInput, DeleteSavedProxyResult, DomainPacingRule, ExtensionRecord,
     FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode,
-    Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
+    PlatformOs, Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
     ProxyStatus, RedactedString, SavedProxy, SavedProxyCreateInput, SavedProxyReveal,
     SavedProxyUpdateInput, SavedProxyView, WebRtcPolicy,
 };
@@ -271,7 +271,7 @@ impl Store {
         let tags = clean_string_list(input.tags);
         let extensions = clean_string_list(input.extensions);
         let fingerprint = input.fingerprint.unwrap_or_else(|| {
-            generate_fingerprint(&id, input.platform_os.unwrap_or_default(), chromium_major, host_cores, None, None)
+            generate_fingerprint(&id, input.platform_os.unwrap_or_else(PlatformOs::host), chromium_major, host_cores, None, None)
         });
         let webrtc_policy = input.webrtc_policy.unwrap_or_default();
         let close_cleanup = input.close_cleanup.unwrap_or_default();
@@ -3868,5 +3868,21 @@ mod tests {
             recovered_p.proxy_error, None,
             "renaming unreadable profile must NOT persist synthetic DECRYPT_PASSWORD_ERROR_MSG in DB"
         );
+    }
+
+    #[test]
+    fn create_profile_defaults_platform_os_to_host() {
+        let store = Store::open_in_memory().unwrap();
+        let profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Host OS Default".into(),
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        assert_eq!(profile.fingerprint.platform_os, PlatformOs::host());
     }
 }

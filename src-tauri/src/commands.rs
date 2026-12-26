@@ -1315,9 +1315,18 @@ pub fn list_profiles(state: State<'_, AppState>, filter: Option<ProfileListFilte
         .collect())
 }
 
+pub(crate) fn create_profile_impl(state: &AppState, mut input: ProfileCreateInput) -> Result<Profile, CommandError> {
+    let host_os = PlatformOs::host();
+    input.platform_os = Some(host_os);
+    if input.fingerprint.as_ref().is_some_and(|fp| fp.platform_os != host_os) {
+        input.fingerprint = None;
+    }
+    Ok(state.store.create_profile(input, state.active_chromium_major(), host_cores())?.redacted_for_ui())
+}
+
 #[tauri::command]
 pub fn create_profile(state: State<'_, AppState>, input: ProfileCreateInput) -> Result<Profile, CommandError> {
-    Ok(state.store.create_profile(input, state.active_chromium_major(), host_cores())?.redacted_for_ui())
+    create_profile_impl(&state, input)
 }
 
 #[tauri::command]

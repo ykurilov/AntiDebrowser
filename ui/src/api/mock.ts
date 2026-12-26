@@ -1,5 +1,5 @@
 import type * as T from "../types";
-import { languagesForLocale } from "../utils/format";
+import { hostPlatformOs, languagesForLocale } from "../utils/format";
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 const NOW = nowSec();
@@ -259,7 +259,7 @@ export const mockApi = {
 
   async createProfile(input: T.ProfileCreateInput): Promise<T.Profile> {
     const now = nowSec();
-    const os: T.PlatformOs = input.platform_os ?? input.fingerprint?.platform_os ?? "macos";
+    const os: T.PlatformOs = input.platform_os ?? input.fingerprint?.platform_os ?? hostPlatformOs();
     const created = mkProfile({
       id: input.id?.trim() || `prof_${now}_${nextSerial}`, serial: nextSerial++, custom_no: input.custom_no ?? null,
       name: input.name.trim() || `Профиль #${nextSerial}`, group_name: input.group_name ?? "", tags: input.tags ?? [],

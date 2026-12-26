@@ -364,7 +364,7 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
 
     // 2. Create normal profile (verify proxy redaction, then clear) + keep_open profile
     let normal_id = mcp.call_json("antidebrowser_profile_create", json!({
-        "name": "MCP Worker Normal", "platform_os": "macos",
+        "name": "MCP Worker Normal",
         "proxy_raw": "http://u_hidden:p_hidden_secret@198.51.100.42:8080",
         "group_name": "E2E", "tags": ["live", "mcp"], "notes": "normal e2e", "keep_open": false
     })).await["profile"]["id"].as_str().unwrap().to_owned();
@@ -376,7 +376,7 @@ async fn run_mcp_e2e_flow(data_dir: &PathBuf, site_port: u16, launcher: Arc<Laun
     mcp.call("antidebrowser_profile_update", json!({ "profile_id": normal_id, "clear_proxy": true })).await;
 
     let keep_id = mcp.call_json("antidebrowser_profile_create", json!({
-        "name": "MCP KeepOpen Agent", "platform_os": "macos", "keep_open": true
+        "name": "MCP KeepOpen Agent", "keep_open": true
     })).await["profile"]["id"].as_str().unwrap().to_owned();
 
     // 3. Open normal profile headless & drive main fixture page

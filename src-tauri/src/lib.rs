@@ -1886,4 +1886,67 @@ mod tests {
         assert!(res.deleted);
         assert_eq!(res.affected_profiles, 2);
     }
+
+    #[tokio::test]
+    async fn create_profile_impl_forces_host_os_while_existing_foreign_profile_stays_editable() {
+        let tmp = TempDataDir::new("create-profile-host-os");
+        let state = tmp.open_state();
+        let host_os = PlatformOs::host();
+        let foreign_os = if host_os == PlatformOs::MacOs { PlatformOs::Windows } else { PlatformOs::MacOs };
+
+        // 1. Direct platform_os override is ignored and forced to host_os
+        let p1 = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "Forced Host OS".into(),
+                platform_os: Some(foreign_os),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p1.fingerprint.platform_os, host_os);
+
+        // 2. Fingerprint with foreign platform_os is reset/regenerated for host_os
+        let foreign_fp = commands::generate_fingerprint_preview_impl(&state, foreign_os, Some("Europe/Berlin"), Some("de-DE"));
+        assert_eq!(foreign_fp.platform_os, foreign_os);
+        let p2 = commands::create_profile_impl(
+            &state,
+            ProfileCreateInput {
+                name: "Reset Foreign FP".into(),
+                platform_os: Some(foreign_os),
+                fingerprint: Some(foreign_fp),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p2.fingerprint.platform_os, host_os);
+
+        // 3. Existing legacy profile with foreign OS can still be opened and edited cleanly
+        let legacy = state
+            .store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Legacy Foreign".into(),
+                    platform_os: Some(foreign_os),
+                    ..Default::default()
+                },
+                state.active_chromium_major(),
+                8,
+            )
+            .unwrap();
+        assert_eq!(legacy.fingerprint.platform_os, foreign_os);
+
+        let updated = commands::update_profile_impl(
+            &state,
+            &legacy.id,
+            ProfileUpdateInput {
+                name: Some("Legacy Foreign Edited".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.name, "Legacy Foreign Edited");
+        assert_eq!(updated.fingerprint.platform_os, foreign_os);
+    }
 }

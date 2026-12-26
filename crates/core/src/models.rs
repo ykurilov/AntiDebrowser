@@ -274,6 +274,21 @@ pub struct ProxyCheckResult {
 pub enum PlatformOs { #[default] MacOs, Windows, Linux }
 
 impl PlatformOs {
+    pub fn host() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self { Self::MacOs => "macos", Self::Windows => "windows", Self::Linux => "linux" }
     }
@@ -980,6 +995,18 @@ mod tests {
             ProxyFailureReason::ConnectionFailed,
         ] {
             assert!(!is_fatal_proxy_failure(Some(transient)), "{transient:?} must NOT be fatal");
+        }
+    }
+
+    #[test]
+    fn platform_os_host_matches_compile_target() {
+        let host = PlatformOs::host();
+        if cfg!(target_os = "macos") {
+            assert_eq!(host, PlatformOs::MacOs);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(host, PlatformOs::Windows);
+        } else {
+            assert_eq!(host, PlatformOs::Linux);
         }
     }
 }

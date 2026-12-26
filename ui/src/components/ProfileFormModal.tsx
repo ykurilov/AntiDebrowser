@@ -96,12 +96,11 @@ export function ProfileFormModal({
   const isEdit = Boolean(editingProfile);
   const isMac = isMacPlatform();
   const hostOs: T.PlatformOs = hostPlatformOs();
-  const defaultOs: T.PlatformOs = hostOs;
+  const platformOs: T.PlatformOs = editingProfile?.fingerprint.platform_os ?? hostOs;
   const [activeTab, setActiveTab] = useState<T.ProfileModalTab>("general");
 
   const [name, setName] = useState(() => editingProfile?.name ?? "");
   const [groupName, setGroupName] = useState(() => editingProfile?.group_name ?? defaultGroupName);
-  const [platformOs, setPlatformOs] = useState<T.PlatformOs>(() => editingProfile?.fingerprint.platform_os ?? defaultOs);
   const [tags, setTags] = useState<string[]>(() => (editingProfile ? [...editingProfile.tags] : []));
   const [tagInput, setTagInput] = useState("");
   const [notes, setNotes] = useState(() => editingProfile?.notes ?? "");
@@ -280,12 +279,9 @@ export function ProfileFormModal({
           initFpSnapRef.current = JSON.stringify(fp);
         }
         setFingerprint(fp);
-        setPlatformOs(fp.platform_os);
-        setSubmitError((cur) => (cur?.includes("Отпечаток не соответствует") ? null : cur));
       }
     } catch (err) {
       if (reqId === fpReqIdRef.current && mountedRef.current) {
-        if (fingerprintRef.current) setPlatformOs(fingerprintRef.current.platform_os);
         onNotify?.("error", "Не удалось сгенерировать отпечаток", formatError(err));
       }
     } finally {
@@ -293,7 +289,7 @@ export function ProfileFormModal({
     }
   };
 
-  useEffect(() => { if (!editingProfile) void loadFingerprint(defaultOs); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  useEffect(() => { if (!editingProfile) void loadFingerprint(hostOs); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
 
   useEffect(() => {
     if (!fingerprint) return setMismatchWarning(null);
@@ -648,7 +644,6 @@ export function ProfileFormModal({
 
   const isBusy = submitting || credForm.saving;
   const fieldsLocked = submitting || pendingDefaultRetry;
-  const fpPlatformMismatch = !isEdit && Boolean(fingerprint && fingerprint.platform_os !== platformOs);
 
   const handleSubmit = async (e?: FormEvent, options?: { confirmDirect?: boolean }) => {
     e?.preventDefault();
@@ -683,11 +678,6 @@ export function ProfileFormModal({
     if (hasUnsavedCredDraft) {
       setSubmitError("На вкладке «Пароли» есть несохранённый доступ. Сначала сохраните или отмените его в форме доступа.");
       setActiveTab("credentials");
-      return;
-    }
-    if (fpPlatformMismatch) {
-      setSubmitError("Отпечаток не соответствует выбранной ОС. Сгенерируйте новый отпечаток.");
-      setActiveTab("fingerprint");
       return;
     }
     const cleanName = name.trim();
@@ -1043,7 +1033,7 @@ export function ProfileFormModal({
           </button>
           <button
             type="submit"
-            disabled={submitting || loadingFp || checkingProxy || fpPlatformMismatch}
+            disabled={submitting || loadingFp || checkingProxy}
             title={checkingProxy ? "Дождитесь завершения проверки прокси" : undefined}
             className="lg-btn-primary lg-btn-md"
           >
@@ -1078,46 +1068,17 @@ export function ProfileFormModal({
             </div>
           </div>
 
-          {isEdit ? (
-            <div className="space-y-1.5">
-              <div className="lg-section-group px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]"><Laptop className="w-3.5 h-3.5" />Операционная система профиля</span>
-                <span className="lg-tone-accent px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold">{platformLabel(platformOs)}</span>
-              </div>
-              {platformOs !== hostOs && (
-                <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
-                  Для максимальной скрытности на строгих сайтах рекомендуем выбирать ОС вашего компьютера — системные шрифты и рендер текста привязаны к ней.
-                </Callout>
-              )}
+          <div className="space-y-1.5">
+            <div className="lg-section-group px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]"><Laptop className="w-3.5 h-3.5" />Операционная система профиля</span>
+              <span className="lg-tone-accent px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold">{platformLabel(platformOs)}</span>
             </div>
-          ) : (
-            <div className="space-y-1.5">
-              <label className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]"><Laptop className="w-3.5 h-3.5" />Операционная система профиля</label>
-              <div className="lg-segmented grid grid-cols-3 gap-0.5 h-[32px]">
-                {(["macos", "windows", "linux"] as T.PlatformOs[]).map((os) => (
-                  <button
-                    key={os}
-                    type="button"
-                    data-active={platformOs === os ? "true" : "false"}
-                    onClick={() => {
-                      if (os !== platformOs) {
-                        setPlatformOs(os);
-                        void loadFingerprint(os, fingerprint?.timezone, fingerprint?.locale);
-                      }
-                    }}
-                    className="lg-segmented-item h-full px-2 text-[12.5px]"
-                  >
-                    {platformLabel(os)}
-                  </button>
-                ))}
-              </div>
-              {platformOs !== hostOs && (
-                <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
-                  Для максимальной скрытности на строгих сайтах рекомендуем выбирать ОС вашего компьютера — системные шрифты и рендер текста привязаны к ней.
-                </Callout>
-              )}
-            </div>
-          )}
+            {isEdit && platformOs !== hostOs && (
+              <Callout tone="warning" icon={<Info className="w-3.5 h-3.5" />} className="text-[11.5px]">
+                Для максимальной скрытности на строгих сайтах рекомендуем выбирать ОС вашего компьютера — системные шрифты и рендер текста привязаны к ней.
+              </Callout>
+            )}
+          </div>
 
           <div className="space-y-2">
             <label className="block text-[11.5px] font-semibold text-[var(--text-secondary)]">Теги</label>
@@ -1256,7 +1217,7 @@ export function ProfileFormModal({
                     </div>
                     <button
                       type="button"
-                      disabled={submitting || loadingFp || checkingProxy || fpPlatformMismatch}
+                      disabled={submitting || loadingFp || checkingProxy}
                       onClick={() => void handleSubmit(undefined, { confirmDirect: true })}
                       className="lg-btn-tinted !h-7 !px-3 !text-[11.5px]"
                     >

@@ -381,7 +381,7 @@ impl McpServer {
             }
             "antidebrowser_profile_create" => {
                 let mut payload = json!({ "name": req_str(&args, "name")? });
-                copy_opt_fields(&args, &mut payload, &["platform_os", "proxy_raw", "group_name", "tags", "notes", "keep_open", "webrtc_policy", "id", "custom_no"]);
+                copy_opt_fields(&args, &mut payload, &["proxy_raw", "group_name", "tags", "notes", "keep_open", "webrtc_policy", "id", "custom_no"]);
                 Ok(tool_json_result(&strip_cdp_transport_fields(json!({ "profile": self.bridge.create_profile(payload).await.map_err(|e| e.to_string())? }))))
             }
             "antidebrowser_profile_update" => {
@@ -1729,7 +1729,7 @@ pub fn tool_definitions() -> Vec<Value> {
             &[("query", str_prop("Optional search query across name, group, tags, notes, proxy host.")), ("group", str_prop("Optional group name filter.")), ("group_name", str_prop("Alias for group.")), ("keep_open", bool_prop("Optional filter for persistent keep_open profiles."))], &[]),
         tool_def("antidebrowser_profile_create", "Create a new isolated Chromium antidetect profile.",
             &[("id", str_prop("Optional explicit profile ID.")), ("custom_no", str_prop("Optional custom profile number/code.")),
-              ("name", str_prop("Human-readable profile name.")), ("platform_os", enum_prop(&["macos", "windows", "linux"], "Target OS persona.")),
+              ("name", str_prop("Human-readable profile name.")),
               ("proxy_raw", str_prop("Optional proxy string (http://, https://, socks5://, or host:port[:user[:pass]]).")),
               ("group_name", str_prop("Optional folder/group name.")), ("tags", str_arr_prop(None, "Optional list of tags.")),
               ("notes", str_prop("Optional notes.")), ("keep_open", bool_prop("Keep persistently open in windowed mode across MCP disconnects.")),
@@ -2900,6 +2900,7 @@ mod tests {
         for k in ["id", "custom_no", "webrtc_policy"] {
             assert!(create_props.contains_key(k), "antidebrowser_profile_create schema missing '{k}'");
         }
+        assert!(!create_props.contains_key("platform_os"), "antidebrowser_profile_create schema must not expose 'platform_os'");
         let update_props = find_def("antidebrowser_profile_update")["inputSchema"]["properties"].as_object().unwrap().clone();
         assert!(update_props.contains_key("webrtc_policy"), "antidebrowser_profile_update schema missing 'webrtc_policy'");
         let fill_def = find_def("browser_fill_credential");

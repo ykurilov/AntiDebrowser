@@ -217,7 +217,9 @@ struct ApiCreateProfileRequest {
     pub name: String,
     #[serde(default)] pub id: Option<String>,
     #[serde(default)] pub custom_no: Option<String>,
-    #[serde(default)] pub platform_os: Option<PlatformOs>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub platform_os: Option<PlatformOs>,
     #[serde(default)] pub proxy_id: Option<String>,
     #[serde(default)] pub proxy_raw: Option<String>,
     #[serde(default)] pub group_name: Option<String>,
@@ -777,7 +779,7 @@ fn handle_create_profile(body: &[u8], state: &LocalApiState) -> ApiResult {
     let input = ProfileCreateInput {
         id: req.id, custom_no: req.custom_no, name: req.name,
         group_name: req.group_name.unwrap_or_default(), tags: req.tags.unwrap_or_default(),
-        notes: req.notes.unwrap_or_default(), proxy_id: req.proxy_id, proxy, platform_os: req.platform_os,
+        notes: req.notes.unwrap_or_default(), proxy_id: req.proxy_id, proxy, platform_os: Some(PlatformOs::host()),
         webrtc_policy: req.webrtc_policy, keep_open: req.keep_open.unwrap_or(false),
         block_agent_access: false, extensions: req.extensions.unwrap_or_default(), ..Default::default()
     };
@@ -1508,6 +1510,29 @@ mod tests {
             redact_url_for_log("https://evil.example.com/oauth?token=secret_123&code=abc#frag"),
             "https://evil.example.com"
         );
+
+        t.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn create_profile_always_forces_host_platform_os() {
+        let t = TestApi::start("host-os-only").await;
+        let expected = PlatformOs::host().as_str();
+
+        for (name, body) in [
+            ("From Windows", json!({ "name": "From Windows", "platform_os": "windows" })),
+            ("From Linux", json!({ "name": "From Linux", "platform_os": "linux" })),
+            ("From macOS", json!({ "name": "From macOS", "platform_os": "macos" })),
+            ("Omitted OS", json!({ "name": "Omitted OS" })),
+        ] {
+            let (status, resp) = t.json(Method::POST, "/v1/profiles", Some(&body)).await;
+            assert_eq!(status, 201, "POST /v1/profiles for '{name}' must succeed with 201, got: {resp}");
+            assert_eq!(
+                resp["profile"]["platform_os"].as_str(),
+                Some(expected),
+                "profile '{name}' must use host platform_os"
+            );
+        }
 
         t.shutdown().await;
     }
