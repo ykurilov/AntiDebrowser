@@ -33,7 +33,7 @@ use crate::fingerprint::{
 };
 use crate::locale;
 use crate::models::{
-    CloseCleanupPolicy, FingerprintConfig, FingerprintVerdict, GeoIpInfo, GeolocationConfig,
+    CloseCleanupPolicy, FingerprintConfig, FingerprintVerdict, GeoIpInfo,
     LaunchRecord, ObservedFingerprint, Profile, ProfileLifecycleState, ProfileRuntimeView,
     ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, ProxyStatus, RuntimeInfo, WebRtcPolicy,
 };
@@ -2340,13 +2340,11 @@ impl Launcher {
                     continue;
                 }
                 *profile = fresh;
-                // #20: If linked to a shared saved proxy whose fresh last_check.geo has a newer
-                // country/timezone than the profile's auto-managed fingerprint fields, sync it
-                // directly without an extra network roundtrip.
-                if profile.proxy_id.is_some() {
-                    if let Some(ref geo) = effective_check.as_ref().and_then(|c| c.geo.clone()) {
-                        self.sync_profile_fingerprint_from_geo(profile_id, profile, geo);
-                    }
+                // If the effective proxy (inline or shared library) has a fresh last_check.geo
+                // whose country/timezone differs from the profile's auto-managed fingerprint
+                // fields, sync it directly without an extra network roundtrip.
+                if let Some(ref geo) = effective_check.as_ref().and_then(|c| c.geo.clone()) {
+                    self.sync_profile_fingerprint_from_geo(profile_id, profile, geo);
                 }
                 return Ok((relay, effective_proxy, saved_ip, None));
             }
@@ -2428,48 +2426,7 @@ impl Launcher {
 
     fn sync_profile_fingerprint_from_geo(&self, profile_id: &str, profile: &mut Profile, geo: &GeoIpInfo) {
         let mut fp = profile.fingerprint.clone();
-        let mut changed = false;
-        if !fp.timezone_manual {
-            let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                return;
-            };
-            let next_locale = locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
-            let next_languages = locale::languages_for_locale(&next_locale);
-            if fp.timezone != tz || fp.locale != next_locale || fp.languages != next_languages {
-                fp.timezone = tz.into();
-                fp.locale = next_locale;
-                fp.languages = next_languages;
-                changed = true;
-            }
-            if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
-                if let Some((latitude, longitude)) = geo
-                    .latitude
-                    .zip(geo.longitude)
-                    .or_else(|| locale::approx_coordinates_for_timezone(tz))
-                {
-                    let next_geo = Some(GeolocationConfig {
-                        latitude,
-                        longitude,
-                        accuracy: 100.0,
-                        manual: false,
-                    });
-                    if fp.geolocation != next_geo {
-                        fp.geolocation = next_geo;
-                        changed = true;
-                    }
-                }
-            }
-        } else if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
-            // Manual timezone: never pull proxy country coordinates; keep auto-geolocation aligned with manual timezone.
-            if let Some(next_geo) = crate::fingerprint::geolocation_for_timezone(fp.seed, &fp.timezone) {
-                let next_geo = Some(next_geo);
-                if fp.geolocation != next_geo {
-                    fp.geolocation = next_geo;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
+        if crate::store::apply_geo_to_fingerprint(&mut fp, geo) {
             if let Ok(u) = self.inner.store.update_profile(
                 profile_id,
                 ProfileUpdateInput {
@@ -3120,7 +3077,7 @@ where
 mod tests {
     use super::*;
     use crate::cdp::get_browser_histogram_sum;
-    use crate::models::{AppSettings, PlatformOs, ProfileCreateInput, ProxyScheme, ProxySpec, RedactedString, RuntimeCapabilities, RuntimeKind};
+    use crate::models::{AppSettings, GeolocationConfig, PlatformOs, ProfileCreateInput, ProxyScheme, ProxySpec, RedactedString, RuntimeCapabilities, RuntimeKind};
     use crate::process_macos::inspect_process;
     use crate::runtime::discover_runtimes;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -6135,5 +6092,144 @@ mod tests {
         );
         let updated_launch = store.get_launch(&surv_prof.id).unwrap().unwrap();
         assert_eq!(updated_launch.persona_digest, legacy_digests[0]);
+    }
+
+    #[tokio::test]
+    async fn inline_proxy_fast_path_syncs_fingerprint_and_launch_args_from_fresh_geo() {
+        let tmp = TempDirGuard::new("inline_proxy_fast_geo");
+        let store = Arc::new(Store::open(&tmp.0.join("store.sqlite")).unwrap());
+        let launcher = Launcher::new(store.clone(), tmp.0.clone());
+
+        let inline_proxy = ProxySpec {
+            scheme: ProxyScheme::Http,
+            host: "87.81.17.130".into(),
+            port: 8080,
+            username: "u".into(),
+            password: RedactedString::new("p"),
+            has_password: true,
+        };
+        let uk_geo = GeoIpInfo {
+            ip: "87.81.17.130".into(),
+            country_code: Some("GB".into()),
+            country_name: Some("United Kingdom".into()),
+            region: Some("England".into()),
+            city: Some("London".into()),
+            timezone: Some("Europe/London".into()),
+            locale: Some("en-GB".into()),
+            isp: Some("TalkTalk".into()),
+            latitude: Some(51.5074),
+            longitude: Some(-0.1278),
+            source: "test".into(),
+        };
+        let fresh_check = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "ok".into(),
+            exit_ip: Some("87.81.17.130".into()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(42),
+            geo: Some(uk_geo),
+            attempts: vec![],
+            checked_at: Utc::now().timestamp_millis(),
+            udp_supported: Some(true),
+            region_changed_from: None,
+            last_known_country_code: None,
+        };
+
+        let mut profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    name: "Inline UK Proxy".into(),
+                    proxy: Some(inline_proxy.clone()),
+                    ..Default::default()
+                },
+                136,
+                8,
+            )
+            .unwrap();
+        // Force a stale home timezone/locale while storing a fresh UK proxy check directly,
+        // simulating the exact state where the fast launch path skips network GeoIP lookup.
+        profile.fingerprint.timezone = "Asia/Makassar".into();
+        profile.fingerprint.timezone_manual = false;
+        profile.fingerprint.locale = "en-US".into();
+        profile.fingerprint.languages = vec!["en-US".into(), "en".into()];
+        profile.fingerprint.geolocation = Some(GeolocationConfig {
+            latitude: -8.65,
+            longitude: 115.2167,
+            accuracy: 100.0,
+            manual: false,
+        });
+        profile = store
+            .update_profile(
+                &profile.id,
+                ProfileUpdateInput {
+                    fingerprint: Some(profile.fingerprint.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Persist fresh_check directly into SQLite so this test isolates launcher's fast path
+        // regardless of store auto-sync behavior.
+        {
+            let conn = rusqlite::Connection::open(tmp.0.join("store.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE profiles SET last_proxy_check_json = ?2 WHERE id = ?1",
+                rusqlite::params![&profile.id, serde_json::to_string(&fresh_check).unwrap()],
+            )
+            .unwrap();
+        }
+        profile = store.get_profile(&profile.id).unwrap().unwrap();
+        assert!(profile.proxy_id.is_none());
+        assert_eq!(profile.fingerprint.timezone, "Asia/Makassar");
+        assert!(
+            !should_auto_sync_geoip(&profile, &LaunchOptions::default()),
+            "fresh inline proxy check must take the fast path without network GeoIP lookup"
+        );
+
+        let profile_id = profile.id.clone();
+        let (relay, _spec, exit_ip, warn) = launcher
+            .start_relay_and_sync_geoip(&profile_id, &mut profile, &LaunchOptions::default())
+            .await
+            .unwrap();
+        if let Some(r) = relay {
+            r.close();
+        }
+        assert_eq!(exit_ip.as_deref(), Some("87.81.17.130"));
+        assert!(warn.is_none());
+        assert_eq!(profile.fingerprint.timezone, "Europe/London");
+        assert_eq!(profile.fingerprint.locale, "en-GB");
+        assert_eq!(profile.fingerprint.languages, locale::languages_for_locale("en-GB"));
+        let geo = profile.fingerprint.geolocation.as_ref().unwrap();
+        assert!((geo.latitude - 51.5074).abs() < 0.001 && (geo.longitude - (-0.1278)).abs() < 0.001);
+
+        let persisted = store.get_profile(&profile_id).unwrap().unwrap();
+        assert_eq!(persisted.fingerprint.timezone, "Europe/London");
+        assert_eq!(persisted.fingerprint.locale, "en-GB");
+
+        let runtime = test_runtime(true);
+        let cmd_spec = build_chromium_command_spec(
+            &runtime,
+            &profile,
+            &tmp.0.join("profiles").join(&profile_id),
+            9222,
+            None,
+            &[],
+            true,
+            false,
+            exit_ip.as_deref(),
+            8,
+            false,
+        );
+        assert!(
+            cmd_spec.args.iter().any(|a| a == "--fingerprint-timezone=Europe/London"),
+            "expected --fingerprint-timezone=Europe/London in {:?}",
+            cmd_spec.args
+        );
+        assert!(
+            cmd_spec.env_set.iter().any(|(k, v)| k == "TZ" && v == "Europe/London"),
+            "expected TZ=Europe/London in {:?}",
+            cmd_spec.env_set
+        );
     }
 }

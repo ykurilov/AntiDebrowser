@@ -17,10 +17,11 @@ use crate::fingerprint::{
 use crate::models::{
     AppSettings, AppSettingsPatch, CloneMode, CredentialCreateInput, CredentialRecord, CredentialSummary,
     CredentialUpdateInput, DeleteSavedProxyResult, DomainPacingRule, ExtensionRecord,
-    FingerprintVerdict, GroupRecord, LaunchRecord, ObservedFingerprint, PacingConfig, PacingMode,
-    PlatformOs, Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec,
-    ProxyStatus, RedactedString, SavedProxy, SavedProxyCreateInput, SavedProxyReveal,
-    SavedProxyUpdateInput, SavedProxyView, WebRtcPolicy,
+    FingerprintConfig, FingerprintVerdict, GeoIpInfo, GeolocationConfig, GroupRecord, LaunchRecord,
+    ObservedFingerprint, PacingConfig, PacingMode, PlatformOs, Profile, ProfileCreateInput,
+    ProfileUpdateInput, ProxyCheckResult, ProxyScheme, ProxySpec, ProxyStatus, RedactedString,
+    SavedProxy, SavedProxyCreateInput, SavedProxyReveal, SavedProxyUpdateInput, SavedProxyView,
+    WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_existing_profile_dir, resolve_profile_dir, validate_profile_id,
@@ -87,6 +88,61 @@ pub struct ProfileListFilter {
 const DECRYPT_PASSWORD_ERROR_MSG: &str = "Не удалось расшифровать пароль — введите его заново";
 const DELETED_SAVED_PROXY_ERROR_MSG: &str =
     "Привязанный прокси удалён из библиотеки — выберите новый или очистите ошибку для прямого подключения";
+
+/// Applies proxy GeoIP metadata to auto-managed fingerprint fields (timezone, locale, languages,
+/// geolocation) while respecting `timezone_manual` and `geolocation.manual`.
+/// Returns `true` if any field on `fp` changed.
+pub fn apply_geo_to_fingerprint(fp: &mut FingerprintConfig, geo: &GeoIpInfo) -> bool {
+    let mut changed = false;
+    if !fp.timezone_manual {
+        if let Some(tz) = geo.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let next_locale = crate::locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
+            let next_languages = crate::locale::languages_for_locale(&next_locale);
+            if fp.timezone != tz || fp.locale != next_locale || fp.languages != next_languages {
+                fp.timezone = tz.into();
+                fp.locale = next_locale;
+                fp.languages = next_languages;
+                changed = true;
+            }
+            if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+                if let Some((latitude, longitude)) = geo
+                    .latitude
+                    .zip(geo.longitude)
+                    .or_else(|| crate::locale::approx_coordinates_for_timezone(tz))
+                {
+                    let next_geo = Some(GeolocationConfig {
+                        latitude,
+                        longitude,
+                        accuracy: 100.0,
+                        manual: false,
+                    });
+                    if fp.geolocation != next_geo {
+                        fp.geolocation = next_geo;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    } else if !fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+        // Manual timezone: never pull proxy country coordinates; keep auto-geolocation aligned with manual timezone.
+        if let Some(next_geo) = geolocation_for_timezone(fp.seed, &fp.timezone) {
+            let next_geo = Some(next_geo);
+            if fp.geolocation != next_geo {
+                fp.geolocation = next_geo;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn check_geo_for_sync(check: &ProxyCheckResult) -> Option<&GeoIpInfo> {
+    if matches!(check.status, ProxyStatus::Working | ProxyStatus::Unstable) {
+        check.geo.as_ref()
+    } else {
+        None
+    }
+}
 
 /// Replaces occurrences of `proxy_host` (case-insensitive) in diagnostic strings with `<proxy>`
 /// so hidden proxy addresses never leak into WebView via DNS/connection error messages.
@@ -270,7 +326,7 @@ impl Store {
         let proxy_id = clean_opt_string(input.proxy_id);
         let tags = clean_string_list(input.tags);
         let extensions = clean_string_list(input.extensions);
-        let fingerprint = input.fingerprint.unwrap_or_else(|| {
+        let mut fingerprint = input.fingerprint.unwrap_or_else(|| {
             generate_fingerprint(&id, input.platform_os.unwrap_or_else(PlatformOs::host), chromium_major, host_cores, None, None)
         });
         let webrtc_policy = input.webrtc_policy.unwrap_or_default();
@@ -281,14 +337,21 @@ impl Store {
         if conn.query_row("SELECT 1 FROM profiles WHERE LOWER(id) = LOWER(?1)", params![&id], |_| Ok(())).optional()?.is_some() {
             return Err(StoreError::AlreadyExists(id));
         }
-        if let Some(ref spid) = proxy_id {
-            ensure_saved_proxy_exists(&conn, spid)?;
-        }
+        let saved_proxy_geo = if let Some(ref spid) = proxy_id {
+            let lsp = fetch_saved_proxy_by_id_lenient(&conn, &self.vault, spid)?
+                .ok_or_else(|| StoreError::NotFound(format!("saved proxy '{spid}'")))?;
+            lsp.proxy.last_check.as_ref().and_then(check_geo_for_sync).cloned()
+        } else {
+            None
+        };
         if !group_name.is_empty() {
             ensure_group_exists(&conn, &group_name, now)?;
         }
         let inline_proxy = if proxy_id.is_some() { None } else { input.proxy.as_ref() };
         let last_check = inline_proxy.and(input.last_proxy_check.as_ref()).map(sanitize_proxy_check_for_storage);
+        if let Some(ref geo) = saved_proxy_geo.as_ref().or_else(|| last_check.as_ref().and_then(check_geo_for_sync)) {
+            apply_geo_to_fingerprint(&mut fingerprint, geo);
+        }
         let proxy_error = last_check.as_ref().and_then(proxy_error_from_check);
         let proxy_json = serialize_proxy_encrypted(&self.vault, inline_proxy)?;
         conn.execute(
@@ -412,6 +475,7 @@ impl Store {
         if let Some(notes) = patch.notes { p.notes = notes; }
 
         let had_any_proxy = p.proxy.is_some() || p.proxy_id.is_some();
+        let prev_proxy_id = p.proxy_id.clone();
         let has_patch_proxy_id = patch.proxy_id.is_some();
         let mut preserve_raw_proxy = secret_unreadable;
         if patch.clear_proxy_id {
@@ -482,6 +546,7 @@ impl Store {
         }
 
         if patch.clear_proxy_error { p.proxy_error = None; } else if let Some(e) = patch.proxy_error { p.proxy_error = Some(e); }
+        let has_patch_last_check = patch.last_proxy_check.is_some();
         if let Some(check) = patch.last_proxy_check { if p.proxy.is_some() || p.proxy_id.is_some() { p.last_proxy_check = Some(sanitize_proxy_check_for_storage(&check)); } }
         if let Some(fp) = patch.fingerprint {
             if fp != p.fingerprint {
@@ -490,6 +555,25 @@ impl Store {
                 p.fp_verdict = None;
             }
             p.fingerprint = fp;
+        }
+        let geo_to_sync = if has_patch_last_check {
+            p.last_proxy_check.as_ref().and_then(check_geo_for_sync).cloned()
+        } else if p.proxy_id != prev_proxy_id {
+            if let Some(ref spid) = p.proxy_id {
+                fetch_saved_proxy_by_id_lenient(&conn, &self.vault, spid)?
+                    .and_then(|lsp| lsp.proxy.last_check.as_ref().and_then(check_geo_for_sync).cloned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref geo) = geo_to_sync {
+            if apply_geo_to_fingerprint(&mut p.fingerprint, geo) {
+                p.fp_expected = None;
+                p.fp_observed = None;
+                p.fp_verdict = None;
+            }
         }
         if let Some(w) = patch.webrtc_policy { p.webrtc_policy = w; }
         if let Some(k) = patch.keep_open { p.keep_open = k; }
@@ -728,13 +812,30 @@ impl Store {
 
     pub fn save_proxy_check(&self, id: &str, result: &ProxyCheckResult) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let existing = require_profile(&conn, &self.vault, id)?;
+        let mut existing = require_profile(&conn, &self.vault, id)?;
         let sanitized = prepare_proxy_check_for_storage(existing.last_proxy_check.as_ref(), result);
         let proxy_error = proxy_error_from_check(&sanitized);
-        conn.execute(
-            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
-        )?;
+        let fp_changed = check_geo_for_sync(&sanitized)
+            .is_some_and(|geo| apply_geo_to_fingerprint(&mut existing.fingerprint, geo));
+        if fp_changed {
+            conn.execute(
+                "UPDATE profiles SET
+                    last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4,
+                    locale = ?5, timezone = ?6, fingerprint_json = ?7,
+                    fp_expected_json = NULL, fp_observed_json = NULL, fp_verdict_json = NULL
+                WHERE id = ?1",
+                params![
+                    id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms(),
+                    &existing.fingerprint.locale, &existing.fingerprint.timezone,
+                    serde_json::to_string(&existing.fingerprint)?,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
+            )?;
+        }
         require_profile(&conn, &self.vault, id)
     }
 
@@ -748,7 +849,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let expected_key = proxy_identity_key(expected_proxy);
         let conn = self.lock()?;
-        let Some(profile) = fetch_profile_by_id(&conn, &self.vault, profile_id)? else {
+        let Some(mut profile) = fetch_profile_by_id(&conn, &self.vault, profile_id)? else {
             return Ok(false);
         };
         if profile.trashed_at > 0 {
@@ -759,10 +860,27 @@ impl Store {
         }
         let sanitized = prepare_proxy_check_for_storage(profile.last_proxy_check.as_ref(), result);
         let proxy_error = proxy_error_from_check(&sanitized);
-        conn.execute(
-            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
-            params![profile_id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
-        )?;
+        let fp_changed = check_geo_for_sync(&sanitized)
+            .is_some_and(|geo| apply_geo_to_fingerprint(&mut profile.fingerprint, geo));
+        if fp_changed {
+            conn.execute(
+                "UPDATE profiles SET
+                    last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4,
+                    locale = ?5, timezone = ?6, fingerprint_json = ?7,
+                    fp_expected_json = NULL, fp_observed_json = NULL, fp_verdict_json = NULL
+                WHERE id = ?1",
+                params![
+                    profile_id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms(),
+                    &profile.fingerprint.locale, &profile.fingerprint.timezone,
+                    serde_json::to_string(&profile.fingerprint)?,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+                params![profile_id, serde_json::to_string(&sanitized)?, &proxy_error, now_ms()],
+            )?;
+        }
         Ok(true)
     }
 
@@ -3884,5 +4002,177 @@ mod tests {
             )
             .unwrap();
         assert_eq!(profile.fingerprint.platform_os, PlatformOs::host());
+    }
+
+    #[test]
+    fn auto_syncs_fingerprint_from_proxy_geo_across_create_update_and_save_check() {
+        let store = Store::open_in_memory().unwrap();
+        let uk_geo = GeoIpInfo {
+            ip: "87.81.17.130".into(),
+            country_code: Some("GB".into()),
+            country_name: Some("United Kingdom".into()),
+            region: Some("England".into()),
+            city: Some("London".into()),
+            timezone: Some("Europe/London".into()),
+            locale: Some("en-GB".into()),
+            isp: Some("TalkTalk".into()),
+            latitude: Some(51.5074),
+            longitude: Some(-0.1278),
+            source: "test".into(),
+        };
+        let uk_check = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "ok".into(),
+            exit_ip: Some("87.81.17.130".into()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(40),
+            geo: Some(uk_geo.clone()),
+            attempts: vec![],
+            checked_at: 1000,
+            udp_supported: Some(true),
+            region_changed_from: None,
+            last_known_country_code: None,
+        };
+        let de_geo = GeoIpInfo {
+            ip: "185.220.101.1".into(),
+            country_code: Some("DE".into()),
+            country_name: Some("Germany".into()),
+            region: None,
+            city: Some("Berlin".into()),
+            timezone: Some("Europe/Berlin".into()),
+            locale: Some("de-DE".into()),
+            isp: None,
+            latitude: Some(52.52),
+            longitude: Some(13.405),
+            source: "test".into(),
+        };
+        let de_check = ProxyCheckResult {
+            exit_ip: Some("185.220.101.1".into()),
+            geo: Some(de_geo.clone()),
+            checked_at: 2000,
+            ..uk_check.clone()
+        };
+
+        // 1. create_profile with inline proxy + last_proxy_check.geo
+        let mut initial_fp = generate_fingerprint("p-inline-geo", PlatformOs::host(), 136, 8, Some("Asia/Makassar"), Some("en-US"));
+        initial_fp.timezone_manual = false;
+        let p_inline = store.create_profile(ProfileCreateInput {
+            name: "Inline UK".into(),
+            proxy: Some(sample_proxy()),
+            last_proxy_check: Some(uk_check.clone()),
+            fingerprint: Some(initial_fp.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        assert_eq!(p_inline.fingerprint.timezone, "Europe/London");
+        assert_eq!(p_inline.fingerprint.locale, "en-GB");
+        assert_eq!(p_inline.fingerprint.languages, crate::locale::languages_for_locale("en-GB"));
+        let g = p_inline.fingerprint.geolocation.as_ref().unwrap();
+        assert!((g.latitude - 51.5074).abs() < 0.001 && (g.longitude - (-0.1278)).abs() < 0.001);
+
+        // 2. create_profile with library proxy_id whose saved_proxies.last_check has geo
+        let sp_uk = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "UK Library".into(),
+            spec: sample_proxy(),
+            note: String::new(),
+        }).unwrap();
+        store.save_saved_proxy_check(&sp_uk.id, &uk_check).unwrap();
+
+        let p_lib = store.create_profile(ProfileCreateInput {
+            name: "Library UK".into(),
+            proxy_id: Some(sp_uk.id.clone()),
+            fingerprint: Some(initial_fp.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        assert_eq!(p_lib.fingerprint.timezone, "Europe/London");
+        assert_eq!(p_lib.fingerprint.locale, "en-GB");
+        let g_lib = p_lib.fingerprint.geolocation.as_ref().unwrap();
+        assert!((g_lib.latitude - 51.5074).abs() < 0.001 && (g_lib.longitude - (-0.1278)).abs() < 0.001);
+
+        // 3. update_profile with last_proxy_check.geo AND switching proxy_id clears stale attestation
+        let obs = ObservedFingerprint {
+            ua: Some("ua".into()), chrome: None, platform: None, language: Some("en-GB".into()),
+            languages: vec!["en-GB".into()], timezone: Some("Europe/London".into()),
+            hardware_concurrency: Some(8), device_memory: Some(8.0), webgl_vendor: None,
+            webgl_renderer: None, canvas: None, audio: None, screen: None, available_screen: None,
+            color_depth: None, device_pixel_ratio: None, ua_ch_platform: None,
+            ua_ch_platform_version: None, ua_ch_brands: vec![], ua_ch_full_version_list: vec![],
+            webrtc: None, webdriver: Some(false), geolocation: None, captured_at: 100, errors: vec![],
+        };
+        let verd = FingerprintVerdict { matched: true, mismatches: vec![], checked_at: 100 };
+        store.save_fingerprint_attestation(&p_inline.id, Some(&obs), Some(&obs), Some(&verd)).unwrap();
+
+        let expected_de_locale = crate::locale::locale_for_country_or_tz(Some("DE"), Some("Europe/Berlin"));
+        let updated_inline = store.update_profile(&p_inline.id, ProfileUpdateInput {
+            last_proxy_check: Some(de_check.clone()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(updated_inline.fingerprint.timezone, "Europe/Berlin");
+        assert_eq!(updated_inline.fingerprint.locale, expected_de_locale);
+        assert_eq!(updated_inline.fp_expected, None);
+        assert_eq!(updated_inline.fp_observed, None);
+        assert_eq!(updated_inline.fp_verdict, None);
+
+        let sp_de = store.create_saved_proxy(SavedProxyCreateInput {
+            name: "DE Library".into(),
+            spec: ProxySpec { host: "185.220.101.1".into(), ..sample_proxy() },
+            note: String::new(),
+        }).unwrap();
+        store.save_saved_proxy_check(&sp_de.id, &de_check).unwrap();
+        store.save_fingerprint_attestation(&p_lib.id, Some(&obs), Some(&obs), Some(&verd)).unwrap();
+
+        let switched_lib = store.update_profile(&p_lib.id, ProfileUpdateInput {
+            proxy_id: Some(sp_de.id.clone()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(switched_lib.fingerprint.timezone, "Europe/Berlin");
+        assert_eq!(switched_lib.fingerprint.locale, expected_de_locale);
+        assert_eq!(switched_lib.fp_expected, None);
+        assert_eq!(switched_lib.fp_observed, None);
+        assert_eq!(switched_lib.fp_verdict, None);
+
+        // 4. save_proxy_check and save_proxy_check_if_matching update timezone/locale/fingerprint_json
+        store.save_fingerprint_attestation(&p_inline.id, Some(&obs), Some(&obs), Some(&verd)).unwrap();
+        let after_save = store.save_proxy_check(&p_inline.id, &uk_check).unwrap();
+        assert_eq!(after_save.fingerprint.timezone, "Europe/London");
+        assert_eq!(after_save.fingerprint.locale, "en-GB");
+        assert_eq!(after_save.fp_expected, None);
+        assert_eq!(after_save.fp_observed, None);
+        assert_eq!(after_save.fp_verdict, None);
+
+        store.save_fingerprint_attestation(&p_inline.id, Some(&obs), Some(&obs), Some(&verd)).unwrap();
+        assert!(store.save_proxy_check_if_matching(&p_inline.id, &sample_proxy(), &de_check).unwrap());
+        let after_matching = store.get_profile(&p_inline.id).unwrap().unwrap();
+        assert_eq!(after_matching.fingerprint.timezone, "Europe/Berlin");
+        assert_eq!(after_matching.fingerprint.locale, expected_de_locale);
+        assert_eq!(after_matching.fp_expected, None);
+        assert_eq!(after_matching.fp_observed, None);
+        assert_eq!(after_matching.fp_verdict, None);
+
+        // 5. timezone_manual = true and geolocation.manual = true are strictly respected
+        let mut manual_fp = generate_fingerprint("p-manual-tz", PlatformOs::host(), 136, 8, Some("America/New_York"), Some("en-US"));
+        manual_fp.timezone_manual = true;
+        manual_fp.geolocation = Some(GeolocationConfig {
+            latitude: 35.6762,
+            longitude: 139.6503,
+            accuracy: 25.0,
+            manual: true,
+        });
+        let p_manual = store.create_profile(ProfileCreateInput {
+            name: "Manual TZ".into(),
+            proxy: Some(sample_proxy()),
+            last_proxy_check: Some(uk_check.clone()),
+            fingerprint: Some(manual_fp.clone()),
+            ..Default::default()
+        }, 136, 8).unwrap();
+        assert_eq!(p_manual.fingerprint.timezone, "America/New_York");
+        assert_eq!(p_manual.fingerprint.locale, "en-US");
+        assert_eq!(p_manual.fingerprint.geolocation, manual_fp.geolocation);
+
+        let p_manual_after = store.save_proxy_check(&p_manual.id, &de_check).unwrap();
+        assert_eq!(p_manual_after.fingerprint.timezone, "America/New_York");
+        assert_eq!(p_manual_after.fingerprint.locale, "en-US");
+        assert_eq!(p_manual_after.fingerprint.geolocation, manual_fp.geolocation);
     }
 }

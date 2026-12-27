@@ -13,7 +13,7 @@ import { ToastStack } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import type * as T from "./types";
 import { formatBytes, matchesSavedProxyQuery } from "./utils/format";
-import { proxiesEqual, proxyErrorFromCheck } from "./utils/proxy";
+import { applyGeoToFingerprint, proxiesEqual, proxyErrorFromCheck } from "./utils/proxy";
 
 const DEFAULT_SETTINGS: T.AppSettings = {
   theme: "system", active_runtime_id: null, custom_chromium_path: null,
@@ -868,15 +868,21 @@ export function App() {
           onProxyCheckPersisted={(profileId, checkedProxy, res) => {
             bumpSyncEpoch();
             setProfiles((prev) =>
-              prev.map((p) =>
-                p.id === profileId && proxiesEqual(p.proxy, checkedProxy)
-                  ? {
-                      ...p,
-                      last_proxy_check: res,
-                      proxy_error: proxyErrorFromCheck(res),
-                    }
-                  : p,
-              ),
+              prev.map((p) => {
+                if (p.id !== profileId || !proxiesEqual(p.proxy, checkedProxy)) return p;
+                const nextFp =
+                  (res.status === "working" || res.status === "unstable") && res.geo
+                    ? applyGeoToFingerprint(p.fingerprint, res.geo)
+                    : p.fingerprint;
+                const fpChanged = nextFp !== p.fingerprint;
+                return {
+                  ...p,
+                  last_proxy_check: res,
+                  proxy_error: proxyErrorFromCheck(res),
+                  fingerprint: nextFp,
+                  ...(fpChanged ? { fp_expected: null, fp_observed: null, fp_verdict: null } : {}),
+                };
+              }),
             );
           }}
           onOpenExtensionsWorkspace={() => {

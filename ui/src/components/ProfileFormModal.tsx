@@ -8,10 +8,13 @@ import {
 import { api, formatError } from "../api/client";
 import type * as T from "../types";
 import {
-  countryCodeToFlag, formatSerial, formatTimestamp, hostPlatformOs, isMacPlatform, languagesForLocale,
+  countryCodeToFlag, formatSerial, formatTimestamp, hostPlatformOs, isMacPlatform,
   platformLabel, proxyFailureBadge, webrtcFullLabel,
 } from "../utils/format";
-import { isRedactedSavedProxy, proxiesEqual, proxyCheckPersistence, proxyInputKey, serializeProxyForInput } from "../utils/proxy";
+import {
+  applyGeoToFingerprint, isRedactedSavedProxy, proxiesEqual, proxyCheckPersistence, proxyInputKey,
+  serializeProxyForInput,
+} from "../utils/proxy";
 import { AppleSwitch } from "./AppleSwitch";
 import { ProxyInput } from "./ProxyInput";
 import { Callout, KvRow, ModalShell, SwitchRow } from "./ui";
@@ -366,6 +369,12 @@ export function ProfileFormModal({
     setParsedProxy(null); setProxyParseErr(null); invalidateProxyCheck();
   };
 
+  const autoApplyGeoFromCheck = (check: T.ProxyCheckResult | null | undefined) => {
+    if (!check || (check.status !== "working" && check.status !== "unstable") || !check.geo) return;
+    const geo = check.geo;
+    setFingerprint((prev) => (prev ? applyGeoToFingerprint(prev, geo) : prev));
+  };
+
   const handleSelectProxyMode = (nextMode: "none" | "library" | "manual") => {
     if (nextMode === proxyMode) return;
     invalidateProxyCheck();
@@ -377,6 +386,7 @@ export function ProfileFormModal({
       setSelectedSavedProxyId(targetId);
       const found = savedProxies.find((x) => x.id === targetId);
       setProxyResult(found?.last_check ?? null);
+      autoApplyGeoFromCheck(found?.last_check);
     } else if (nextMode === "manual") {
       const sameInline =
         editingProfile?.proxy &&
@@ -397,6 +407,7 @@ export function ProfileFormModal({
       if (seq !== checkSeqRef.current || !mountedRef.current) return;
       setProxyResult(res);
       setProxyCheckedInModal(true);
+      autoApplyGeoFromCheck(res);
       const existing = savedProxies.find((x) => x.id === selectedSavedProxyId);
       if (existing) {
         onSavedProxyUpdated?.({ ...existing, last_check: res, updated_at: Date.now() });
@@ -464,6 +475,7 @@ export function ProfileFormModal({
         );
         if (seq !== checkSeqRef.current || !mountedRef.current) return;
         checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
+        autoApplyGeoFromCheck(res);
         if (persisted && sameScheme) {
           onProxyCheckPersisted?.(editingProfile.id, baselineProxy, res);
         }
@@ -482,6 +494,7 @@ export function ProfileFormModal({
       const { persisted, ...res } = await api.checkProxySpec(spec, isSaved ? editingProfile!.id : null);
       if (seq !== checkSeqRef.current || !mountedRef.current) return;
       checkedKeyRef.current = key; setProxyResult(res); setProxyCheckedInModal(true);
+      autoApplyGeoFromCheck(res);
       if (isSaved && editingProfile && persisted) {
         onProxyCheckPersisted?.(editingProfile.id, spec, res);
       }
@@ -501,15 +514,9 @@ export function ProfileFormModal({
   const handleApplyGeo = () => {
     const geo = proxyResult?.geo;
     if (!geo || !fingerprint || loadingFp) return;
-    const nextLocale = geo.locale || fingerprint.locale;
-    const nextTz = geo.timezone || fingerprint.timezone;
-    setFingerprint({
-      ...fingerprint, timezone: nextTz, timezone_manual: false, locale: nextLocale, languages: languagesForLocale(nextLocale),
-      geolocation: geo.latitude !== null && geo.longitude !== null
-        ? { latitude: geo.latitude, longitude: geo.longitude, accuracy: 35, manual: false }
-        : fingerprint.geolocation,
-    });
-    onNotify?.("success", "Пояс и язык применены", `${nextTz} · ${nextLocale}`);
+    const next = applyGeoToFingerprint(fingerprint, geo, { force: true });
+    setFingerprint(next);
+    onNotify?.("success", "Пояс и язык применены", `${next.timezone} · ${next.locale}`);
   };
 
   const handleCaptureFp = async () => {
@@ -1247,6 +1254,7 @@ export function ProfileFormModal({
                           setSelectedSavedProxyId(nextId);
                           const found = savedProxies.find((x) => x.id === nextId);
                           setProxyResult(found?.last_check ?? null);
+                          autoApplyGeoFromCheck(found?.last_check);
                           setProxyParseErr(null);
                         }}
                         className="hig-input flex-1 min-w-0 rounded-[10px] px-3 py-2 text-[12.5px]"

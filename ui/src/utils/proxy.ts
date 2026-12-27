@@ -1,5 +1,13 @@
-import type { ProfileUpdateInput, ProxyCheckResult, ProxyFailureReason, ProxyScheme, ProxySpec } from "../types";
-import { formatHostPortSafe } from "./format";
+import type {
+  FingerprintConfig,
+  GeoIpInfo,
+  ProfileUpdateInput,
+  ProxyCheckResult,
+  ProxyFailureReason,
+  ProxyScheme,
+  ProxySpec,
+} from "../types";
+import { formatHostPortSafe, languagesForLocale } from "./format";
 
 const FATAL_PROXY_FAILURE_REASONS = new Set<ProxyFailureReason>([
   "authentication_failed",
@@ -67,4 +75,65 @@ export function proxyCheckPersistence(
   return err !== null
     ? { last_proxy_check: result, proxy_error: err }
     : { last_proxy_check: result, proxy_error: null, clear_proxy_error: true };
+}
+
+/**
+ * Pure helper applying proxy GeoIP metadata to auto-managed fingerprint fields.
+ * Respects `timezone_manual` and `geolocation.manual` unless `force` is true (explicit button click).
+ * Returns the original `fp` reference if nothing changed.
+ */
+export function applyGeoToFingerprint(
+  fp: FingerprintConfig,
+  geo: GeoIpInfo,
+  options?: { force?: boolean },
+): FingerprintConfig {
+  const force = Boolean(options?.force);
+  if (!force && fp.timezone_manual) {
+    return fp;
+  }
+  const nextTz = geo.timezone?.trim() || fp.timezone;
+  const nextLocale = geo.locale?.trim() || fp.locale;
+  const nextLanguages = nextLocale !== fp.locale || force ? languagesForLocale(nextLocale) : fp.languages;
+  const languagesChanged =
+    nextLanguages.length !== fp.languages.length ||
+    nextLanguages.some((lang, i) => lang !== fp.languages[i]);
+
+  let nextGeolocation = fp.geolocation;
+  if ((!fp.geolocation?.manual || force) && geo.latitude !== null && geo.longitude !== null) {
+    const candidate = {
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      accuracy: 100,
+      manual: false,
+    };
+    if (
+      !fp.geolocation ||
+      fp.geolocation.manual !== candidate.manual ||
+      fp.geolocation.latitude !== candidate.latitude ||
+      fp.geolocation.longitude !== candidate.longitude ||
+      fp.geolocation.accuracy !== candidate.accuracy
+    ) {
+      nextGeolocation = candidate;
+    }
+  }
+
+  const nextTzManual = force ? false : fp.timezone_manual;
+  if (
+    nextTz === fp.timezone &&
+    nextTzManual === fp.timezone_manual &&
+    nextLocale === fp.locale &&
+    !languagesChanged &&
+    nextGeolocation === fp.geolocation
+  ) {
+    return fp;
+  }
+
+  return {
+    ...fp,
+    timezone: nextTz,
+    timezone_manual: nextTzManual,
+    locale: nextLocale,
+    languages: nextLanguages,
+    geolocation: nextGeolocation,
+  };
 }
