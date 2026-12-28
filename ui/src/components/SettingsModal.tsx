@@ -30,7 +30,7 @@ interface SettingsModalProps {
 }
 
 const STAGES: Record<string, string> = {
-  fetching_manifest: "Загрузка манифеста Chrome for Testing…",
+  fetching_manifest: "Подготовка загрузки браузера…",
   downloading: "Скачивание архива Chromium…",
   verifying_archive: "Проверка SHA-256 архива…",
   extracting: isMacPlatform() ? "Распаковка архива (ditto)…" : "Распаковка архива…",
@@ -124,6 +124,7 @@ export function SettingsModal({
     : "%APPDATA%\\com.antidebrowser.desktop\\agent-runtime.json";
 
   const downloading = downloadingKind !== null;
+  const hasPatchedRuntime = runtimes.some((r) => r.installed && r.kind === "patched_chromium");
   const activeRuntimeId =
     (settings.active_runtime_id && runtimes.some((r) => r.id === settings.active_runtime_id) && settings.active_runtime_id) ||
     runtimes[0]?.id || null;
@@ -232,11 +233,7 @@ export function SettingsModal({
           <div className="flex items-center flex-wrap gap-2">
             <button type="button" disabled={downloading} onClick={() => void handleDownload("patched")} className="lg-btn-primary lg-btn-md">
               {downloadingKind === "patched" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-              Скачать Patched Chromium 155 (без плашек, C++ антидетект)
-            </button>
-            <button type="button" disabled={downloading} onClick={() => void handleDownload("cft")} className="lg-btn lg-btn-md">
-              {downloadingKind === "cft" ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-secondary)]" /> : <Download className="w-3.5 h-3.5 text-[var(--text-secondary)]" />}
-              Скачать Chrome for Testing
+              {hasPatchedRuntime ? "Переустановить Patched Chromium 155" : "Установить браузер (Patched Chromium 155)"}
             </button>
             <button type="button" disabled={downloading} onClick={() => void handlePickCustomBinary()} className="lg-btn lg-btn-md">
               <FolderOpen className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
@@ -267,7 +264,7 @@ export function SettingsModal({
             </div>
             {runtimes.length === 0 ? (
               <div className="lg-card-muted rounded-[12px] p-5 text-center text-[12.5px] text-[var(--text-secondary)]">
-                Установленных движков Chromium пока нет. Нажмите «Скачать Patched Chromium 155» выше.
+                Установленных движков Chromium пока нет. Нажмите «Установить браузер (Patched Chromium 155)» выше.
               </div>
             ) : (
               runtimes.map((rt) => {

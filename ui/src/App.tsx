@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownCircle, Loader2 } from "lucide-react";
+import { AlertTriangle, ArrowDownCircle, Loader2, RefreshCw, Settings2 } from "lucide-react";
 import { api, formatError, isTauriRuntime } from "./api/client";
 import { CloneProfileModal } from "./components/CloneProfileModal";
 import { ExtensionsWorkspace } from "./components/ExtensionsWorkspace";
@@ -72,6 +72,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<T.SettingsTab>("runtime");
   const [downloadProgress, setDownloadProgress] = useState<T.RuntimeDownloadProgress | null>(null);
   const [downloadingKind, setDownloadingKind] = useState<"patched" | "cft" | null>(null);
+  const [runtimeInstallError, setRuntimeInstallError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState("");
   const [availableUpdate, setAvailableUpdate] = useState<T.UpdateCheckResult | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
@@ -88,6 +89,7 @@ export function App() {
   const runtimeTouchedAtRef = useRef<Record<string, number>>({});
   const bootstrappedRef = useRef(false);
   const [bootstrapped, setBootstrapped] = useState(false);
+  const autoInstallTriggeredRef = useRef(false);
   const updateCheckedOnBootRef = useRef(false);
   const updatePollSkipRef = useRef(false);
   const lastSyncRef = useRef(0);
@@ -357,6 +359,7 @@ export function App() {
 
   const isExtensionsView = activeSection === "extensions";
   const isProxiesView = activeSection === "proxies";
+  const needsRuntime = isTauriRuntime() && bootstrapped && !runtimes.some((r) => r.installed);
   const editingProfile = useMemo(() => (editingProfileId ? (profiles.find((p) => p.id === editingProfileId) ?? null) : null), [profiles, editingProfileId]);
   const activeRuntime = useMemo(() => runtimes.find((r) => r.id === settings.active_runtime_id) ?? runtimes.find((r) => r.installed) ?? runtimes[0] ?? null, [runtimes, settings.active_runtime_id]);
 
@@ -424,16 +427,34 @@ export function App() {
     }
   }, [bumpSyncEpoch]);
 
+  const openRuntimeSettings = useCallback(() => {
+    setSettingsTab("runtime");
+    setSettingsOpen(true);
+  }, []);
+
   const handleDownloadRuntime = useCallback(async (kind: "patched" | "cft") => {
     if (downloadClearTimerRef.current !== null) {
       window.clearTimeout(downloadClearTimerRef.current);
       downloadClearTimerRef.current = null;
     }
     setDownloadingKind(kind);
+    setRuntimeInstallError(null);
     try {
       const installed = kind === "patched" ? await api.downloadPatchedChromiumRuntime() : await api.downloadCftRuntime();
-      setRuntimes(await api.listRuntimes());
-      await handleSaveSettings({ active_runtime_id: installed.id });
+      const discovered = await api.listRuntimes();
+      setRuntimes(discovered);
+      if (!discovered.some((r) => r.installed && r.id === installed.id)) {
+        const errMsg = `Не удалось подключить браузер (${installed.name})`;
+        setRuntimeInstallError(errMsg);
+        notify("error", "Не удалось подключить браузер", installed.name);
+        return;
+      }
+      const saved = await handleSaveSettings({ active_runtime_id: installed.id });
+      if (!saved) {
+        setRuntimeInstallError("Не удалось сохранить выбранный браузер в настройках.");
+        return;
+      }
+      setRuntimeInstallError(null);
       notify(
         "success",
         kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен",
@@ -445,15 +466,28 @@ export function App() {
         downloadClearTimerRef.current = null;
       }
       setDownloadProgress(null);
+      const errMsg = formatError(err);
+      setRuntimeInstallError(errMsg);
       notify(
         "error",
         kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium",
-        formatError(err),
+        errMsg,
       );
     } finally {
       setDownloadingKind(null);
     }
   }, [handleSaveSettings, notify]);
+
+  useEffect(() => {
+    if (!needsRuntime) {
+      setRuntimeInstallError(null);
+      return;
+    }
+    if (!autoInstallTriggeredRef.current && downloadingKind === null) {
+      autoInstallTriggeredRef.current = true;
+      void handleDownloadRuntime("patched");
+    }
+  }, [needsRuntime, downloadingKind, handleDownloadRuntime]);
 
   const handleSetDefaultAgentProfile = useCallback(async (id: string | null) => {
     bumpSyncEpoch();
@@ -524,6 +558,12 @@ export function App() {
       touchRuntime(profileId);
       setRuntimeById((prev) => ({ ...prev, [profileId]: makeView(profileId, "error", prev[profileId], msg) }));
       notify("error", "Не удалось запустить профиль", msg);
+      const fresh = await api.listRuntimes().catch(() => null);
+      if (fresh && !fresh.some((r) => r.installed)) {
+        setRuntimes(fresh);
+        setSettingsTab("runtime");
+        setSettingsOpen(true);
+      }
     }
   }, [notify, touchRuntime]);
 
@@ -623,6 +663,10 @@ export function App() {
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
     : null;
   const updateStageLabel = updateProgress ? UPDATER_STAGE_LABELS[updateProgress.stage] : UPDATER_STAGE_LABELS.downloading;
+  const showRuntimeBanner = needsRuntime && !loading && !isProxiesView && !isExtensionsView && activeSection !== "trash";
+  const runtimeDownloadPct = downloadProgress?.total_bytes
+    ? Math.min(100, Math.round((downloadProgress.downloaded_bytes / downloadProgress.total_bytes) * 100))
+    : null;
 
   return (
     <div className="lg-canvas h-screen w-screen flex overflow-hidden text-[var(--text-primary)]">
@@ -766,6 +810,77 @@ export function App() {
           </div>
         )}
 
+        {showRuntimeBanner && (
+          <div className="px-5 pb-2.5 shrink-0 animate-fade-in">
+            {downloadingKind !== null ? (
+              <div role="status" className="lg-glass-surface rounded-[14px] px-3.5 py-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-medium leading-snug text-[var(--text-primary)]">
+                        Устанавливаем браузер…{runtimeDownloadPct !== null ? ` ${runtimeDownloadPct}%` : ""}
+                      </div>
+                      {downloadProgress && downloadProgress.downloaded_bytes > 0 && (
+                        <div className="text-[11px] font-mono-tabular text-[var(--text-secondary)] leading-snug">
+                          {formatBytes(downloadProgress.downloaded_bytes)}
+                          {downloadProgress.total_bytes ? ` / ${formatBytes(downloadProgress.total_bytes)}` : ""}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <span className="text-[11.5px] font-mono-tabular font-semibold text-[var(--accent)] shrink-0">
+                    {runtimeDownloadPct !== null
+                      ? `${runtimeDownloadPct}%`
+                      : downloadProgress
+                        ? formatBytes(downloadProgress.downloaded_bytes)
+                        : "…"}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full overflow-hidden bg-[var(--bg-segmented)]">
+                  <div
+                    style={{ width: `${runtimeDownloadPct ?? 25}%` }}
+                    className="h-full rounded-full bg-[var(--accent)] hig-transition"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div role="alert" className="lg-glass-surface rounded-[14px] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-[var(--danger-soft)] text-[var(--danger-text)] flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-medium leading-snug text-[var(--text-primary)]">
+                      {runtimeInstallError ?? "Браузер ещё не установлен."}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadRuntime("patched")}
+                    className="lg-btn-primary"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Повторить установку
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openRuntimeSettings}
+                    className="lg-btn"
+                  >
+                    <Settings2 className="w-3.5 h-3.5" />
+                    Настройки
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {loading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
             <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
@@ -804,6 +919,8 @@ export function App() {
           <ProfileList
             profiles={filteredProfiles} savedProxiesById={savedProxiesById} runtimeById={runtimeById} defaultAgentProfileId={settings.default_agent_profile_id}
             viewMode={viewMode} isTrashView={activeSection === "trash"} hasActiveFilters={hasActiveFilters}
+            onSetupRuntime={needsRuntime ? openRuntimeSettings : undefined}
+            runtimeDownloading={downloadingKind !== null}
             onStartProfile={(id) => void handleStartProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
             onFocusProfile={(id) => void runAction("Не удалось вывести окно на передний план", () => api.focusProfile(id))}

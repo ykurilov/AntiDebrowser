@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, AppWindow, Copy, History, Loader2, Pencil, Pin, Play, Plus, RefreshCw,
+  AlertTriangle, AppWindow, Copy, Download, History, Loader2, Pencil, Pin, Play, Plus, RefreshCw,
   RotateCcw, ShieldCheck, ShieldOff, Square, Star, Trash2,
 } from "lucide-react";
 import type { CloseCleanupPolicy, Profile, ProfileRuntimeView, SavedProxyView, ViewMode } from "../types";
@@ -41,12 +41,15 @@ interface ProfileListProps {
   onPurgeProfile: (profile: Profile) => void;
   onResetFilters: () => void;
   onCreateProfile: () => void;
+  onSetupRuntime?: () => void;
+  runtimeDownloading?: boolean;
 }
 
 export function ProfileList({
   profiles, savedProxiesById = {}, runtimeById, defaultAgentProfileId = null, viewMode, isTrashView, hasActiveFilters,
   onStartProfile, onStopProfile, onFocusProfile, onEditProfile, onCloneProfile, onBackupsProfile,
   onTrashProfile, onRestoreProfile, onPurgeProfile, onResetFilters, onCreateProfile,
+  onSetupRuntime, runtimeDownloading = false,
 }: ProfileListProps) {
   if (profiles.length === 0) {
     return (
@@ -99,6 +102,7 @@ export function ProfileList({
   const renderActions = (p: Profile, isRunning: boolean, isBusy: boolean, compact = false) => (
     <ProfileActions
       isRunning={isRunning} isBusy={isBusy} isTrashView={isTrashView} compact={compact}
+      onSetupRuntime={onSetupRuntime} runtimeDownloading={runtimeDownloading}
       onStart={() => onStartProfile(p.id)} onStop={() => onStopProfile(p.id)} onFocus={() => onFocusProfile(p.id)}
       onEdit={() => onEditProfile(p)} onClone={() => onCloneProfile(p)} onBackups={() => onBackupsProfile(p)} onTrash={() => onTrashProfile(p)}
       onRestore={() => onRestoreProfile(p)} onPurge={() => onPurgeProfile(p)}
@@ -284,10 +288,11 @@ function ProxyInline({ presentation }: { presentation: ReturnType<typeof getProx
 }
 
 function ProfileActions({
-  isRunning, isBusy, isTrashView, compact = false,
+  isRunning, isBusy, isTrashView, compact = false, onSetupRuntime, runtimeDownloading = false,
   onStart, onStop, onFocus, onEdit, onClone, onBackups, onTrash, onRestore, onPurge,
 }: {
   isRunning: boolean; isBusy: boolean; isTrashView: boolean; compact?: boolean;
+  onSetupRuntime?: () => void; runtimeDownloading?: boolean;
   onStart: () => void; onStop: () => void; onFocus: () => void; onEdit: () => void;
   onClone: () => void; onBackups: () => void; onTrash: () => void; onRestore: () => void; onPurge: () => void;
 }) {
@@ -309,6 +314,18 @@ function ProfileActions({
           <button type="button" onClick={onFocus} className="lg-btn"><AppWindow className="w-3.5 h-3.5 text-[var(--accent-text)]" />Окно</button>
           <button type="button" onClick={onStop} className="lg-btn-danger"><Square className="w-2.5 h-2.5 fill-current" />Стоп</button>
         </>
+      ) : onSetupRuntime ? (
+        runtimeDownloading ? (
+          <button type="button" onClick={onSetupRuntime} className="lg-btn">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>Установка…</span>
+          </button>
+        ) : (
+          <button type="button" onClick={onSetupRuntime} className="lg-btn-tinted">
+            <Download className="w-3 h-3" />
+            <span>Установить браузер</span>
+          </button>
+        )
       ) : (
         <button type="button" onClick={onStart} className="lg-btn-tinted"><Play className="w-2.5 h-2.5 fill-current" />Запустить</button>
       )}

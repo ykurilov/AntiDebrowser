@@ -1,0 +1,78 @@
+name: Windows Runtime Check (NSIS + Auto-Install)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-runtime-check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+
+      - name: Install UI dependencies & build frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm --dir ui install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir ui build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build antidebrowser-mcp & stage Tauri sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked --release -p antidebrowser-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mcpSrc = "target\release\antidebrowser-mcp.exe"
+          if (-not (Test-Path $mcpSrc)) {
+            throw "Expected MCP binary not found at $mcpSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
+          Copy-Item -Force $mcpSrc "src-tauri\binaries\antidebrowser-mcp-x86_64-pc-windows-msvc.exe"
+
+      - name: Build Windows NSIS installer (without updater artifacts)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = Join-Path $env:TEMP "tauri-no-updater.json"
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $cfg -Encoding utf8
+          node ui\node_modules\@tauri-apps\cli\tauri.js build --bundles nsis --config $cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows NSIS + Auto-Install Patched Chromium 155 e2e check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -X utf8 scripts/windows-runtime-check.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows runtime unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked --release -p antidebrowser-core --lib "runtime::tests::" -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

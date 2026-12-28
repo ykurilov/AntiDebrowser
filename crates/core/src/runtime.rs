@@ -921,16 +921,20 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Some(hit);
     }
-    let from_cli = run_command_with_timeout(bin, &["--version"], Duration::from_secs(3), true)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let from_cli = || {
+        run_command_with_timeout(bin, &["--version"], Duration::from_secs(3), true)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
 
     #[cfg(target_os = "windows")]
-    let resolved = from_cli
-        .or_else(|| probe_windows_manifest_version(bin))
-        .or_else(|| probe_windows_pe_version(bin));
+    let resolved = if is_windows_chromium_exe_name(bin) {
+        probe_windows_manifest_version(bin).or_else(|| probe_windows_pe_version(bin))
+    } else {
+        from_cli()
+    };
     #[cfg(not(target_os = "windows"))]
-    let resolved = from_cli;
+    let resolved = from_cli();
 
     let trimmed = resolved?;
     if trimmed.is_empty() { return None; }
