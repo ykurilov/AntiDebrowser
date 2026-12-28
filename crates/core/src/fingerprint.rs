@@ -82,7 +82,7 @@ pub fn regenerate_fingerprint_with_seed(
     let resolved_locale = locale_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(locale::normalize_chromium_locale)
+        .map(locale::canonicalize_bcp47_locale)
         .unwrap_or_else(|| explicit_tz.map_or_else(|| "en-US".to_owned(), |t| locale::locale_for_country_or_tz(None, Some(t))));
     let languages = locale::languages_for_locale(&resolved_locale);
 
@@ -640,7 +640,7 @@ mod tests {
             let expected_device = device_catalog::select_device(os, u64::from(fp.seed));
             assert!(fp.user_agent.contains("Chrome/140.0.0.0") && fp.ua_ch_brands.iter().any(|b| b.brand == "Chromium" && b.version == "140"));
             assert!((2..=8).contains(&fp.hardware_concurrency) && matches!(fp.device_memory, 2 | 4 | 8) && fp.timezone == "Europe/Berlin");
-            assert_eq!((fp.locale.as_str(), fp.languages.as_slice()), ("de", &["de".to_owned(), "en-US".to_owned(), "en".to_owned()][..]));
+            assert_eq!((fp.locale.as_str(), fp.languages.as_slice()), ("de-DE", &["de-DE".to_owned(), "de".to_owned(), "en-US".to_owned(), "en".to_owned()][..]));
             assert!(fp.geolocation.is_some() && fp.canvas_noise && fp.audio_noise && fp.webgl_noise && fp.stealth_extension_enabled);
             assert!(fp.avail_height < fp.screen_height && fp.ua_ch_platform == ch_plat);
             assert_eq!(fp.webgl_vendor, expected_device.webgl_vendor);

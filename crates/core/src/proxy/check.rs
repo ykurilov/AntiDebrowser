@@ -506,7 +506,7 @@ mod tests {
         assert_eq!((res.status, res.failure_reason, res.rotating, res.attempts.len()), (ProxyStatus::Working, None, false, 3));
         assert_eq!((res.exit_ip.as_deref(), res.direct_ip.as_deref()), (Some("198.51.100.7"), Some("203.0.113.5")));
         let geo = res.geo.unwrap();
-        assert_eq!((geo.country_code.as_deref(), geo.timezone.as_deref(), geo.locale.as_deref()), (Some("DE"), Some("Europe/Berlin"), Some("de")));
+        assert_eq!((geo.country_code.as_deref(), geo.timezone.as_deref(), geo.locale.as_deref()), (Some("DE"), Some("Europe/Berlin"), Some("de-DE")));
 
         let rot_port = spawn_mock_http_proxy(|idx, _| (http_json("200 OK", &format!(r#"{{"ip":"198.51.100.{}"}}"#, idx.min(2) + 1)), Duration::ZERO)).await;
         let rot = check_proxy(&http_spec(rot_port), &base_opts(Some("203.0.113.5")), None).await;

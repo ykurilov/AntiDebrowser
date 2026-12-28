@@ -362,7 +362,7 @@ mod tests {
         assert!(commands::parse_proxy_input("   ".into(), None).is_err());
 
         let fp = commands::generate_fingerprint_preview_impl(&state, PlatformOs::Windows, Some("Europe/Berlin"), Some("de-DE"));
-        assert!(fp.seed >= 1 && fp.platform_os == PlatformOs::Windows && fp.timezone == "Europe/Berlin" && fp.locale == "de" && fp.user_agent.contains("Windows NT 10.0"));
+        assert!(fp.seed >= 1 && fp.platform_os == PlatformOs::Windows && fp.timezone == "Europe/Berlin" && fp.locale == "de-DE" && fp.user_agent.contains("Windows NT 10.0"));
         assert!(commands::check_locale_timezone_mismatch("ru-RU".into(), "America/New_York".into()).is_some());
         assert!(commands::check_locale_timezone_mismatch("de-DE".into(), "Europe/Berlin".into()).is_none());
 

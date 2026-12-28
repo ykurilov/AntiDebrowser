@@ -457,7 +457,7 @@ export function App() {
       setRuntimeInstallError(null);
       notify(
         "success",
-        kind === "patched" ? "Patched Chromium 155 установлен" : "Chrome for Testing установлен",
+        kind === "patched" ? "Patched Chromium 159 установлен" : "Chrome for Testing установлен",
         `${installed.name} (${installed.version})`,
       );
     } catch (err) {
@@ -470,7 +470,7 @@ export function App() {
       setRuntimeInstallError(errMsg);
       notify(
         "error",
-        kind === "patched" ? "Ошибка скачивания Patched Chromium 155" : "Ошибка скачивания Chromium",
+        kind === "patched" ? "Ошибка скачивания Patched Chromium 159" : "Ошибка скачивания Chromium",
         errMsg,
       );
     } finally {

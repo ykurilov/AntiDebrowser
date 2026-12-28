@@ -656,11 +656,11 @@ export const mockApi = {
   },
   async downloadPatchedChromiumRuntime(): Promise<T.RuntimeInfo> {
     const rt: T.RuntimeInfo = {
-      id: "managed-patched-chromium-155", name: "Patched Chromium 155 (C++ антидетект)", version: "155.0.8059.85",
-      kind: "patched_chromium", executable_path: `${DATA_DIR}/runtimes/patched-155/Chromium`, sha256: null, managed: true, installed: true,
+      id: "managed-patched-chromium-159.0.8154.34", name: "Patched Chromium 159 (C++ антидетект)", version: "159.0.8154.34",
+      kind: "patched_chromium", executable_path: `${DATA_DIR}/runtimes/patched-chromium-159.0.8154.34/Chromium`, sha256: null, managed: true, installed: true,
       capabilities: { supports_load_extension: true, supports_native_fingerprint_flags: true, supports_native_webrtc_ip: true, supports_native_window_label: true, supports_keep_alive: true },
     };
-    progressSubs.forEach((fn) => fn({ runtime_id: rt.id, downloaded_bytes: 160_000_000, total_bytes: 160_000_000, stage: "ready" }));
+    progressSubs.forEach((fn) => fn({ runtime_id: rt.id, downloaded_bytes: 168_000_000, total_bytes: 168_000_000, stage: "ready" }));
     runtimes = [rt, ...runtimes.filter((r) => r.id !== rt.id)];
     settings.active_runtime_id = rt.id;
     return clone(rt);

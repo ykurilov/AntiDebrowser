@@ -243,6 +243,55 @@ pub fn normalize_chromium_locale_static(locale: &str) -> &'static str {
     }
 }
 
+/// Canonicalizes a BCP-47 locale tag while preserving its regional subtag (e.g. `es_ES.UTF-8` -> `es-ES`,
+/// `de-de` -> `de-DE`, `zh-hans-cn` -> `zh-Hans-CN`, empty -> `en-US`).
+pub fn canonicalize_bcp47_locale(locale: &str) -> String {
+    let base = locale.trim().split(['.', '@']).next().unwrap_or("").trim();
+    let mut parts = base.split(['-', '_']).filter(|s| !s.is_empty());
+    let Some(raw_lang) = parts.next() else {
+        return "en-US".to_owned();
+    };
+    if !raw_lang.bytes().all(|b| b.is_ascii_alphabetic()) || !(2..=3).contains(&raw_lang.len()) {
+        return "en-US".to_owned();
+    }
+    let lang = match raw_lang.to_ascii_lowercase().as_str() {
+        "iw" => "he".to_owned(),
+        "in" => "id".to_owned(),
+        "tl" => "fil".to_owned(),
+        "no" => "nb".to_owned(),
+        other => other.to_owned(),
+    };
+
+    let (mut script, mut region) = (None, None);
+    for subtag in parts {
+        if script.is_none() && subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = subtag.chars();
+            if let Some(first) = chars.next() {
+                let mut s = String::with_capacity(4);
+                s.push(first.to_ascii_uppercase());
+                s.push_str(&chars.as_str().to_ascii_lowercase());
+                script = Some(s);
+            }
+        } else if region.is_none()
+            && ((subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit())))
+        {
+            region = Some(subtag.to_ascii_uppercase());
+        }
+    }
+
+    let mut out = lang;
+    if let Some(s) = script {
+        out.push('-');
+        out.push_str(&s);
+    }
+    if let Some(r) = region {
+        out.push('-');
+        out.push_str(&r);
+    }
+    out
+}
+
 pub fn normalize_chromium_locale(locale: &str) -> String {
     normalize_chromium_locale_static(locale).to_owned()
 }
@@ -261,7 +310,7 @@ pub fn locale_for_country(iso2: &str) -> Option<&'static str> {
     COUNTRY_RAW_LOCALES
         .iter()
         .find(|(c, _)| **c == code)
-        .map(|(_, loc)| normalize_chromium_locale_static(loc))
+        .map(|(_, loc)| *loc)
 }
 
 /// Maps an IANA timezone name (including legacy `Link` aliases) to its ISO-3166-1 alpha-2 code.
@@ -369,10 +418,15 @@ pub fn locale_for_country_or_tz(country: Option<&str>, tz: Option<&str>) -> Stri
 }
 
 pub fn languages_for_locale(locale: &str) -> Vec<String> {
-    let normalized = normalize_chromium_locale_static(locale);
-    let primary = normalized.split('-').next().unwrap_or("en").to_ascii_lowercase();
+    let canon = canonicalize_bcp47_locale(locale);
+    let primary = canon.split('-').next().unwrap_or("en").to_ascii_lowercase();
+    let tag = if canon.eq_ignore_ascii_case("en") {
+        "en-US".to_owned()
+    } else {
+        canon
+    };
     let mut out = Vec::with_capacity(4);
-    for cand in [normalized, primary.as_str()] {
+    for cand in [tag.as_str(), primary.as_str()] {
         if !cand.is_empty() && !out.iter().any(|e| e == cand) {
             out.push(cand.to_owned());
         }
@@ -389,8 +443,11 @@ pub fn languages_for_locale(locale: &str) -> Vec<String> {
 
 pub fn locale_timezone_mismatch(locale: &str, timezone: &str) -> Option<String> {
     let tz_country = country_for_timezone(timezone)?;
-    let norm = normalize_chromium_locale_static(locale);
-    if locale_for_country(tz_country) == Some(norm) {
+    let canon = canonicalize_bcp47_locale(locale);
+    let norm = normalize_chromium_locale_static(&canon);
+    if locale_for_country(tz_country).is_some_and(|exp| {
+        exp.eq_ignore_ascii_case(&canon) || normalize_chromium_locale_static(exp) == norm
+    }) {
         return None;
     }
     if let Some(locale_country) = extract_locale_region(locale) {
@@ -427,22 +484,29 @@ mod tests {
 
     #[test]
     fn country_to_locale_and_chromium_normalization() {
-        for (iso2, expected) in [
-            ("US", "en-US"), ("us", "en-US"), ("GB", "en-GB"), ("DE", "de"), ("FR", "fr"),
-            ("RU", "ru"), ("KZ", "ru"), ("BY", "ru"), ("ID", "id"), ("SG", "en-GB"),
-            ("JP", "ja"), ("KR", "ko"), ("NL", "nl"), ("ES", "es"), ("IT", "it"),
-            ("PL", "pl"), ("UA", "uk"), ("TR", "tr"), ("AE", "ar"), ("BR", "pt-BR"),
-            ("CA", "en-GB"), ("AU", "en-GB"), ("IN", "en-GB"), ("TH", "th"), ("VN", "vi"),
-            ("CZ", "cs"), ("SE", "sv"), ("NO", "nb"), ("FI", "fi"), ("CH", "de"),
-            ("AT", "de"), ("IL", "he"), ("MX", "es-419"), ("AR", "es-419"), ("HK", "zh-TW"),
-            ("TW", "zh-TW"), ("CN", "zh-CN"), ("MY", "ms"), ("PH", "en-US"), ("GE", "en-US"),
-            ("AM", "en-US"), ("UZ", "en-US"), ("CY", "el"), ("GR", "el"), ("PT", "pt-PT"),
-            ("BE", "nl"), ("DK", "da"), ("IE", "en-GB"), ("NZ", "en-GB"), ("ZA", "en-GB"),
-            ("JM", "en-GB"), ("TT", "en-GB"), ("BS", "en-GB"), ("BB", "en-GB"), ("BZ", "en-GB"),
-            ("GY", "en-GB"), ("ME", "sr"),
+        for (iso2, expected_full, expected_chromium) in [
+            ("US", "en-US", "en-US"), ("us", "en-US", "en-US"), ("GB", "en-GB", "en-GB"),
+            ("DE", "de-DE", "de"), ("FR", "fr-FR", "fr"), ("RU", "ru-RU", "ru"),
+            ("KZ", "ru-KZ", "ru"), ("BY", "ru-RU", "ru"), ("ID", "id-ID", "id"),
+            ("SG", "en-SG", "en-GB"), ("JP", "ja-JP", "ja"), ("KR", "ko-KR", "ko"),
+            ("NL", "nl-NL", "nl"), ("ES", "es-ES", "es"), ("IT", "it-IT", "it"),
+            ("PL", "pl-PL", "pl"), ("UA", "uk-UA", "uk"), ("TR", "tr-TR", "tr"),
+            ("AE", "ar-AE", "ar"), ("BR", "pt-BR", "pt-BR"), ("CA", "en-CA", "en-GB"),
+            ("AU", "en-AU", "en-GB"), ("IN", "en-IN", "en-GB"), ("TH", "th-TH", "th"),
+            ("VN", "vi-VN", "vi"), ("CZ", "cs-CZ", "cs"), ("SE", "sv-SE", "sv"),
+            ("NO", "nb-NO", "nb"), ("FI", "fi-FI", "fi"), ("CH", "de-CH", "de"),
+            ("AT", "de-AT", "de"), ("IL", "he-IL", "he"), ("MX", "es-MX", "es-419"),
+            ("AR", "es-AR", "es-419"), ("HK", "zh-HK", "zh-TW"), ("TW", "zh-TW", "zh-TW"),
+            ("CN", "zh-CN", "zh-CN"), ("MY", "ms-MY", "ms"), ("PH", "en-PH", "en-US"),
+            ("GE", "ka-GE", "en-US"), ("AM", "hy-AM", "en-US"), ("UZ", "uz-UZ", "en-US"),
+            ("CY", "el-CY", "el"), ("GR", "el-GR", "el"), ("PT", "pt-PT", "pt-PT"),
+            ("BE", "nl-BE", "nl"), ("DK", "da-DK", "da"), ("IE", "en-IE", "en-GB"),
+            ("NZ", "en-NZ", "en-GB"), ("ZA", "en-ZA", "en-GB"), ("JM", "en-JM", "en-GB"),
+            ("TT", "en-TT", "en-GB"), ("BS", "en-BS", "en-GB"), ("BB", "en-BB", "en-GB"),
+            ("BZ", "en-BZ", "en-GB"), ("GY", "en-GY", "en-GB"), ("ME", "sr-ME", "sr"),
         ] {
-            assert_eq!(locale_for_country(iso2), Some(expected), "iso2={iso2}");
-            assert_eq!(normalize_chromium_locale(expected), expected);
+            assert_eq!(locale_for_country(iso2), Some(expected_full), "iso2={iso2}");
+            assert_eq!(normalize_chromium_locale(expected_full), expected_chromium, "iso2={iso2}");
         }
         assert!(locale_for_country("XX").is_none() && locale_for_country("USA").is_none() && locale_for_country("").is_none());
 
@@ -469,7 +533,9 @@ mod tests {
 
         for (input, expected) in [
             ("en-SG", "en_GB.UTF-8"), ("en-US", "en_US.UTF-8"), ("de", "de_DE.UTF-8"),
-            ("de-DE", "de_DE.UTF-8"), ("ru", "ru_RU.UTF-8"), ("ja", "ja_JP.UTF-8"),
+            ("de-DE", "de_DE.UTF-8"), ("es-ES", "es_ES.UTF-8"), ("fr-FR", "fr_FR.UTF-8"),
+            ("it-IT", "it_IT.UTF-8"), ("nl-NL", "nl_NL.UTF-8"), ("ru", "ru_RU.UTF-8"),
+            ("ru-RU", "ru_RU.UTF-8"), ("ja", "ja_JP.UTF-8"), ("ja-JP", "ja_JP.UTF-8"),
             ("es-419", "es_MX.UTF-8"), ("zh-CN", "zh_CN.UTF-8"), ("zh-HK", "zh_TW.UTF-8"),
         ] {
             assert_eq!(posix_utf8_locale(input), expected);
@@ -491,20 +557,23 @@ mod tests {
         }
         assert_eq!(country_for_timezone("Etc/UTC"), None);
 
-        assert_eq!(locale_for_country_or_tz(Some("DE"), Some("America/New_York")), "de");
-        assert_eq!(locale_for_country_or_tz(None, Some("Asia/Makassar")), "id");
-        assert_eq!(locale_for_country_or_tz(Some("SG"), Some("Asia/Singapore")), "en-GB");
-        assert_eq!(locale_for_country_or_tz(Some("ZZ"), Some("Europe/Kiev")), "uk");
+        assert_eq!(locale_for_country_or_tz(Some("DE"), Some("America/New_York")), "de-DE");
+        assert_eq!(locale_for_country_or_tz(Some("ES"), Some("Europe/Madrid")), "es-ES");
+        assert_eq!(locale_for_country_or_tz(None, Some("Asia/Makassar")), "id-ID");
+        assert_eq!(locale_for_country_or_tz(Some("SG"), Some("Asia/Singapore")), "en-SG");
+        assert_eq!(locale_for_country_or_tz(Some("ZZ"), Some("Europe/Kiev")), "uk-UA");
         assert_eq!(locale_for_country_or_tz(None, None), "en-US");
         assert_eq!(locale_for_country_or_tz(None, Some("Etc/UTC")), "en-US");
 
-        assert_eq!(languages_for_locale("ru-RU"), vec!["ru", "en-US", "en"]);
+        assert_eq!(languages_for_locale("es-ES"), vec!["es-ES", "es", "en-US", "en"]);
+        assert_eq!(languages_for_locale("de-DE"), vec!["de-DE", "de", "en-US", "en"]);
+        assert_eq!(languages_for_locale("ru-RU"), vec!["ru-RU", "ru", "en-US", "en"]);
         assert_eq!(languages_for_locale("ru"), vec!["ru", "en-US", "en"]);
         assert_eq!(languages_for_locale("en-US"), vec!["en-US", "en"]);
         assert_eq!(languages_for_locale("en-GB"), vec!["en-GB", "en"]);
-        assert_eq!(languages_for_locale("en-SG"), vec!["en-GB", "en"]);
-        assert_eq!(languages_for_locale("es-MX"), vec!["es-419", "es", "en-US", "en"]);
-        assert_eq!(languages_for_locale("zh-Hans-CN"), vec!["zh-CN", "zh", "en-US", "en"]);
+        assert_eq!(languages_for_locale("en-SG"), vec!["en-SG", "en"]);
+        assert_eq!(languages_for_locale("es-MX"), vec!["es-MX", "es", "en-US", "en"]);
+        assert_eq!(languages_for_locale("zh-Hans-CN"), vec!["zh-Hans-CN", "zh", "en-US", "en"]);
         assert_eq!(languages_for_locale(""), vec!["en-US", "en"]);
 
         for (loc, tz) in [

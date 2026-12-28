@@ -270,7 +270,7 @@ mod tests {
         let (s, _) = spawn_mock_json(r#"{"ip":"198.51.100.10","country":"US","region":"California","city":"Los Angeles","timezone":"America/Los_Angeles","loc":"34.05,-118.24","org":"FastNet"}"#, Duration::from_millis(10), "200 OK").await;
 
         let primary_win = lookup_exit_geoip(None, None, None, &ep(p, 500, s.clone(), String::new())).await.unwrap();
-        assert_eq!((primary_win.source.as_str(), primary_win.city.as_deref(), primary_win.locale.as_deref(), primary_win.latitude), ("geojs", Some("Frankfurt"), Some("de"), Some(50.1109)));
+        assert_eq!((primary_win.source.as_str(), primary_win.city.as_deref(), primary_win.locale.as_deref(), primary_win.latitude), ("geojs", Some("Frankfurt"), Some("de-DE"), Some(50.1109)));
 
         let (p_slow, _) = spawn_mock_json(r#"{"ip":"198.51.100.10","country_code":"DE","timezone":"Europe/Berlin"}"#, Duration::from_millis(600), "200 OK").await;
         let sec_win = lookup_exit_geoip(None, None, None, &ep(p_slow, 100, s, String::new())).await.unwrap();
@@ -285,7 +285,7 @@ mod tests {
 
         let ok_ep = ep(p_err, 200, s_err, v6);
         let info = lookup_exit_geoip(None, Some("k"), Some(&cache), &ok_ep).await.unwrap();
-        assert_eq!((info.source.as_str(), info.ip.as_str(), info.country_code.as_deref(), info.locale.as_deref()), ("v6.ipinfo", "2001:db8::1", Some("NL"), Some("nl")));
+        assert_eq!((info.source.as_str(), info.ip.as_str(), info.country_code.as_deref(), info.locale.as_deref()), ("v6.ipinfo", "2001:db8::1", Some("NL"), Some("nl-NL")));
         assert_eq!((info.latitude, info.longitude, v6_hits.load(Ordering::SeqCst)), (Some(52.3676), Some(4.9041), 1));
         assert_eq!(lookup_exit_geoip(None, Some("k"), Some(&cache), &ok_ep).await.unwrap(), info);
         assert_eq!(v6_hits.load(Ordering::SeqCst), 1);

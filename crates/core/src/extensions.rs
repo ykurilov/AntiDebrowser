@@ -33,8 +33,8 @@ use crate::store::Store;
 const CRX_MAGIC: &[u8; 4] = b"Cr24";
 const CRX3_SIGNED_DATA_PREFIX: &[u8] = b"CRX3 SignedData\0";
 const WEBSTORE_CRX_BASE_URL: &str = "https://clients2.google.com/service/update2/crx";
-const WEBSTORE_PROD_VERSION: &str = "155.0.8059.85";
-const WEBSTORE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.85 Safari/537.36";
+const WEBSTORE_PROD_VERSION: &str = "159.0.8154.34";
+const WEBSTORE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.34 Safari/537.36";
 
 pub const MAX_EXTENSION_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_EXTENSION_UNPACKED_BYTES: u64 = 250 * 1024 * 1024;

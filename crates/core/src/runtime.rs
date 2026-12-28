@@ -1,4 +1,4 @@
-//! Chromium-only runtime discovery, version probing, Patched Chromium 155 & Chrome for Testing
+//! Chromium-only runtime discovery, version probing, Patched Chromium 159 & Chrome for Testing
 //! downloads (streaming progress, macOS `ditto` unpacking, SHA-256 verification), and pruning.
 //! Strictly excludes AliasMode and branded `/Applications/Google Chrome.app`.
 
@@ -23,25 +23,27 @@ use crate::process_macos::canonicalize_or_abs;
 
 pub const CFT_MANIFEST_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-pub const PATCHED_CHROMIUM_VERSION: &str = "155.0.8059.85";
-pub const PATCHED_CHROMIUM_DIR_NAME: &str = "patched-chromium-155.0.8059.85";
+pub const PATCHED_CHROMIUM_VERSION: &str = "159.0.8154.34";
+pub const PATCHED_CHROMIUM_DIR_NAME: &str = "patched-chromium-159.0.8154.34";
 pub const PATCHED_CHROMIUM_DOWNLOAD_URL: &str =
-    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v155.0.8059.85-aliasmode.5/aliasmode-chromium-155.0.8059.85-macos-arm64.zip";
+    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v159.0.8154.34-aliasmode.1/aliasmode-chromium-159.0.8154.34-macos-arm64.zip";
 pub const PATCHED_CHROMIUM_ARCHIVE_SHA256: &str =
-    "5723d95c1d13e5efa6eba581ff799472cb9f4042a6a46961f43ba7eac7f78084";
-pub const PATCHED_CHROMIUM_ARCHIVE_SIZE: u64 = 159_506_881;
-pub const PATCHED_CHROMIUM_ARCHIVE_ROOT: &str = "aliasmode-chromium-155.0.8059.85-macos-arm64";
+    "03e4fb374a39159ed83cfc8248cec119ad94cc5669d3f33a3e99aa5f1da2f04c";
+pub const PATCHED_CHROMIUM_ARCHIVE_SIZE: u64 = 167_691_557;
+pub const PATCHED_CHROMIUM_ARCHIVE_ROOT: &str = "aliasmode-chromium-159.0.8154.34-macos-arm64";
 pub const PATCHED_CHROMIUM_EXECUTABLE_REL: &str = "Chromium.app/Contents/MacOS/Chromium";
 pub const PATCHED_CHROMIUM_EXECUTABLE_SHA256: &str =
-    "cb03f4622ea0dbbcb4fc0a5b8a2a3d63ed2e59f427230d4dcb6d494fdabf1744";
+    "cefb8981ec7f4bb55ba94434251f7986d39e448e80a59a407953843690a5aefa";
 pub const PATCHED_CHROMIUM_WIN_DOWNLOAD_URL: &str =
-    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v155.0.8059.85-aliasmode.5/aliasmode-chromium-155.0.8059.85-windows-x64.zip";
+    "https://github.com/aliasmode/aliasmode-chromium/releases/download/v159.0.8154.34-aliasmode.1/aliasmode-chromium-159.0.8154.34-windows-x64.zip";
 pub const PATCHED_CHROMIUM_WIN_ARCHIVE_SHA256: &str =
-    "52ab2c6a616813bd95f5473fd73c492b7ee333ae4f0e57c4a366da956b2a7b8c";
-pub const PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE: u64 = 203_517_665;
-pub const PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT: &str = "aliasmode-chromium-155.0.8059.85-windows-x64";
+    "eb6eb8dc1f11d728f7e4546fefd3433e23e367878c203ab4f2099a41d113b9c3";
+pub const PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE: u64 = 214_909_917;
+pub const PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT: &str = "aliasmode-chromium-159.0.8154.34-windows-x64";
 pub const PATCHED_CHROMIUM_WIN_EXECUTABLE_REL: &str = "chrome.exe";
-pub const PATCHED_CHROMIUM_DISPLAY_NAME: &str = "Patched Chromium 155 (C++ антидетект)";
+pub const PATCHED_CHROMIUM_WIN_EXECUTABLE_SHA256: &str =
+    "e0a1b141108654a41fc4d03d1f6f95c92f16af954e5d8f16bec73a9aba24afcb";
+pub const PATCHED_CHROMIUM_DISPLAY_NAME: &str = "Patched Chromium 159 (C++ антидетект)";
 
 const KNOWN_APP_RELS: &[&str] = &[
     "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
@@ -250,10 +252,16 @@ pub fn discover_runtimes(data_dir: &Path, custom_path: Option<&str>) -> Vec<Runt
         }
     }
 
-    out.sort_by_key(|r| match r.kind {
-        RuntimeKind::PatchedChromium => 0u8,
-        RuntimeKind::ChromeForTesting => 1,
-        RuntimeKind::StockChromium => 2,
+    out.sort_by(|a, b| {
+        let rank = |r: &RuntimeInfo| match r.kind {
+            RuntimeKind::PatchedChromium => 0u8,
+            RuntimeKind::ChromeForTesting if r.managed => 1,
+            RuntimeKind::ChromeForTesting => 2,
+            RuntimeKind::StockChromium => 3,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| parse_version_tuple(&b.version).cmp(&parse_version_tuple(&a.version)))
     });
     out
 }
@@ -632,7 +640,7 @@ where
     }
 }
 
-/// Downloads, SHA-256 verifies, and atomically installs Patched Chromium 155 (macOS arm64 / Windows x64).
+/// Downloads, SHA-256 verifies, and atomically installs Patched Chromium 159 (macOS arm64 / Windows x64).
 pub async fn download_patched_chromium(
     data_dir: &Path,
     on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
@@ -663,7 +671,7 @@ pub async fn download_patched_chromium(
             expected_archive_size: Some(PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE),
             archive_root: Some(PATCHED_CHROMIUM_WIN_ARCHIVE_ROOT),
             executable_rel: Some(PATCHED_CHROMIUM_WIN_EXECUTABLE_REL),
-            expected_exec_sha: None,
+            expected_exec_sha: Some(PATCHED_CHROMIUM_WIN_EXECUTABLE_SHA256),
             throttle_progress: true,
             chunk_idle_timeout: ARCHIVE_CHUNK_IDLE_TIMEOUT,
             max_archive_bytes: MAX_RUNTIME_ARCHIVE_BYTES,
@@ -671,7 +679,7 @@ pub async fn download_patched_chromium(
         }
     } else {
         return Err(RuntimeError::DownloadFailed(
-            "Patched Chromium 155 currently supports macOS Apple Silicon (arm64) and Windows x64".into(),
+            "Patched Chromium 159 currently supports macOS Apple Silicon (arm64) and Windows x64".into(),
         ));
     };
     install_runtime_archive(data_dir, spec, on_progress).await
@@ -765,9 +773,23 @@ fn is_same_or_inside_dir(path: &Path, dir: &Path) -> bool {
     }
 }
 
+fn parse_version_tuple(version: &str) -> Vec<u32> {
+    version
+        .split_whitespace()
+        .find_map(|tok| {
+            let parts: Vec<u32> = tok
+                .split('.')
+                .map(|s| s.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            (parts.len() >= 2).then_some(parts)
+        })
+        .unwrap_or_default()
+}
+
 fn patched_display_name(hint: &str, probed: Option<&str>) -> String {
     match probed.and_then(extract_chromium_major).or_else(|| extract_chromium_major(hint)) {
-        Some(155) => PATCHED_CHROMIUM_DISPLAY_NAME.to_owned(),
+        Some(159) => PATCHED_CHROMIUM_DISPLAY_NAME.to_owned(),
+        Some(155) => "Patched Chromium 155 (C++ антидетект)".to_owned(),
         Some(m) => format!("Patched Chromium {m} (C++ антидетект)"),
         None => "Patched Chromium (C++ антидетект)".to_owned(),
     }
@@ -1348,21 +1370,24 @@ mod tests {
             write_fake_bin(&tmp.path().join("runtimes/cft-135.0.0.1/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 135.0.0.1");
             write_fake_bin(&tmp.path().join("runtimes/cft-136.0.0.2/chrome-mac-arm64").join(KNOWN_APP_RELS[0]), "Google Chrome for Testing 136.0.0.2");
             write_fake_bin(&tmp.path().join("runtimes/patched-chromium-155.0.8059.85").join(KNOWN_APP_RELS[1]), "Chromium 155.0.8059.85");
+            write_fake_bin(&tmp.path().join("runtimes/patched-chromium-159.0.8154.34").join(KNOWN_APP_RELS[1]), "Chromium 159.0.8154.34");
         }
         #[cfg(target_os = "windows")]
         {
             write_fake_bin(&tmp.path().join("runtimes/cft-135.0.0.1/chrome-win64/chrome.exe"), "Google Chrome for Testing 135.0.0.1");
             write_fake_bin(&tmp.path().join("runtimes/cft-136.0.0.2/chrome-win64/chrome.exe"), "Google Chrome for Testing 136.0.0.2");
             write_fake_bin(&tmp.path().join("runtimes/patched-chromium-155.0.8059.85/chrome.exe"), "Chromium 155.0.8059.85");
+            write_fake_bin(&tmp.path().join("runtimes/patched-chromium-159.0.8154.34/chrome.exe"), "Chromium 159.0.8154.34");
         }
 
         let found = discover_runtimes(tmp.path(), None);
-        assert_eq!((found[0].id.as_str(), found[0].kind, found[0].name.as_str()), ("managed-patched-chromium-155.0.8059.85", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME));
+        assert_eq!((found[0].id.as_str(), found[0].kind, found[0].name.as_str()), ("managed-patched-chromium-159.0.8154.34", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME));
+        assert_eq!((found[1].id.as_str(), found[1].kind, found[1].name.as_str()), ("managed-patched-chromium-155.0.8059.85", RuntimeKind::PatchedChromium, "Patched Chromium 155 (C++ антидетект)"));
         assert!(found[0].managed && found[0].capabilities.supports_native_fingerprint_flags && found[0].capabilities.supports_keep_alive);
-        assert_eq!(resolve_active_runtime(tmp.path(), &AppSettings::default()).unwrap().kind, RuntimeKind::PatchedChromium);
+        assert_eq!(resolve_active_runtime(tmp.path(), &AppSettings::default()).unwrap().id, "managed-patched-chromium-159.0.8154.34");
 
-        assert_eq!(prune_unused_runtimes(tmp.path(), &[found[0].executable_path.clone()]).unwrap(), 2);
-        assert!(tmp.path().join("runtimes/patched-chromium-155.0.8059.85").is_dir() && !tmp.path().join("runtimes/cft-135.0.0.1").exists());
+        assert_eq!(prune_unused_runtimes(tmp.path(), &[found[0].executable_path.clone()]).unwrap(), 3);
+        assert!(tmp.path().join("runtimes/patched-chromium-159.0.8154.34").is_dir() && !tmp.path().join("runtimes/cft-135.0.0.1").exists());
 
         #[cfg(not(target_os = "windows"))]
         {
@@ -1400,7 +1425,7 @@ mod tests {
             (PATCHED_CHROMIUM_ARCHIVE_ROOT, PATCHED_CHROMIUM_EXECUTABLE_REL)
         };
         let fake_bin = src.join(archive_root).join(exec_rel);
-        write_fake_bin(&fake_bin, "Chromium 155.0.8059.85");
+        write_fake_bin(&fake_bin, "Chromium 159.0.8154.34");
         let exec_sha = compute_file_sha256(&fake_bin).unwrap();
         let zip_path = tmp.path().join("fixture.zip");
         #[cfg(target_os = "macos")]
@@ -1412,8 +1437,8 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
             zw.start_file(format!("{archive_root}/{exec_rel}"), opts).unwrap();
             zw.write_all(&fs::read(&fake_bin).unwrap()).unwrap();
-            let manifest_path = fake_bin.parent().unwrap().join("155.0.8059.85.manifest");
-            zw.start_file(format!("{archive_root}/155.0.8059.85.manifest"), opts).unwrap();
+            let manifest_path = fake_bin.parent().unwrap().join("159.0.8154.34.manifest");
+            zw.start_file(format!("{archive_root}/159.0.8154.34.manifest"), opts).unwrap();
             zw.write_all(&fs::read(&manifest_path).unwrap()).unwrap();
             zw.finish().unwrap();
         }
@@ -1458,7 +1483,7 @@ mod tests {
 
         let info = install_runtime_archive(&data_dir, mk(&url, &archive_sha, archive_size, archive_root, exec_rel, &exec_sha), |_| {}).await.unwrap();
         assert_eq!((info.id.as_str(), info.kind, info.name.as_str(), info.sha256.as_deref()),
-            ("managed-patched-chromium-155.0.8059.85", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME, Some(exec_sha.as_str())));
+            ("managed-patched-chromium-159.0.8154.34", RuntimeKind::PatchedChromium, PATCHED_CHROMIUM_DISPLAY_NAME, Some(exec_sha.as_str())));
         assert!(data_dir.join("runtimes").join(PATCHED_CHROMIUM_DIR_NAME).join(exec_rel).is_file());
         srv.abort();
 
@@ -1822,8 +1847,9 @@ mod tests {
     fn windows_manifest_version_probe_and_patched_constants() {
         assert!(PATCHED_CHROMIUM_WIN_DOWNLOAD_URL.ends_with("windows-x64.zip"));
         assert_eq!(PATCHED_CHROMIUM_WIN_ARCHIVE_SHA256.len(), 64);
-        assert_eq!(PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE, 203_517_665);
+        assert_eq!(PATCHED_CHROMIUM_WIN_ARCHIVE_SIZE, 214_909_917);
         assert_eq!(PATCHED_CHROMIUM_WIN_EXECUTABLE_REL, "chrome.exe");
+        assert_eq!(PATCHED_CHROMIUM_WIN_EXECUTABLE_SHA256.len(), 64);
 
         let tmp = TempDirGuard::new("win-manifest");
         let win_dir = tmp.path().join("win-rt");

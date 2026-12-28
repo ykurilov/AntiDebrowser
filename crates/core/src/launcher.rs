@@ -318,8 +318,9 @@ pub fn build_chromium_command_spec(
     host_cores: u32,
     background_launch: bool,
 ) -> ChromiumCommandSpec {
-    let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
-    let locale_utf8 = locale::posix_utf8_locale(&effective_locale).to_owned();
+    let chromium_lang = locale::normalize_chromium_locale(&profile.fingerprint.locale);
+    let effective_locale = locale::canonicalize_bcp47_locale(&profile.fingerprint.locale);
+    let locale_utf8 = locale::posix_utf8_locale(&profile.fingerprint.locale).to_owned();
     let env_set = vec![
         ("GOOGLE_API_KEY".into(), "no".into()),
         ("TZ".into(), profile.fingerprint.timezone.clone()),
@@ -356,7 +357,7 @@ pub fn build_chromium_command_spec(
         format!("--disk-cache-size={DISK_CACHE_SIZE_BYTES}"),
         format!("--window-size={win_w},{win_h}"),
         "--window-position=0,0".into(),
-        format!("--lang={effective_locale}"),
+        format!("--lang={chromium_lang}"),
         format!("--force-webrtc-ip-handling-policy={}", effective_webrtc_policy(profile).as_chromium_flag_value()),
     ]);
     if let Some(relay_spec) = relay_browser {
@@ -765,7 +766,7 @@ impl Launcher {
                     supports_udp: relay_supports_udp,
                 });
                 let effective_webrtc = effective_webrtc_policy(&profile);
-                let effective_locale = locale::normalize_chromium_locale(&profile.fingerprint.locale);
+                let effective_locale = locale::canonicalize_bcp47_locale(&profile.fingerprint.locale);
                 let effective_languages = effective_launch_languages(&effective_locale, &profile.fingerprint.languages);
                 let block_geolocation = profile.block_agent_access
                     || (relay.is_some() && profile.fingerprint.geolocation.is_none());
@@ -784,18 +785,23 @@ impl Launcher {
 
                 let mut launch_fp = profile.fingerprint.clone();
                 (launch_fp.locale, launch_fp.languages) = (effective_locale, effective_languages);
-                let builtin_ext_dir = user_data_dir.join("_antidebrowser_stealth");
-                if let Err(err) = generate_stealth_extension(
-                    &builtin_ext_dir,
-                    &launch_fp,
-                    effective_webrtc,
-                    runtime.capabilities.supports_native_fingerprint_flags,
-                ) {
-                    if let Some(r) = relay { r.close(); }
-                    self.release_debug_port(debug_port);
-                    return Err(LauncherError::Io(err));
-                }
-                let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, Some(&builtin_ext_dir));
+                let builtin_ext_dir = if should_load_builtin_stealth_extension(&runtime) {
+                    let dir = user_data_dir.join("_antidebrowser_stealth");
+                    if let Err(err) = generate_stealth_extension(
+                        &dir,
+                        &launch_fp,
+                        effective_webrtc,
+                        false,
+                    ) {
+                        if let Some(r) = relay { r.close(); }
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::Io(err));
+                    }
+                    Some(dir)
+                } else {
+                    None
+                };
+                let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, builtin_ext_dir.as_deref());
                 let background_launch = should_background_launch(&options, effective_headless);
                 let spec = build_chromium_command_spec(
                     &runtime, &profile, &user_data_dir, debug_port, relay_browser, &extension_dirs,
@@ -856,7 +862,7 @@ impl Launcher {
                 profile = fresh;
                 let (effective_headless, spec) = if meta_changed {
                     let effective_headless = !profile.keep_open && options.headless;
-                    let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, Some(&builtin_ext_dir));
+                    let extension_dirs = resolve_extension_load_dirs(&self.inner.store, &profile.extensions, builtin_ext_dir.as_deref());
                     let background_launch = should_background_launch(&options, effective_headless);
                     let spec = build_chromium_command_spec(
                         &runtime, &profile, &user_data_dir, debug_port, relay_browser, &extension_dirs,
@@ -2441,7 +2447,7 @@ impl Launcher {
 
     fn apply_launch_geoip(&self, profile_id: &str, profile: &mut Profile, launch_proxy: &ProxySpec, mut geo: GeoIpInfo, explicit_sync: bool) {
         geo.locale = Some(
-            geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(locale::normalize_chromium_locale)
+            geo.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(locale::canonicalize_bcp47_locale)
                 .unwrap_or_else(|| locale::locale_for_country_or_tz(geo.country_code.as_deref(), geo.timezone.as_deref())),
         );
         self.sync_profile_fingerprint_from_geo(profile_id, profile, &geo);
@@ -2723,8 +2729,16 @@ fn effective_webrtc_policy(profile: &Profile) -> WebRtcPolicy {
     }
 }
 
+fn should_load_builtin_stealth_extension(runtime: &RuntimeInfo) -> bool {
+    !runtime.capabilities.supports_native_fingerprint_flags
+}
+
 fn effective_launch_languages(effective_locale: &str, stored_languages: &[String]) -> Vec<String> {
-    if stored_languages.first().is_some_and(|f| f == effective_locale) { stored_languages.to_vec() } else { locale::languages_for_locale(effective_locale) }
+    if stored_languages.first().is_some_and(|f| f.eq_ignore_ascii_case(effective_locale)) {
+        stored_languages.to_vec()
+    } else {
+        locale::languages_for_locale(effective_locale)
+    }
 }
 
 fn host_logical_cores() -> u32 {
@@ -3262,19 +3276,29 @@ mod tests {
         let socks5_no_udp_spec = build_chromium_command_spec(&patched_rt, &profile, &user_dir, 9455, socks5_no_udp_relay, &ext_dirs, false, true, None, 8, false);
         assert!(socks5_no_udp_spec.args.contains(&"--disable-quic".into()));
 
-        for (raw_loc, raw_langs, exp_loc, exp_posix, exp_langs, exp_fp_locale) in [
-            ("en-SG", vec!["en-SG", "en"], "en-GB", "en_GB.UTF-8", vec!["en-GB", "en"], "en-GB,en"),
-            ("de-DE", vec!["de-DE", "de"], "de", "de_DE.UTF-8", vec!["de", "en-US", "en"], "de,en-US,en"),
-            ("ru-RU", vec!["ru-RU", "ru", "en-US", "en"], "ru", "ru_RU.UTF-8", vec!["ru", "en-US", "en"], "ru,en-US,en"),
+        for (raw_loc, raw_langs, exp_lang_flag, exp_posix, exp_langs, exp_fp_locale) in [
+            ("es-ES", vec!["es-ES", "es", "en-US", "en"], "es", "es_ES.UTF-8", vec!["es-ES", "es", "en-US", "en"], "es-ES,es,en-US,en"),
+            ("en-SG", vec!["en-SG", "en"], "en-GB", "en_GB.UTF-8", vec!["en-SG", "en"], "en-SG,en"),
+            ("de-DE", vec!["de-DE", "de"], "de", "de_DE.UTF-8", vec!["de-DE", "de"], "de-DE,de"),
+            ("de-DE", vec!["de", "en-US", "en"], "de", "de_DE.UTF-8", vec!["de-DE", "de", "en-US", "en"], "de-DE,de,en-US,en"),
+            ("ru-RU", vec!["ru-RU", "ru", "en-US", "en"], "ru", "ru_RU.UTF-8", vec!["ru-RU", "ru", "en-US", "en"], "ru-RU,ru,en-US,en"),
         ] {
             let mut p = hc.clone();
             p.fingerprint.locale = raw_loc.into();
             p.fingerprint.languages = raw_langs.into_iter().map(str::to_owned).collect();
             let s = build_chromium_command_spec(&patched_rt, &p, &user_dir, 9458, None, &ext_dirs, false, false, None, 8, false);
-            assert!(s.args.contains(&format!("--lang={exp_loc}")) && s.args.contains(&format!("--fingerprint-locale={exp_fp_locale}")));
+            assert!(s.args.contains(&format!("--lang={exp_lang_flag}")), "missing --lang={exp_lang_flag} in {:?}", s.args);
+            assert!(s.args.contains(&format!("--fingerprint-locale={exp_fp_locale}")), "missing --fingerprint-locale={exp_fp_locale} in {:?}", s.args);
             assert!(s.env_set.iter().any(|(k, v)| k == "LANG" && v == exp_posix) && s.env_set.iter().any(|(k, v)| k == "LC_ALL" && v == exp_posix));
-            assert_eq!(effective_launch_languages(&locale::normalize_chromium_locale(&p.fingerprint.locale), &p.fingerprint.languages), exp_langs);
+            assert_eq!(effective_launch_languages(&locale::canonicalize_bcp47_locale(&p.fingerprint.locale), &p.fingerprint.languages), exp_langs);
         }
+
+        // Patched Chromium skips builtin _antidebrowser_stealth; without user extensions, no --load-extension flags are emitted.
+        assert!(!should_load_builtin_stealth_extension(&patched_rt));
+        assert!(should_load_builtin_stealth_extension(&stock_rt));
+        let patched_no_ext = build_chromium_command_spec(&patched_rt, &profile, &user_dir, 9459, None, &[], false, false, None, 8, false);
+        assert!(!patched_no_ext.args.iter().any(|a| a.starts_with("--load-extension=")));
+        assert!(!patched_no_ext.args.iter().any(|a| a.starts_with("--disable-extensions-except=")));
 
         let pw = build_chromium_command_spec(&patched_rt, &hc_override, &user_dir, 9457, None, &ext_dirs, false, false, None, 8, false);
         assert!(!pw.args.contains(&"--disable-blink-features=AutomationControlled".into()) && !pw.args.contains(&"--disable-renderer-backgrounding".into()) && pw.args.contains(&"--fingerprint-hardware-concurrency=8".into()));
@@ -6231,5 +6255,73 @@ mod tests {
             "expected TZ=Europe/London in {:?}",
             cmd_spec.env_set
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn patched_chromium_launch_omits_stealth_extension_and_preserves_full_regional_locale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("patched-no-stealth-es");
+        let store = Arc::new(Store::open(&tmp.path().join("test.db")).unwrap());
+        let args_log = tmp.path().join("chrome-args.log");
+        let patched_dir = tmp.path().join("runtimes/patched-chromium-159.0.8154.34");
+        std::fs::create_dir_all(&patched_dir).unwrap();
+        let fake_chrome = patched_dir.join("chrome");
+        std::fs::write(
+            &fake_chrome,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Chromium 159.0.8154.34'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo '--fingerprint-platform'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nexit 1\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        store
+            .save_settings(&AppSettings {
+                active_runtime_id: Some("custom".into()),
+                custom_chromium_path: Some(fake_chrome.to_string_lossy().into_owned()),
+                data_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let fp = crate::fingerprint::regenerate_fingerprint_with_seed(
+            42,
+            PlatformOs::MacOs,
+            159,
+            8,
+            Some("Europe/Madrid"),
+            Some("es-ES"),
+        );
+        let profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_patched_es01".into()),
+                    name: "Spain Patched".into(),
+                    fingerprint: Some(fp),
+                    ..Default::default()
+                },
+                159,
+                8,
+            )
+            .unwrap();
+        assert_eq!(profile.fingerprint.locale, "es-ES");
+        assert_eq!(profile.fingerprint.languages, vec!["es-ES", "es", "en-US", "en"]);
+
+        let launcher = Launcher::new(store.clone(), tmp.path().to_path_buf());
+        let _ = launcher.start_profile(&profile.id, LaunchOptions::default()).await;
+
+        let logged = std::fs::read_to_string(&args_log).expect("fake patched chrome must have been invoked");
+        assert!(!logged.contains("--load-extension="), "Patched Chromium without user extensions must omit --load-extension:\n{logged}");
+        assert!(!logged.contains("--disable-extensions-except="), "Patched Chromium without user extensions must omit --disable-extensions-except:\n{logged}");
+        assert!(logged.lines().any(|l| l == "--lang=es"), "expected --lang=es:\n{logged}");
+        assert!(logged.lines().any(|l| l == "--fingerprint-locale=es-ES,es,en-US,en"), "expected --fingerprint-locale=es-ES,es,en-US,en:\n{logged}");
+
+        let profile_dir = resolve_profile_dir(&launcher.profiles_root(), &profile.id).unwrap();
+        assert!(!profile_dir.join("_antidebrowser_stealth").exists(), "Patched Chromium must not generate _antidebrowser_stealth");
+        let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(profile_dir.join("Default/Preferences")).unwrap()).unwrap();
+        assert_eq!(prefs.pointer("/intl/accept_languages").and_then(serde_json::Value::as_str), Some("es-ES,es,en-US,en"));
     }
 }
