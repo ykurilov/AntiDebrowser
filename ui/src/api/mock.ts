@@ -432,17 +432,72 @@ export const mockApi = {
   },
 
   async parseProxyInput(raw: string, defaultScheme: T.ProxyScheme = "socks5"): Promise<T.ProxySpec> {
-    const m = raw.trim().match(/^(?:(https?|socks5)h?:\/\/)?(?:([^:@]+)(?::([^@]*))?@)?(\[[^\]]+\]|[^:]+):(\d+)(?::([^:]*):(.*))?$/i);
-    if (!m) throw new Error("Формат: host:port[:user:pass] или socks5://user:pass@host:port");
-    const port = Number(m[5]);
-    if (port < 1 || port > 65535) throw new Error("Некорректный порт (1–65535)");
-    return {
-      scheme: (m[1]?.toLowerCase() as T.ProxyScheme | undefined) ?? defaultScheme,
-      host: m[4]!.replace(/^\[|\]$/g, ""),
-      port,
-      username: decodeURIComponent(m[2] ?? m[6] ?? ""),
-      password: decodeURIComponent(m[3] ?? m[7] ?? ""),
+    const trimmed = raw.trim();
+    if (!trimmed) throw new Error("Формат: user:pass@host:port, host:port[:user:pass] или socks5://user:pass@host:port");
+
+    const parseHostPort = (hpRaw: string, allowSlash: boolean): { host: string; port: number } | null => {
+      let hp = hpRaw.trim();
+      if (allowSlash && hp.endsWith("/")) hp = hp.slice(0, -1);
+      const m = hp.match(/^(\[[^\]]+\]|[^:@\s/\\?#%]+):(\d+)$/);
+      if (!m) return null;
+      const port = Number(m[2]);
+      if (port < 1 || port > 65535) return null;
+      return { host: m[1]!.replace(/^\[|\]$/g, ""), port };
     };
+
+    const splitUserPass = (auth: string, decode: boolean): { username: string; password: string } => {
+      const idx = auth.indexOf(":");
+      const rawUser = idx === -1 ? auth : auth.slice(0, idx);
+      const rawPass = idx === -1 ? "" : auth.slice(idx + 1);
+      const username = (decode ? decodeURIComponent(rawUser) : rawUser).trim();
+      const password = decode ? decodeURIComponent(rawPass) : rawPass;
+      if (!username && password) throw new Error("Пароль прокси указан без логина");
+      return { username, password };
+    };
+
+    const schemeMatch = trimmed.match(/^(https?|socks5|socks):\/\/(.+)$/i);
+    if (schemeMatch) {
+      const rawScheme = schemeMatch[1]!.toLowerCase();
+      const scheme: T.ProxyScheme = rawScheme === "socks" ? "socks5" : (rawScheme as T.ProxyScheme);
+      const rest = schemeMatch[2]!;
+      const atIdx = rest.lastIndexOf("@");
+      const authPart = atIdx === -1 ? "" : rest.slice(0, atIdx);
+      const hpPart = atIdx === -1 ? rest : rest.slice(atIdx + 1);
+      const hp = parseHostPort(hpPart, true);
+      if (!hp) throw new Error("Некорректный адрес или порт прокси (1–65535)");
+      const auth = authPart ? splitUserPass(authPart, true) : { username: "", password: "" };
+      return { scheme, host: hp.host, port: hp.port, ...auth };
+    }
+
+    // Legacy host:port[:user[:pass]] (including bracketed IPv6 and '@' in password)
+    const legacyMatch = trimmed.match(/^(\[[^\]]+\]|[^:@\s/\\?#%]+):(\d+)(?::([^:]*)(?::(.*))?)?\/?$/);
+    if (legacyMatch && (!legacyMatch[0].endsWith("/") || legacyMatch[3] === undefined)) {
+      const port = Number(legacyMatch[2]);
+      if (port < 1 || port > 65535) throw new Error("Некорректный порт (1–65535)");
+      const username = (legacyMatch[3] ?? "").trim();
+      const password = legacyMatch[4] ?? "";
+      if (!username && password) throw new Error("Пароль прокси указан без логина");
+      return { scheme: defaultScheme, host: legacyMatch[1]!.replace(/^\[|\]$/g, ""), port, username, password };
+    }
+
+    if (trimmed.includes("@")) {
+      const lastAt = trimmed.lastIndexOf("@");
+      const rightHp = parseHostPort(trimmed.slice(lastAt + 1), true);
+      if (rightHp) {
+        const leftAuth = trimmed.slice(0, lastAt);
+        if (!leftAuth.trim()) throw new Error("Не указаны учётные данные до '@'");
+        return { scheme: defaultScheme, host: rightHp.host, port: rightHp.port, ...splitUserPass(leftAuth, false) };
+      }
+      const firstAt = trimmed.indexOf("@");
+      const leftHp = parseHostPort(trimmed.slice(0, firstAt), false);
+      if (leftHp) {
+        const rightAuth = trimmed.slice(firstAt + 1);
+        if (!rightAuth.trim()) throw new Error("Не указаны учётные данные после '@'");
+        return { scheme: defaultScheme, host: leftHp.host, port: leftHp.port, ...splitUserPass(rightAuth, false) };
+      }
+    }
+
+    throw new Error("Формат: user:pass@host:port, host:port[:user:pass] или socks5://user:pass@host:port");
   },
 
   async checkProxySpec(proxy: T.ProxySpec | null, profileId?: string | null, savedProxyId?: string | null): Promise<T.ProxyCheckCommandResponse> {

@@ -200,7 +200,7 @@ impl ProxyFailureReason {
             Self::DnsFailed => "Не удалось разрешить доменное имя прокси (ошибка DNS)",
             Self::ConnectionRefused => "Прокси отклонил подключение: проверьте хост и порт",
             Self::NetworkUnreachable => "Сервер прокси недоступен по сети",
-            Self::TlsError => "Ошибка TLS-соединения с HTTPS-прокси",
+            Self::TlsError => "Ошибка TLS у HTTPS-прокси — попробуйте переключить протокол на HTTP или SOCKS5 (обычный HTTP-прокси тоже открывает HTTPS-сайты)",
             Self::ProxyBypassed => "Обнаружена утечка IP: трафик идёт мимо прокси (выходной IP совпал с прямым)",
             Self::Intermittent => "Прокси работает нестабильно: часть проверок завершилась с ошибкой",
             Self::CheckUnavailable => "Сервис проверки недоступен или отсутствует прямое подключение к интернету",
@@ -825,6 +825,10 @@ mod tests {
             assert!(!r.user_message_ru().trim().is_empty());
             assert_eq!(serde_json::from_str::<ProxyFailureReason>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         }
+        assert_eq!(
+            ProxyFailureReason::TlsError.user_message_ru(),
+            "Ошибка TLS у HTTPS-прокси — попробуйте переключить протокол на HTTP или SOCKS5 (обычный HTTP-прокси тоже открывает HTTPS-сайты)",
+        );
     }
 
     #[test]

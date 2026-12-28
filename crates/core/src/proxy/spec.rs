@@ -131,11 +131,81 @@ fn parse_legacy_proxy(input: &str, scheme: ProxyScheme) -> Result<ProxySpec, Pro
     if s.starts_with('[') {
         let (host, after) = parse_bracketed_ipv6(s)?;
         let rest = after.strip_prefix(':').ok_or_else(|| ProxyParseError::InvalidFormat("expected ':' after ']'".into()))?;
+        if let Some((port_part, auth_part)) = rest.split_once('@') {
+            if !port_part.contains(':') {
+                let port = parse_port(port_part.trim())?;
+                if auth_part.trim().is_empty() {
+                    return Err(ProxyParseError::InvalidFormat("missing proxy credentials after '@'".into()));
+                }
+                let (user, pass) = auth_part.split_once(':').unwrap_or((auth_part, ""));
+                return build_spec(scheme, host, port, user, pass);
+            }
+        }
         let (port, user, pass) = parse_legacy_port_and_auth(rest)?;
         return build_spec(scheme, host, port, user, pass);
     }
+
+    if s.contains('@') {
+        // Priority 1: existing `host:port:user[:pass]` where password (or user) contains `@`.
+        let mut colon_split = s.splitn(3, ':');
+        if let (Some(first), Some(second), Some(_)) = (colon_split.next(), colon_split.next(), colon_split.next()) {
+            if !first.contains('@')
+                && !second.contains('@')
+                && validate_and_normalize_host(first).is_ok()
+                && parse_port(second).is_ok()
+            {
+                let host = validate_and_normalize_host(first)?;
+                let (port, user, pass) = parse_legacy_port_and_auth(&s[first.len() + 1..])?;
+                return build_spec(scheme, host, port, user, pass);
+            }
+        }
+        if !s.contains(['[', ']']) {
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.len() >= 4 {
+                if let Some((host, port, user, pass)) = try_parse_unbracketed_ipv6(&parts) {
+                    return build_spec(scheme, host, port, &user, &pass);
+                }
+            }
+        }
+
+        // Priority 2: `user[:pass]@host:port` (or `user[:pass]@[ipv6]:port`), allowing `@` and `:` in password.
+        if let Some((left, right)) = s.rsplit_once('@') {
+            if let Ok((host, port)) = parse_host_port_strict(right, true) {
+                if left.trim().is_empty() {
+                    return Err(ProxyParseError::InvalidFormat("missing proxy credentials before '@'".into()));
+                }
+                let (user, pass) = left.split_once(':').unwrap_or((left, ""));
+                return build_spec(scheme, host, port, user, pass);
+            }
+        }
+
+        // Priority 3: reverse `host:port@user[:pass]`.
+        if let Some((left, right)) = s.split_once('@') {
+            if let Ok((host, port)) = parse_host_port_strict(left, false) {
+                if right.trim().is_empty() {
+                    return Err(ProxyParseError::InvalidFormat("missing proxy credentials after '@'".into()));
+                }
+                let (user, pass) = right.split_once(':').unwrap_or((right, ""));
+                return build_spec(scheme, host, port, user, pass);
+            }
+        }
+
+        // Sanitized error — never include raw input or credentials in the error message.
+        if let Some((_, right)) = s.rsplit_once('@') {
+            if matches!(parse_host_port_strict(right, true), Err(ProxyParseError::InvalidPort(_))) {
+                return Err(ProxyParseError::InvalidPort("invalid port".into()));
+            }
+        }
+        if let Some((left, _)) = s.split_once('@') {
+            if matches!(parse_host_port_strict(left, false), Err(ProxyParseError::InvalidPort(_))) {
+                return Err(ProxyParseError::InvalidPort("invalid port".into()));
+            }
+        }
+        return Err(ProxyParseError::InvalidFormat("expected host:port[:user[:pass]] or user[:pass]@host:port".into()));
+    }
+
     if s.contains(['[', ']']) {
-        return Err(ProxyParseError::InvalidHost(s.to_owned()));
+        return Err(ProxyParseError::InvalidHost("unexpected brackets in proxy host".into()));
     }
 
     let parts: Vec<&str> = s.split(':').collect();
@@ -152,11 +222,37 @@ fn parse_legacy_proxy(input: &str, scheme: ProxyScheme) -> Result<ProxySpec, Pro
     build_spec(scheme, host, port, user, pass)
 }
 
+fn parse_host_port_strict(raw: &str, allow_trailing_slash: bool) -> Result<(String, u16), ProxyParseError> {
+    let mut hp = raw.trim();
+    if allow_trailing_slash {
+        hp = hp.strip_suffix('/').unwrap_or(hp);
+    }
+    if hp.starts_with('[') {
+        let (host, after) = parse_bracketed_ipv6(hp)?;
+        let port_raw = after.strip_prefix(':').ok_or_else(|| ProxyParseError::InvalidPort("missing port".into()))?;
+        Ok((host, parse_port(port_raw)?))
+    } else if hp.contains(['[', ']']) {
+        Err(ProxyParseError::InvalidHost("unexpected brackets in proxy host".into()))
+    } else {
+        let (h_raw, p_raw) = hp.split_once(':').ok_or_else(|| ProxyParseError::InvalidPort("missing port".into()))?;
+        if p_raw.contains(':') {
+            return Err(ProxyParseError::InvalidHost("IPv6 host must be enclosed in brackets".into()));
+        }
+        Ok((validate_and_normalize_host(h_raw)?, parse_port(p_raw)?))
+    }
+}
+
 fn parse_legacy_port_and_auth(rest: &str) -> Result<(u16, &str, &str), ProxyParseError> {
     let mut split = rest.splitn(3, ':');
     let port_part = split.next().ok_or_else(|| ProxyParseError::InvalidPort("missing port".into()))?;
     let (user_part, pass_part) = (split.next(), split.next());
-    let port = parse_port(if user_part.is_none() && pass_part.is_none() { port_part.trim_end() } else { port_part })?;
+    let port_clean = if user_part.is_none() && pass_part.is_none() {
+        let t = port_part.trim_end();
+        t.strip_suffix('/').unwrap_or(t)
+    } else {
+        port_part
+    };
+    let port = parse_port(port_clean)?;
     Ok((port, user_part.unwrap_or(""), pass_part.unwrap_or("")))
 }
 
@@ -334,8 +430,75 @@ mod tests {
         for bad in ["1.2.3.4:8080::secret", "http://:secret@1.2.3.4:8080", "http://%20:secret@1.2.3.4:8080"] {
             assert!(matches!(parse_proxy(bad, None), Err(ProxyParseError::PasswordWithoutUsername)), "{bad}");
         }
-        for bad in ["[not-ipv6]:8080", "bad host:8080", "bad/host:8080", "bad@host:8080", "bad?host:8080", "bad#host:8080", "bad%host:8080", "bad\x07host:8080"] {
+        for bad in ["[not-ipv6]:8080", "bad host:8080", "bad/host:8080", "bad\\host:8080", "bad?host:8080", "bad#host:8080", "bad%host:8080", "bad\x07host:8080"] {
             assert!(matches!(parse_proxy(bad, None), Err(ProxyParseError::InvalidHost(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_schemeless_at_formats_without_breaking_legacy_auth() {
+        // user:pass@host:port with default scheme
+        let p1 = parse_proxy("alice:secret@203.0.113.10:10000", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((p1.scheme, p1.host.as_str(), p1.port, p1.username.as_str(), p1.password.expose()), (ProxyScheme::Http, "203.0.113.10", 10000, "alice", "secret"));
+
+        // user:pass@host:port with trailing slash, spaces, and socks5 default
+        let p2 = parse_proxy("  alice:secret@203.0.113.10:10000/  \r\n", Some(ProxyScheme::Socks5)).unwrap();
+        assert_eq!((p2.scheme, p2.host.as_str(), p2.port, p2.username.as_str(), p2.password.expose()), (ProxyScheme::Socks5, "203.0.113.10", 10000, "alice", "secret"));
+
+        // user@host:port (no password)
+        let p3 = parse_proxy("alice@203.0.113.10:10000", Some(ProxyScheme::Https)).unwrap();
+        assert_eq!((p3.scheme, p3.host.as_str(), p3.port, p3.username.as_str(), p3.password.is_empty()), (ProxyScheme::Https, "203.0.113.10", 10000, "alice", true));
+
+        // user:pass@[ipv6]:port and user@[ipv6]:port
+        let p4 = parse_proxy("alice:secret@[2001:0DB8::1]:1080", Some(ProxyScheme::Socks5)).unwrap();
+        assert_eq!((p4.host.as_str(), p4.port, p4.username.as_str(), p4.password.expose()), ("2001:db8::1", 1080, "alice", "secret"));
+        let p5 = parse_proxy("bob@[2001:db8::1]:1080/", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((p5.host.as_str(), p5.port, p5.username.as_str(), p5.password.is_empty()), ("2001:db8::1", 1080, "bob", true));
+
+        // password containing '@' and ':'
+        let p6 = parse_proxy("alice:p@ss:1@203.0.113.10:10000", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((p6.host.as_str(), p6.port, p6.username.as_str(), p6.password.expose()), ("203.0.113.10", 10000, "alice", "p@ss:1"));
+
+        // numeric user:pass@host:port
+        let p7 = parse_proxy("12345:6789@203.0.113.10:10000", Some(ProxyScheme::Socks5)).unwrap();
+        assert_eq!((p7.host.as_str(), p7.port, p7.username.as_str(), p7.password.expose()), ("203.0.113.10", 10000, "12345", "6789"));
+
+        // reverse format: host:port@user:pass and [ipv6]:port@user:pass
+        let r1 = parse_proxy("198.51.100.5:8080@bob:sec:ret", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((r1.host.as_str(), r1.port, r1.username.as_str(), r1.password.expose()), ("198.51.100.5", 8080, "bob", "sec:ret"));
+        let r2 = parse_proxy("198.51.100.5:8080@bob", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((r2.host.as_str(), r2.port, r2.username.as_str(), r2.password.is_empty()), ("198.51.100.5", 8080, "bob", true));
+        let r3 = parse_proxy("[2001:0DB8::1]:1080@alice:sec:ret", Some(ProxyScheme::Socks5)).unwrap();
+        assert_eq!((r3.host.as_str(), r3.port, r3.username.as_str(), r3.password.expose()), ("2001:db8::1", 1080, "alice", "sec:ret"));
+
+        // password preserves spaces
+        let ps = parse_proxy("alice: p@ss @203.0.113.10:10000", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((ps.username.as_str(), ps.password.expose()), ("alice", " p@ss "));
+
+        // legacy host:port:user:pass with '@' in password MUST remain intact
+        let legacy = parse_proxy("proxy.example.com:8080:alice:p@ss:1", Some(ProxyScheme::Http)).unwrap();
+        assert_eq!((legacy.host.as_str(), legacy.port, legacy.username.as_str(), legacy.password.expose()), ("proxy.example.com", 8080, "alice", "p@ss:1"));
+        let legacy_v6 = parse_proxy("[2001:db8::1]:1080:bob:p@ss:1", Some(ProxyScheme::Socks5)).unwrap();
+        assert_eq!((legacy_v6.host.as_str(), legacy_v6.port, legacy_v6.username.as_str(), legacy_v6.password.expose()), ("2001:db8::1", 1080, "bob", "p@ss:1"));
+
+        // PasswordWithoutUsername
+        assert!(matches!(parse_proxy(":secret@203.0.113.10:10000", None), Err(ProxyParseError::PasswordWithoutUsername)));
+        assert!(matches!(parse_proxy("203.0.113.10:10000@:secret", None), Err(ProxyParseError::PasswordWithoutUsername)));
+        assert!(matches!(parse_proxy("[2001:db8::1]:1080@:secret", None), Err(ProxyParseError::PasswordWithoutUsername)));
+
+        // Errors must never leak password
+        for bad in [
+            "alice:topsecretpw@203.0.113.10:0",
+            "alice:topsecretpw@203.0.113.10:99999",
+            "alice:topsecretpw@bad host:8080",
+            "alice:topsecretpw@[not-ipv6]:8080",
+            "203.0.113.10:99999@alice:topsecretpw",
+            "203.0.113.10:0@alice:topsecretpw",
+            "@203.0.113.10:10000",
+            "203.0.113.10:10000@",
+        ] {
+            let err = parse_proxy(bad, None).unwrap_err();
+            assert!(!err.to_string().contains("topsecretpw"), "leaked password for {bad}: {err}");
         }
     }
 }

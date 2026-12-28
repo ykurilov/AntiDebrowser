@@ -706,7 +706,7 @@ function SavedProxyFormModal({ mode, proxy, onClose, onSaved, onChecked, onNotif
                 type="text"
                 value={proxyInput}
                 onChange={(e) => setProxyInput(e.target.value)}
-                placeholder="host:port:user:pass или socks5://user:pass@host:port"
+                placeholder="user:pass@host:port, host:port:user:pass или socks5://user:pass@host:port"
                 className="hig-input w-full rounded-[10px] px-3 py-2 text-[12.5px] font-mono-tabular"
               />
               <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">

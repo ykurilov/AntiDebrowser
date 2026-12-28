@@ -114,7 +114,7 @@ const FAILURE_META: Record<ProxyFailureReason, FailureMeta> = {
   dns_failed: { short: "DNS ошибка", title: "Ошибка DNS — домен прокси не найден", tone: "danger" },
   connection_refused: { short: "Порт закрыт", title: "Порт закрыт — соединение отклонено сервером", tone: "danger" },
   network_unreachable: { short: "Нет сети", title: "Сеть недоступна — сервер прокси не отвечает", tone: "danger" },
-  tls_error: { short: "TLS ошибка", title: "Ошибка TLS — сертификат HTTPS-прокси не прошёл проверку", tone: "danger" },
+  tls_error: { short: "TLS ошибка", title: "Ошибка TLS у HTTPS-прокси — попробуйте переключить протокол на HTTP или SOCKS5 (обычный HTTP-прокси тоже открывает HTTPS-сайты)", tone: "danger" },
   intermittent: { short: "Нестабильно", title: "Нестабильный прокси — часть проверок сорвалась", tone: "warning" },
   check_unavailable: { short: "Нет интернета", title: "Нет интернета или сервис проверки недоступен", tone: "warning" },
   connection_failed: { short: "Ошибка", title: "Не удалось подключиться через прокси", tone: "danger" },

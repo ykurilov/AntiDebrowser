@@ -1314,7 +1314,7 @@ export function ProfileFormModal({
                     defaultScheme={defaultScheme}
                     resetKey={instanceKey}
                     disabled={fieldsLocked}
-                    placeholder="host:port:user:pass или socks5://user:pass@host:port"
+                    placeholder="user:pass@host:port, host:port:user:pass или socks5://user:pass@host:port"
                     className="hig-input rounded-[10px] px-3 py-1.5 text-[12.5px] font-mono-tabular"
                   />
                   <button type="button" disabled={fieldsLocked || (!proxyRaw.trim() && !keepingSavedProxy) || checkingProxy} onClick={() => void handleCheckProxy()} className="lg-btn shrink-0">
@@ -1323,7 +1323,7 @@ export function ProfileFormModal({
                 </div>
 
                 <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
-                  Поддерживает HTTP, HTTPS, SOCKS5, IPv6 и авто-разбор учётных данных. Пароль никогда не передаётся в аргументы Chromium.
+                  Поддерживает user:pass@host:port, host:port:user:pass, URL со схемой (HTTP, HTTPS, SOCKS5), IPv6 и авто-разбор учётных данных. Пароль никогда не передаётся в аргументы Chromium.
                 </p>
 
                 {proxyParseErr && <Callout tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" />} className="text-[11.5px]">{proxyParseErr}</Callout>}
